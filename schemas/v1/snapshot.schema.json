@@ -1,0 +1,90 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "Conservation": {
+      "additionalProperties": false,
+      "description": "Accounting invariant for pipeline stages: `input == ok + failed + skipped`.",
+      "properties": {
+        "failed": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "input": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "ok": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "skipped": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "failed",
+        "input",
+        "ok",
+        "skipped"
+      ],
+      "type": "object"
+    },
+    "CorpusKind": {
+      "description": "Canonical corpus categories tracked by snapshot manifests.",
+      "enum": [
+        "law",
+        "admin_rule",
+        "local_ordinance",
+        "precedent",
+        "constitutional_decision",
+        "interpretation",
+        "bill",
+        "treaty"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Snapshot manifest describing an immutable corpus capture.",
+  "properties": {
+    "captured_at": {
+      "type": "string"
+    },
+    "conservation": {
+      "$ref": "#/definitions/Conservation"
+    },
+    "corpus": {
+      "$ref": "#/definitions/CorpusKind"
+    },
+    "file_count": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "payload_sha256": {
+      "type": "string"
+    },
+    "snapshot_id": {
+      "type": "string"
+    },
+    "source_revision": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "captured_at",
+    "conservation",
+    "corpus",
+    "file_count",
+    "payload_sha256",
+    "snapshot_id",
+    "source_revision"
+  ],
+  "title": "SnapshotManifest",
+  "type": "object"
+}

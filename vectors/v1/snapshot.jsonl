@@ -1,0 +1,2 @@
+{"schema_id": "klaw.spec.v1.snapshot", "producer": "klaw-spec-test", "expected_rows": 1}
+{"snapshot_id": "snap-2026-01-01-law", "corpus": "law", "captured_at": "2026-01-01T00:00:00Z", "source_revision": "rev-0001", "file_count": 100, "payload_sha256": "0000000000000000000000000000000000000000000000000000000000000000", "conservation": {"input": 100, "ok": 98, "failed": 1, "skipped": 1}}

@@ -1,0 +1,127 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "CalendarDate": {
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "type": "string"
+    },
+    "CorpusKind": {
+      "description": "Canonical corpus categories tracked by snapshot manifests.",
+      "enum": [
+        "law",
+        "admin_rule",
+        "local_ordinance",
+        "precedent",
+        "constitutional_decision",
+        "interpretation",
+        "bill",
+        "treaty"
+      ],
+      "type": "string"
+    },
+    "DocUid": {
+      "additionalProperties": false,
+      "description": "Unique document identifier across corpora and effective dates.",
+      "properties": {
+        "corpus": {
+          "$ref": "#/definitions/CorpusKind"
+        },
+        "eff_date": {
+          "$ref": "#/definitions/CalendarDate"
+        },
+        "mst": {
+          "type": "string"
+        },
+        "raw_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "corpus",
+        "eff_date",
+        "mst",
+        "raw_id"
+      ],
+      "type": "object"
+    },
+    "FindingGrade": {
+      "enum": [
+        "A",
+        "B",
+        "C",
+        "M",
+        "Abstained"
+      ],
+      "type": "string"
+    },
+    "UnitCoord": {
+      "description": "Canonical coordinate of a statutory unit `(DocUid, ArtCode, ParaNo, ItemCode, SubCode)`.",
+      "items": [
+        {
+          "$ref": "#/definitions/DocUid"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      ],
+      "maxItems": 5,
+      "minItems": 5,
+      "type": "array"
+    }
+  },
+  "properties": {
+    "grade": {
+      "$ref": "#/definitions/FindingGrade"
+    },
+    "id": {
+      "type": "string"
+    },
+    "primary_coord": {
+      "$ref": "#/definitions/UnitCoord"
+    },
+    "related_coords": {
+      "items": {
+        "$ref": "#/definitions/UnitCoord"
+      },
+      "type": "array"
+    },
+    "rule_id": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "grade",
+    "id",
+    "primary_coord",
+    "related_coords",
+    "rule_id",
+    "summary"
+  ],
+  "title": "FindingRecord",
+  "type": "object"
+}

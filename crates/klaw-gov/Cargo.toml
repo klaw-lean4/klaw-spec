@@ -1,0 +1,15 @@
+[package]
+name = "klaw-gov"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Governance, commit/PR validation, sensitive-data scanning, and doc/dependency checks for klaw repositories"
+
+[[bin]]
+name = "klaw-gov"
+path = "src/main.rs"
+
+[dependencies]
+regex.workspace = true
+serde_json.workspace = true

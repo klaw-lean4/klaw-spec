@@ -1,0 +1,11 @@
+name: Spec RFC
+description: Propose a new contract or breaking v2 change
+labels: ["spec-rfc"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the spec rfc clearly.
+    validations:
+      required: true

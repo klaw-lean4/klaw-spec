@@ -1,0 +1,4 @@
+{"schema_id": "klaw.spec.v1.sentence_ir", "producer": "klaw-spec-test", "expected_rows": 3}
+{"status": "parsed_readings", "coord": [{"corpus": "law", "raw_id": "001706", "mst": "253527", "eff_date": "2026-01-01"}, "제1조", 1, null, null], "clause_index": 0, "readings": [{"reading_id": "r0", "modality": "obligation", "subject": "행정기관", "condition": null, "consequence": "신고를 수리하여야 한다"}]}
+{"status": "formalization_failed", "coord": [{"corpus": "law", "raw_id": "001706", "mst": "253527", "eff_date": "2026-01-01"}, "제2조", 1, "1", null], "clause_index": 0, "reason_code": "unsupported_quantifier", "diagnostic": "nested quantifier not yet lowered"}
+{"status": "skipped_by_envelope", "coord": [{"corpus": "law", "raw_id": "001706", "mst": "253527", "eff_date": "2026-01-01"}, "제2조", 1, "1", null], "clause_index": 1, "envelope_reason": "is_context_skeleton=true"}

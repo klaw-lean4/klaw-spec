@@ -1,0 +1,13 @@
+[package]
+name = "klaw-spec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Canonical v1 data contracts, JSON Schemas, and test vectors for the klaw ecosystem"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+sha2.workspace = true

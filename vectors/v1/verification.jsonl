@@ -1,0 +1,2 @@
+{"schema_id": "klaw.spec.v1.verification", "producer": "klaw-spec-test", "expected_rows": 1}
+{"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "rule_id": "KLAW-CONFLICT-001", "grade": "A", "primary_coord": [{"corpus": "law", "raw_id": "001706", "mst": "253527", "eff_date": "2026-01-01"}, "제1조", 1, null, null], "related_coords": [[{"corpus": "law", "raw_id": "001706", "mst": "253527", "eff_date": "2026-01-01"}, "제2조", 1, "1", null]], "summary": "Normative conflict witness verified"}

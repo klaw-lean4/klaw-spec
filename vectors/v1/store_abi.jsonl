@@ -1,0 +1,2 @@
+{"schema_id": "klaw.spec.v1.store_abi", "producer": "klaw-spec-test", "expected_rows": 1}
+{"schema_major": 1, "sections": [{"name": "units", "offset_bytes": 64, "length_bytes": 4096, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}

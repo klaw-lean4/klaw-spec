@@ -1,0 +1,2 @@
+{"schema_id": "klaw.spec.v1.ast", "producer": "klaw-spec-test", "expected_rows": 1}
+{"coord": [{"corpus": "law", "raw_id": "001706", "mst": "253527", "eff_date": "2026-01-01"}, "제1조", 1, null, null], "heading": "목적", "text": "이 법은 예시 규정을 정함을 목적으로 한다.", "envelope": {"lifecycle": "live", "doc_role": "primary_norm", "hierarchy_level": 2, "norm_semantic_enabled": true, "is_context_skeleton": false, "valid_window": {"from": "2026-01-01", "to": null}}}

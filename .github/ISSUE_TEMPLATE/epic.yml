@@ -1,0 +1,11 @@
+name: Epic
+description: Track a multi-issue milestone or initiative
+labels: ["epic"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the epic clearly.
+    validations:
+      required: true

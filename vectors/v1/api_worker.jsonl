@@ -1,0 +1,2 @@
+{"schema_id": "klaw.spec.v1.api_worker", "producer": "klaw-spec-test", "expected_rows": 1}
+{"spec_version": "0.1.0", "toolchain_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "payload_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}

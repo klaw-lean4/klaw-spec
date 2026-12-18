@@ -1,0 +1,11 @@
+name: Idea
+description: Share an early-stage proposal or discussion
+labels: ["idea"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the idea clearly.
+    validations:
+      required: true

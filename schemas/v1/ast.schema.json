@@ -1,0 +1,185 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "CalendarDate": {
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "type": "string"
+    },
+    "CorpusKind": {
+      "description": "Canonical corpus categories tracked by snapshot manifests.",
+      "enum": [
+        "law",
+        "admin_rule",
+        "local_ordinance",
+        "precedent",
+        "constitutional_decision",
+        "interpretation",
+        "bill",
+        "treaty"
+      ],
+      "type": "string"
+    },
+    "DocRole": {
+      "enum": [
+        "primary_norm",
+        "case_ruling",
+        "aux_comparison",
+        "historical_edition",
+        "english_translation"
+      ],
+      "type": "string"
+    },
+    "DocUid": {
+      "additionalProperties": false,
+      "description": "Unique document identifier across corpora and effective dates.",
+      "properties": {
+        "corpus": {
+          "$ref": "#/definitions/CorpusKind"
+        },
+        "eff_date": {
+          "$ref": "#/definitions/CalendarDate"
+        },
+        "mst": {
+          "type": "string"
+        },
+        "raw_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "corpus",
+        "eff_date",
+        "mst",
+        "raw_id"
+      ],
+      "type": "object"
+    },
+    "Lifecycle": {
+      "enum": [
+        "live",
+        "deleted",
+        "future",
+        "expired"
+      ],
+      "type": "string"
+    },
+    "ScopeEnvelope": {
+      "additionalProperties": false,
+      "description": "Normative scope envelope attached to every AST unit.",
+      "properties": {
+        "doc_role": {
+          "$ref": "#/definitions/DocRole"
+        },
+        "hierarchy_level": {
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "is_context_skeleton": {
+          "type": "boolean"
+        },
+        "lifecycle": {
+          "$ref": "#/definitions/Lifecycle"
+        },
+        "norm_semantic_enabled": {
+          "type": "boolean"
+        },
+        "valid_window": {
+          "$ref": "#/definitions/ValidWindow"
+        }
+      },
+      "required": [
+        "doc_role",
+        "hierarchy_level",
+        "is_context_skeleton",
+        "lifecycle",
+        "norm_semantic_enabled",
+        "valid_window"
+      ],
+      "type": "object"
+    },
+    "UnitCoord": {
+      "description": "Canonical coordinate of a statutory unit `(DocUid, ArtCode, ParaNo, ItemCode, SubCode)`.",
+      "items": [
+        {
+          "$ref": "#/definitions/DocUid"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      ],
+      "maxItems": 5,
+      "minItems": 5,
+      "type": "array"
+    },
+    "ValidWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "$ref": "#/definitions/CalendarDate"
+        },
+        "to": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CalendarDate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "from"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Canonical AST unit record.",
+  "properties": {
+    "coord": {
+      "$ref": "#/definitions/UnitCoord"
+    },
+    "envelope": {
+      "$ref": "#/definitions/ScopeEnvelope"
+    },
+    "heading": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "text": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "coord",
+    "envelope",
+    "text"
+  ],
+  "title": "AstUnit",
+  "type": "object"
+}

@@ -1,0 +1,11 @@
+name: Bug Report
+description: Report a bug in klaw-spec or klaw-gov
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the bug report clearly.
+    validations:
+      required: true

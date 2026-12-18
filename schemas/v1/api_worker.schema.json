@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "description": "Immutable input pin passed between API and verification/build workers.",
+  "properties": {
+    "payload_sha256": {
+      "type": "string"
+    },
+    "spec_version": {
+      "type": "string"
+    },
+    "toolchain_sha256": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "payload_sha256",
+    "spec_version",
+    "toolchain_sha256"
+  ],
+  "title": "InputPin",
+  "type": "object"
+}
