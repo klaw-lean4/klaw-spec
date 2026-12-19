@@ -292,13 +292,13 @@ paths:
         동시 SSE 클라이언트 상한 도달 시 `Retry-After: 5` 헤더와 함께 503을 반환한다.
       responses:
         "200":
-          description: text/event-stream 실시간 워커 스냅샷 이벤트 (`event: workers_snapshot`, `data`는 WorkersSnapshot JSON)
+          description: "text/event-stream 실시간 워커 스냅샷 이벤트 (`event: workers_snapshot`, `data`는 WorkersSnapshot JSON)"
           content:
             text/event-stream:
               schema:
                 type: string
         "503":
-          description: 동시 SSE 연결 상한 초과 (`sse_max_clients_reached`, `Retry-After: 5`)
+          description: "동시 SSE 연결 상한 초과 (`sse_max_clients_reached`, `Retry-After: 5`)"
           content:
             application/json:
               schema:
