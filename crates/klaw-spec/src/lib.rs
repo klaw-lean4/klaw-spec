@@ -213,7 +213,9 @@ fn yaml_parse_flow(buf: &str, line_no: usize) -> Result<Option<usize>, String> {
             }
             b':' => {
                 let next = b.get(i + 1).copied();
-                if next.is_none() || next == Some(b' ') || next == Some(b'\t') {
+                if next.is_none()
+                    || matches!(next, Some(b' ' | b'\t' | b',' | b']' | b'}'))
+                {
                     if let Some(top) = stack.last_mut() {
                         if top.1 {
                             return Err(format!(
@@ -280,7 +282,8 @@ pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
             let trimmed = raw.trim();
             if !trimmed.is_empty() && !trimmed.starts_with('#') {
                 if yaml_leading_spaces(raw) > cont {
-                    if yaml_has_plain_colon_space(trimmed) || trimmed.trim_end().ends_with(':') {
+                    let plain_cont = yaml_strip_plain_comment(trimmed);
+                    if yaml_has_plain_colon_space(plain_cont) || plain_cont.trim_end().ends_with(':') {
                         return Err(format!(
                             "line {line_no}: unquoted `: ` inside a multi-line plain scalar — quote the value"
                         ));
@@ -764,6 +767,9 @@ mod tests {
         assert!(validate_openapi_yaml_syntax("a: foo:\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: \"unterminated\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: >\n  plain: ok\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("description: first\n  second # comment: ok\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: { x: foo:, y: 1 }\n").is_err());
+        assert!(validate_openapi_yaml_syntax("a: [foo:]\n").is_ok());
     }
 
     #[test]
