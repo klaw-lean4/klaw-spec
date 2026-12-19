@@ -20,13 +20,13 @@
 | `klaw.spec.v1.store_abi` | `StoreManifestHeader` | [store_abi.schema.json](../../schemas/v1/store_abi.schema.json) | [store_abi.jsonl](../../vectors/v1/store_abi.jsonl) |
 | `klaw.spec.v1.api_worker` | `InputPin` | [api_worker.schema.json](../../schemas/v1/api_worker.schema.json) | [api_worker.jsonl](../../vectors/v1/api_worker.jsonl) |
 
-## 3. OpenAPI 3.1 미문서화 레거시 라우트 11개 정식 편입
+## 3. OpenAPI 3.1 전체 서빙·포털·원격 워커 라우트 34개 정식 편입
 
-[openapi.yaml](../../openapi/v1/openapi.yaml)의 `x-klaw-undocumented-legacy-routes`에 남아 있던 11개 서빙 경로(`/v1/search`, `/v1/laws`, `/v1/laws/{law_id}/graph`, `/v1/laws/{law_id}/citations`, `/v1/laws/{law_id}/delegations`, `/v1/laws/{law_id}/norms`, `/v1/laws/{law_id}/timeline`, `/v1/findings/summary`, `/v1/stats`, `/v1/metrics`, `/v1/version`)를 모두 `paths:` 및 `components/schemas:`로 승격하여 총 21개 경로의 `operationId`·파라미터·응답 스키마 참조 무결성을 `cargo test`로 강제합니다.
+[openapi.yaml](../../openapi/v1/openapi.yaml)의 `x-klaw-undocumented-legacy-routes`에 남아 있던 11개 서빙 경로(`/v1/search`, `/v1/laws`, `/v1/laws/{law_id}/graph`, `/v1/laws/{law_id}/citations`, `/v1/laws/{law_id}/delegations`, `/v1/laws/{law_id}/norms`, `/v1/laws/{law_id}/timeline`, `/v1/findings/summary`, `/v1/stats`, `/v1/metrics`, `/v1/version`)와 포털·원격 워커 잡 큐 13개 경로(`/v1/openapi.yaml`, `/v1/pipeline/status`, `/v1/metrics/summary`, `/v1/workers`, `/v1/workers/stream`, `/v1/workers/heartbeat`, `/v1/workers/config`, `/v1/workers/jobs`, `/v1/workers/jobs/claim`, `/v1/workers/jobs/{job_id}`, `/v1/workers/jobs/{job_id}/result`, `/v1/workers/jobs/{job_id}/cancel`, `/v1/reviews`)를 모두 `paths:` 및 `components/schemas:`로 승격하여 총 34개 경로의 `operationId`·파라미터·응답 스키마 참조 무결성을 `cargo test`로 강제합니다.
 
 ## 4. 인간 승인 게이트 (Human Freeze Checklist)
 
 - [x] 7대 JSON Schema ↔ Rust 타입 0-드리프트 검증 (`schemas_v1_match_rust_types`)
 - [x] 7대 골든 벡터 `StreamHeader` + 왕복 직렬화 검증 (`vectors_v1_roundtrip`)
-- [x] OpenAPI 11개 미문서화 라우트 승격 및 `$ref`·`operationId` 정합성 검증 (`openapi_v1_contract_is_complete`)
+- [x] OpenAPI 34개 전체 라우트(레거시 11개 + 포털·원격 워커 잡 큐 13개 포함) 승격 및 `$ref`·`operationId` 정합성 검증 (`openapi_v1_contract_is_complete_and_rejects_drift`)
 - [ ] 하위 저장소 왕복 연동 확인 후 인간 소유자가 `Cargo.toml` 및 `openapi.yaml` 버전을 `1.0.0`으로 동결 및 태그 발행
