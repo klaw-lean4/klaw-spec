@@ -314,21 +314,70 @@ mod tests {
     }
 
     fn worker_queue_schema_matches_serve(yaml: &str) -> bool {
-        schema_required_fields(yaml, "WorkersSnapshot")
-            == Some(vec!["nodes", "jobs", "jobs_total"])
+        !yaml.contains("operationId: updatePipelineStatus")
+            && !yaml.contains("operationId: updateMetricsSummary")
+            && yaml.contains("$ref: \"#/components/schemas/WorkerJobResultResponse\"")
+            && !yaml.contains("last_seen_secs:")
+            && schema_required_fields(yaml, "MetricsSummaryResponse")
+                == Some(vec![
+                    "uptime_sec",
+                    "requests_total",
+                    "errors_total",
+                    "cache_304_hits",
+                    "etag_hit_rate_pct",
+                    "endpoints",
+                    "psql_pool",
+                    "workers",
+                    "observability",
+                ])
+            && schema_required_fields(yaml, "WorkerNode")
+                == Some(vec![
+                    "worker_id",
+                    "worker",
+                    "online",
+                    "last_heartbeat_age_sec",
+                    "cpu_pct",
+                    "free_disk_gb",
+                    "gpu",
+                    "gpu_busy",
+                    "vram_free_mb",
+                    "active_leases",
+                    "completed_jobs",
+                    "failed_jobs",
+                    "audit_pass_rate",
+                    "last_seen",
+                ])
+            && schema_required_fields(yaml, "WorkersSnapshot")
+                == Some(vec![
+                    "nodes",
+                    "jobs",
+                    "jobs_total",
+                    "audit_sample_bps",
+                    "determinism_failures",
+                    "min_idle_vram_mb",
+                    "heartbeat_interval_sec",
+                ])
             && schema_required_fields(yaml, "WorkerJob")
                 == Some(vec![
                     "job_id",
                     "shard_id",
                     "batch_kind",
-                    "kind",
                     "req_gpu",
                     "req_vram_mb",
                     "state",
-                    "status",
                     "attempts",
-                    "audit_sampled",
                     "updated_at",
+                ])
+            && schema_required_fields(yaml, "WorkerJobResultResponse")
+                == Some(vec!["ok", "job"])
+            && schema_required_fields(yaml, "ReviewRecord")
+                == Some(vec![
+                    "id",
+                    "law_id",
+                    "verdict",
+                    "status",
+                    "note",
+                    "reviewer",
                     "created_at",
                 ])
             && schema_required_fields(yaml, "PipelineStatusResponse")
@@ -408,9 +457,13 @@ mod tests {
         );
         assert!(!law_graph_schema_matches_serve(&drifted_graph));
         let drifted_worker = yaml.replace(
-            "required: [nodes, jobs, jobs_total]",
+            "required: [nodes, jobs, jobs_total, audit_sample_bps, determinism_failures, min_idle_vram_mb, heartbeat_interval_sec]",
             "required: [nodes, jobs]",
         );
         assert!(!worker_queue_schema_matches_serve(&drifted_worker));
+        let phantom_post = format!("{yaml}\noperationId: updatePipelineStatus\n");
+        assert!(!worker_queue_schema_matches_serve(&phantom_post));
+        let leaked_skip = format!("{yaml}\nlast_seen_secs: {{ type: number }}\n");
+        assert!(!worker_queue_schema_matches_serve(&leaked_skip));
     }
 }

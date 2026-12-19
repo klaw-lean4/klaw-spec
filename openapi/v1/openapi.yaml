@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: Klaw Plane 2 Read-Only Query API
+  title: Klaw Plane 2 Query & Worker Queue API
   version: 0.1.0
   description: >
-    Klaw 2-Plane 아키텍처(#388 Part 5)의 읽기 전용 서빙 계약.
+    Klaw 2-Plane 아키텍처(#388 Part 5)의 읽기 전용 조회 계약 및 포털/원격 워커 잡 큐 제어 계약.
     기준일(`as_of`) 미지정 시 Plane 1 로컬 CSR 그래프(`klaw.graph`)로, 과거 기준일 지정 시
     Plane 2 PostgreSQL 17 `daterange`(`valid @> as_of`)로 라우팅하여 시점 불일치(temporal skew)를 차단한다.
   license:
@@ -260,22 +260,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PipelineStatusResponse"
-    post:
-      operationId: updatePipelineStatus
-      summary: 포털 파이프라인 상태 스냅샷 갱신
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-      responses:
-        "200":
-          description: 갱신 결과
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/PipelineStatusResponse"
   /v1/metrics/summary:
     get:
       operationId: getMetricsSummary
@@ -283,22 +267,6 @@ paths:
       responses:
         "200":
           description: 메트릭 요약 응답
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/MetricsSummaryResponse"
-    post:
-      operationId: updateMetricsSummary
-      summary: 메트릭 요약 상태 갱신
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-      responses:
-        "200":
-          description: 갱신된 메트릭 요약
           content:
             application/json:
               schema:
@@ -430,17 +398,29 @@ paths:
               $ref: "#/components/schemas/WorkerJobResultRequest"
       responses:
         "200":
-          description: 결과 반영된 잡 메타데이터(응답 크기 상한 보호를 위해 블롭 제외)
+          description: 결과 반영 봉투(`ok`, 선택적 `idempotent`, 블롭 제외 `job`)
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/WorkerJob"
+                $ref: "#/components/schemas/WorkerJobResultResponse"
         "400":
           description: 잘못된 status 또는 JSON
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: 해당 배치 잡 없음
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "409":
           description: 리스 소유 워커 불일치(lease_owner_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/workers/jobs/{job_id}/cancel:
     post:
       operationId: cancelWorkerJob
@@ -1079,10 +1059,59 @@ components:
             check_buckets_ready: { type: integer }
     MetricsSummaryResponse:
       type: object
-      additionalProperties: true
+      required: [uptime_sec, requests_total, errors_total, cache_304_hits, etag_hit_rate_pct, endpoints, psql_pool, workers, observability]
+      properties:
+        uptime_sec: { type: number }
+        requests_total: { type: integer }
+        errors_total: { type: integer }
+        cache_304_hits: { type: integer }
+        etag_hit_rate_pct: { type: number }
+        endpoints:
+          type: array
+          items:
+            type: object
+            required: [endpoint, requests, errors, not_modified, avg_latency_us]
+            properties:
+              endpoint: { type: string }
+              requests: { type: integer }
+              errors: { type: integer }
+              not_modified: { type: integer }
+              avg_latency_us: { type: number }
+        psql_pool:
+          type: object
+          required: [spawns, reuses, respawns, queries, waits, wait_timeouts, query_timeouts, session_resets, discards, wait_us_total, idle, in_use, max_size]
+          properties:
+            spawns: { type: integer }
+            reuses: { type: integer }
+            respawns: { type: integer }
+            queries: { type: integer }
+            waits: { type: integer }
+            wait_timeouts: { type: integer }
+            query_timeouts: { type: integer }
+            session_resets: { type: integer }
+            discards: { type: integer }
+            wait_us_total: { type: integer }
+            idle: { type: integer }
+            in_use: { type: integer }
+            max_size: { type: integer }
+        workers:
+          type: object
+          required: [total, online, gpu_idle, queued_jobs, running_jobs, leases_active, completed_jobs_reported, failed_jobs_reported]
+          properties:
+            total: { type: integer }
+            online: { type: integer }
+            gpu_idle: { type: integer }
+            queued_jobs: { type: integer }
+            running_jobs: { type: integer }
+            leases_active: { type: integer }
+            completed_jobs_reported: { type: integer }
+            failed_jobs_reported: { type: integer }
+        observability:
+          type: object
+          additionalProperties: true
     WorkerNode:
       type: object
-      required: [worker_id, online, last_heartbeat_age_sec, cpu_pct, free_disk_gb, gpu, gpu_busy, vram_free_mb, active_leases, completed_jobs, failed_jobs, audit_pass_rate]
+      required: [worker_id, worker, online, last_heartbeat_age_sec, cpu_pct, free_disk_gb, gpu, gpu_busy, vram_free_mb, active_leases, completed_jobs, failed_jobs, audit_pass_rate, last_seen]
       properties:
         worker_id: { type: string }
         worker: { type: string }
@@ -1091,8 +1120,8 @@ components:
         cpu_pct: { type: number }
         free_disk_gb: { type: number }
         gpu: { type: boolean }
-        gpu_name: { type: [string, "null"] }
-        gpu_backend: { type: [string, "null"] }
+        gpu_name: { type: string }
+        gpu_backend: { type: string }
         gpu_busy: { type: boolean }
         vram_free_mb: { type: integer }
         active_leases: { type: integer }
@@ -1100,10 +1129,9 @@ components:
         failed_jobs: { type: integer }
         audit_pass_rate: { type: number }
         last_seen: { type: number }
-        last_seen_secs: { type: number }
     WorkerJob:
       type: object
-      required: [job_id, shard_id, batch_kind, kind, req_gpu, req_vram_mb, state, status, attempts, audit_sampled, updated_at, created_at]
+      required: [job_id, shard_id, batch_kind, req_gpu, req_vram_mb, state, attempts, updated_at]
       properties:
         job_id: { type: string }
         shard_id: { type: string }
@@ -1131,7 +1159,7 @@ components:
         result_b64_len: { type: integer }
     WorkersSnapshot:
       type: object
-      required: [nodes, jobs, jobs_total]
+      required: [nodes, jobs, jobs_total, audit_sample_bps, determinism_failures, min_idle_vram_mb, heartbeat_interval_sec]
       properties:
         nodes:
           type: array
@@ -1217,16 +1245,26 @@ components:
             - type: "null"
     WorkerJobResultRequest:
       type: object
-      required: [worker_id, status]
+      description: worker_id 미지정 시 별칭 worker를 허용하며, status 생략 시 completed로 처리한다.
       properties:
         worker_id: { type: string }
+        worker: { type: string }
         status:
           type: string
           enum: [completed, failed]
+          default: completed
         summary: { type: string }
         duration_ms: { type: integer }
         result_b64: { type: string }
         backend: { type: string }
+    WorkerJobResultResponse:
+      type: object
+      required: [ok, job]
+      properties:
+        ok: { type: boolean }
+        idempotent: { type: boolean }
+        job:
+          $ref: "#/components/schemas/WorkerJob"
     WorkerJobCancelResponse:
       type: object
       required: [ok, job_id]
@@ -1236,12 +1274,14 @@ components:
         idempotent: { type: boolean }
     ReviewRecord:
       type: object
-      required: [id, verdict]
+      required: [id, law_id, verdict, status, note, reviewer, created_at]
       properties:
         id: { type: string }
-        law_id: { type: [string, "null"] }
+        law_id: { type: string }
+        art: { type: [integer, "null"] }
         finding_id: { type: [string, "null"] }
         verdict: { type: string }
+        status: { type: string }
         note: { type: string }
         reviewer: { type: string }
         created_at: { type: string }
