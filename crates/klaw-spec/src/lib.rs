@@ -2,6 +2,7 @@ pub mod api_worker;
 pub mod ast;
 pub mod bill_patch;
 pub mod common;
+pub mod sem_cache;
 pub mod sentence_ir;
 pub mod snapshot;
 pub mod store_abi;
@@ -14,6 +15,7 @@ pub use ast::{
 };
 pub use bill_patch::{LegislativePatch, PartialAmendOp};
 pub use common::{Conservation, ConservationError, StreamHeader};
+pub use sem_cache::{MerkleManifestFooter, SemArticleTuple, SemCacheContractRecord, SemManifestEntry, SemMetaHeader, ShardManifestEntry};
 pub use sentence_ir::{ClauseParseResult, ClauseReading};
 pub use snapshot::{CorpusKind, SnapshotManifest};
 pub use store_abi::{SectionDigest, StoreManifestHeader};
@@ -551,6 +553,10 @@ mod tests {
                 "api_worker.schema.json",
                 serde_json::to_value(schema_for!(InputPin)).unwrap(),
             ),
+            (
+                "sem_cache.schema.json",
+                serde_json::to_value(schema_for!(SemCacheContractRecord)).unwrap(),
+            ),
         ];
 
         let dir = repo_root().join("schemas").join("v1");
@@ -618,6 +624,7 @@ mod tests {
         roundtrip_jsonl::<FindingRecord>("verification.jsonl");
         roundtrip_jsonl::<StoreManifestHeader>("store_abi.jsonl");
         roundtrip_jsonl::<InputPin>("api_worker.jsonl");
+        roundtrip_jsonl::<SemCacheContractRecord>("sem_cache.jsonl");
     }
 
     #[test]
