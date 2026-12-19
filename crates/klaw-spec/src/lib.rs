@@ -317,7 +317,26 @@ mod tests {
         !yaml.contains("operationId: updatePipelineStatus")
             && !yaml.contains("operationId: updateMetricsSummary")
             && yaml.contains("$ref: \"#/components/schemas/WorkerJobResultResponse\"")
+            && yaml.contains("$ref: \"#/components/schemas/ObservabilitySnapshot\"")
+            && yaml.contains("gpu_name: { type: string }")
+            && yaml.contains("gpu_backend: { type: string }")
+            && yaml.contains("req_vram_mb: { type: integer }")
             && !yaml.contains("last_seen_secs:")
+            && schema_required_fields(yaml, "ErrorResponse")
+                == Some(vec!["error", "message"])
+            && schema_required_fields(yaml, "SseMaxClientsErrorResponse")
+                == Some(vec!["ok", "error", "max_clients"])
+            && schema_required_fields(yaml, "ObservabilitySnapshot")
+                == Some(vec![
+                    "http",
+                    "sse",
+                    "workers",
+                    "plane2",
+                    "graph",
+                    "verify",
+                    "norms",
+                    "storage",
+                ])
             && schema_required_fields(yaml, "MetricsSummaryResponse")
                 == Some(vec![
                     "uptime_sec",
@@ -374,6 +393,8 @@ mod tests {
                 == Some(vec![
                     "id",
                     "law_id",
+                    "art",
+                    "finding_id",
                     "verdict",
                     "status",
                     "note",
@@ -465,5 +486,15 @@ mod tests {
         assert!(!worker_queue_schema_matches_serve(&phantom_post));
         let leaked_skip = format!("{yaml}\nlast_seen_secs: {{ type: number }}\n");
         assert!(!worker_queue_schema_matches_serve(&leaked_skip));
+        let missing_err_schema = yaml.replace("    ErrorResponse:", "    LegacyErrorResponse:");
+        assert!(!worker_queue_schema_matches_serve(&missing_err_schema));
+        assert!(validate_openapi_contract_str(&missing_err_schema, &required).is_err());
+        let drifted_gpu_type = yaml.replace("gpu_name: { type: string }", "gpu_name: { type: [string, \"null\"] }");
+        assert!(!worker_queue_schema_matches_serve(&drifted_gpu_type));
+        let open_obs = yaml.replace(
+            "$ref: \"#/components/schemas/ObservabilitySnapshot\"",
+            "type: object",
+        );
+        assert!(!worker_queue_schema_matches_serve(&open_obs));
     }
 }

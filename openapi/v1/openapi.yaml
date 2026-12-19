@@ -286,13 +286,23 @@ paths:
     get:
       operationId: streamWorkersSnapshot
       summary: 원격 워커 및 배치 잡 상태 실시간 SSE 스트림
+      description: >
+        연결 직후 및 워커·잡 상태 변경 시 `event: workers_snapshot`, `id: <rev>`,
+        `data: <WorkersSnapshot JSON>` 프레임을 전송하고 유휴 시 주기적 SSE 핑을 보낸다.
+        동시 SSE 클라이언트 상한 도달 시 `Retry-After: 5` 헤더와 함께 503을 반환한다.
       responses:
         "200":
-          description: text/event-stream 실시간 워커 스냅샷 이벤트
+          description: text/event-stream 실시간 워커 스냅샷 이벤트 (`event: workers_snapshot`, `data`는 WorkersSnapshot JSON)
           content:
             text/event-stream:
               schema:
                 type: string
+        "503":
+          description: 동시 SSE 연결 상한 초과 (`sse_max_clients_reached`, `Retry-After: 5`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SseMaxClientsErrorResponse"
   /v1/workers/heartbeat:
     post:
       operationId: postWorkerHeartbeat
@@ -311,7 +321,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/WorkerHeartbeatResponse"
         "400":
-          description: 잘못된 JSON 또는 worker_id 누락
+          description: 잘못된 JSON 또는 worker_id/worker/alias 누락
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/workers/config:
     post:
       operationId: updateWorkersConfig
@@ -331,6 +345,10 @@ paths:
                 $ref: "#/components/schemas/WorkerConfigResponse"
         "400":
           description: 잘못된 JSON 요청
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/workers/jobs:
     post:
       operationId: createWorkerJob
@@ -350,6 +368,10 @@ paths:
                 $ref: "#/components/schemas/WorkerJob"
         "400":
           description: 잘못된 JSON 요청
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/workers/jobs/claim:
     post:
       operationId: claimWorkerJob
@@ -368,7 +390,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/WorkerJobClaimResponse"
         "400":
-          description: worker_id 누락 또는 잘못된 JSON
+          description: worker_id/worker 누락 또는 잘못된 JSON
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/workers/jobs/{job_id}:
     get:
       operationId: getWorkerJob
@@ -384,6 +410,10 @@ paths:
                 $ref: "#/components/schemas/WorkerJob"
         "404":
           description: 해당 배치 잡 없음
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/workers/jobs/{job_id}/result:
     post:
       operationId: reportWorkerJobResult
@@ -436,8 +466,16 @@ paths:
                 $ref: "#/components/schemas/WorkerJobCancelResponse"
         "404":
           description: 해당 배치 잡 없음
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "409":
           description: 이미 완료·실패로 종료된 잡(already_finished)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/reviews:
     get:
       operationId: listReviews
@@ -475,6 +513,10 @@ paths:
                 $ref: "#/components/schemas/ReviewRecord"
         "400":
           description: 잘못된 JSON 요청
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/search:
     get:
       operationId: searchCorpus
@@ -1057,8 +1099,121 @@ components:
             lean_cert_theorem: { type: string }
             check_buckets_total: { type: integer }
             check_buckets_ready: { type: integer }
+    PsqlPoolStats:
+      type: object
+      additionalProperties: false
+      required: [spawns, reuses, respawns, queries, waits, wait_timeouts, query_timeouts, session_resets, discards, wait_us_total, idle, in_use, max_size]
+      properties:
+        spawns: { type: integer }
+        reuses: { type: integer }
+        respawns: { type: integer }
+        queries: { type: integer }
+        waits: { type: integer }
+        wait_timeouts: { type: integer }
+        query_timeouts: { type: integer }
+        session_resets: { type: integer }
+        discards: { type: integer }
+        wait_us_total: { type: integer }
+        idle: { type: integer }
+        in_use: { type: integer }
+        max_size: { type: integer }
+    ObservabilitySnapshot:
+      type: object
+      additionalProperties: false
+      required: [http, sse, workers, plane2, graph, verify, norms, storage]
+      properties:
+        http:
+          type: object
+          additionalProperties: false
+          required: [pool_size, sse_configured_max, sse_max]
+          properties:
+            pool_size: { type: integer }
+            sse_configured_max: { type: integer }
+            sse_max: { type: integer }
+        sse:
+          type: object
+          additionalProperties: false
+          required: [active, opened_total, closed_total, rejected_total, counter_underflows_total]
+          properties:
+            active: { type: integer }
+            opened_total: { type: integer }
+            closed_total: { type: integer }
+            rejected_total: { type: integer }
+            counter_underflows_total: { type: integer }
+        workers:
+          type: object
+          additionalProperties: false
+          required: [total, online, gpu_idle, leases_active, jobs_completed_reported, jobs_failed_reported, queued_jobs, running_jobs, jobs_claimed_total, jobs_completed_total, jobs_failed_total, result_duplicate_total, result_unleased_total, result_owner_mismatch_total, leases_acquired_total, leases_released_total]
+          properties:
+            total: { type: integer }
+            online: { type: integer }
+            gpu_idle: { type: integer }
+            leases_active: { type: integer }
+            jobs_completed_reported: { type: integer }
+            jobs_failed_reported: { type: integer }
+            queued_jobs: { type: integer }
+            running_jobs: { type: integer }
+            jobs_claimed_total: { type: integer }
+            jobs_completed_total: { type: integer }
+            jobs_failed_total: { type: integer }
+            result_duplicate_total: { type: integer }
+            result_unleased_total: { type: integer }
+            result_owner_mismatch_total: { type: integer }
+            leases_acquired_total: { type: integer }
+            leases_released_total: { type: integer }
+        plane2:
+          type: object
+          additionalProperties: false
+          required: [mode, psql_pool]
+          properties:
+            mode: { type: string }
+            psql_pool:
+              $ref: "#/components/schemas/PsqlPoolStats"
+        graph:
+          type: object
+          additionalProperties: false
+          required: [backing, requested_backing, backing_fallback, laws, articles, edges, ext_sentinels]
+          properties:
+            backing: { type: string }
+            requested_backing: { type: string }
+            backing_fallback: { type: boolean }
+            laws: { type: integer }
+            articles: { type: integer }
+            edges: { type: integer }
+            ext_sentinels: { type: integer }
+        verify:
+          type: object
+          additionalProperties: false
+          required: [requested, effective, full_sha256, seal_note]
+          properties:
+            requested: { type: string }
+            effective: { type: string }
+            full_sha256: { type: boolean }
+            seal_note: { type: [string, "null"] }
+        norms:
+          type: object
+          additionalProperties: false
+          required: [mode, index, index_note, prefetch, total, cached_laws, cache_bytes]
+          properties:
+            mode: { type: string }
+            index: { type: string }
+            index_note: { type: [string, "null"] }
+            prefetch: { type: string }
+            total: { type: integer }
+            cached_laws: { type: integer }
+            cache_bytes: { type: integer }
+        storage:
+          type: object
+          additionalProperties: false
+          required: [pack_format_readable]
+          properties:
+            pack_format_readable:
+              type: object
+              additionalProperties:
+                type: integer
     MetricsSummaryResponse:
       type: object
+      additionalProperties: false
       required: [uptime_sec, requests_total, errors_total, cache_304_hits, etag_hit_rate_pct, endpoints, psql_pool, workers, observability]
       properties:
         uptime_sec: { type: number }
@@ -1070,6 +1225,7 @@ components:
           type: array
           items:
             type: object
+            additionalProperties: false
             required: [endpoint, requests, errors, not_modified, avg_latency_us]
             properties:
               endpoint: { type: string }
@@ -1078,24 +1234,10 @@ components:
               not_modified: { type: integer }
               avg_latency_us: { type: number }
         psql_pool:
-          type: object
-          required: [spawns, reuses, respawns, queries, waits, wait_timeouts, query_timeouts, session_resets, discards, wait_us_total, idle, in_use, max_size]
-          properties:
-            spawns: { type: integer }
-            reuses: { type: integer }
-            respawns: { type: integer }
-            queries: { type: integer }
-            waits: { type: integer }
-            wait_timeouts: { type: integer }
-            query_timeouts: { type: integer }
-            session_resets: { type: integer }
-            discards: { type: integer }
-            wait_us_total: { type: integer }
-            idle: { type: integer }
-            in_use: { type: integer }
-            max_size: { type: integer }
+          $ref: "#/components/schemas/PsqlPoolStats"
         workers:
           type: object
+          additionalProperties: false
           required: [total, online, gpu_idle, queued_jobs, running_jobs, leases_active, completed_jobs_reported, failed_jobs_reported]
           properties:
             total: { type: integer }
@@ -1107,10 +1249,10 @@ components:
             completed_jobs_reported: { type: integer }
             failed_jobs_reported: { type: integer }
         observability:
-          type: object
-          additionalProperties: true
+          $ref: "#/components/schemas/ObservabilitySnapshot"
     WorkerNode:
       type: object
+      additionalProperties: false
       required: [worker_id, worker, online, last_heartbeat_age_sec, cpu_pct, free_disk_gb, gpu, gpu_busy, vram_free_mb, active_leases, completed_jobs, failed_jobs, audit_pass_rate, last_seen]
       properties:
         worker_id: { type: string }
@@ -1131,6 +1273,7 @@ components:
         last_seen: { type: number }
     WorkerJob:
       type: object
+      additionalProperties: false
       required: [job_id, shard_id, batch_kind, req_gpu, req_vram_mb, state, attempts, updated_at]
       properties:
         job_id: { type: string }
@@ -1159,6 +1302,7 @@ components:
         result_b64_len: { type: integer }
     WorkersSnapshot:
       type: object
+      additionalProperties: false
       required: [nodes, jobs, jobs_total, audit_sample_bps, determinism_failures, min_idle_vram_mb, heartbeat_interval_sec]
       properties:
         nodes:
@@ -1176,23 +1320,33 @@ components:
         heartbeat_interval_sec: { type: integer }
     WorkerHeartbeatRequest:
       type: object
-      required: [worker_id]
+      additionalProperties: false
+      description: >
+        식별자는 worker_id(또는 별칭 worker, alias 중 최소 1개 필수)로 전달한다.
+        cpu_pct는 cpu 별칭을, active_leases는 leases 별칭을 허용하며, 카운터 생략 시 직전 노드 값을 유지한다.
       properties:
         worker_id: { type: string }
-        online: { type: boolean }
+        worker: { type: string }
+        alias: { type: string }
+        online: { type: boolean, default: true }
         gpu: { type: [boolean, string] }
         gpu_name: { type: string }
         gpu_backend: { type: string }
-        gpu_busy: { type: boolean }
-        vram_free_mb: { type: integer }
-        cpu_pct: { type: number }
-        free_disk_gb: { type: number }
+        gpu_busy: { type: boolean, default: false }
+        vram_free_mb: { type: integer, default: 0 }
+        cpu_pct: { type: number, default: 0.0 }
+        cpu: { type: number }
+        free_disk_gb: { type: number, default: 0.0 }
         active_leases: { type: integer }
+        leases: { type: integer }
         completed_jobs: { type: integer }
         failed_jobs: { type: integer }
-        audit_pass_rate: { type: number }
+        audit_pass_rate: { type: number, default: 100.0 }
+        audit_sample_bps: { type: integer }
+        determinism_failures: { type: integer }
     WorkerHeartbeatResponse:
       type: object
+      additionalProperties: false
       required: [ok, node, audit_sample_bps, determinism_failures, min_idle_vram_mb, heartbeat_interval_sec]
       properties:
         ok: { type: boolean }
@@ -1204,12 +1358,14 @@ components:
         heartbeat_interval_sec: { type: integer }
     WorkerConfigUpdate:
       type: object
+      additionalProperties: false
       properties:
         min_idle_vram_mb: { type: integer }
         heartbeat_interval_sec: { type: integer }
         audit_sample_bps: { type: integer }
     WorkerConfigResponse:
       type: object
+      additionalProperties: false
       required: [ok, min_idle_vram_mb, heartbeat_interval_sec, audit_sample_bps]
       properties:
         ok: { type: boolean }
@@ -1218,24 +1374,32 @@ components:
         audit_sample_bps: { type: integer }
     WorkerJobCreateRequest:
       type: object
+      additionalProperties: false
+      description: >
+        batch_kind 미지정 시 별칭 kind 또는 기본값 gpu_earley_batch를 사용한다.
+        req_gpu 기본값은 batch_kind != "shard_verify"이며, req_vram_mb(별칭 vram_mb) 기본값은 req_gpu일 때 1536, 아니면 0이다.
       properties:
-        shard_id: { type: string }
-        batch_kind: { type: string }
+        shard_id: { type: string, default: law_p01 }
+        batch_kind: { type: string, default: gpu_earley_batch }
         kind: { type: string }
         req_gpu: { type: boolean }
         req_vram_mb: { type: integer }
+        vram_mb: { type: integer }
         payload_b64: { type: string }
     WorkerJobClaimRequest:
       type: object
-      required: [worker_id]
+      additionalProperties: false
+      description: worker_id 미지정 시 별칭 worker를 허용한다(둘 중 하나 필수).
       properties:
         worker_id: { type: string }
+        worker: { type: string }
         allowed_job_kinds:
           type: array
           items: { type: string }
-        vram_free_mb: { type: integer }
+        vram_free_mb: { type: integer, default: 0 }
     WorkerJobClaimResponse:
       type: object
+      additionalProperties: false
       required: [ok, job]
       properties:
         ok: { type: boolean }
@@ -1245,6 +1409,7 @@ components:
             - type: "null"
     WorkerJobResultRequest:
       type: object
+      additionalProperties: false
       description: worker_id 미지정 시 별칭 worker를 허용하며, status 생략 시 completed로 처리한다.
       properties:
         worker_id: { type: string }
@@ -1259,6 +1424,7 @@ components:
         backend: { type: string }
     WorkerJobResultResponse:
       type: object
+      additionalProperties: false
       required: [ok, job]
       properties:
         ok: { type: boolean }
@@ -1267,6 +1433,7 @@ components:
           $ref: "#/components/schemas/WorkerJob"
     WorkerJobCancelResponse:
       type: object
+      additionalProperties: false
       required: [ok, job_id]
       properties:
         ok: { type: boolean }
@@ -1274,7 +1441,8 @@ components:
         idempotent: { type: boolean }
     ReviewRecord:
       type: object
-      required: [id, law_id, verdict, status, note, reviewer, created_at]
+      additionalProperties: false
+      required: [id, law_id, art, finding_id, verdict, status, note, reviewer, created_at]
       properties:
         id: { type: string }
         law_id: { type: string }
@@ -1287,17 +1455,30 @@ components:
         created_at: { type: string }
     ErrorResponse:
       type: object
+      additionalProperties: false
       required: [error, message]
       properties:
         error: { type: string }
         message: { type: string }
+    SseMaxClientsErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, error, max_clients]
+      properties:
+        ok: { type: boolean }
+        error: { type: string }
+        max_clients: { type: integer }
     ReviewCreateRequest:
       type: object
+      additionalProperties: false
+      description: verdict 미지정 시 별칭 status 또는 기본값 needs_discussion을 사용한다.
       properties:
-        law_id: { type: string }
+        law_id: { type: string, default: "" }
+        art: { type: integer }
         finding_id: { type: [string, integer] }
-        verdict: { type: string }
-        note: { type: string }
-        reviewer: { type: string }
+        verdict: { type: string, default: needs_discussion }
+        status: { type: string }
+        note: { type: string, default: "" }
+        reviewer: { type: string, default: reviewer }
 # Undocumented legacy klaw-serve routes tracked for v1 migration (0 remaining)
 x-klaw-undocumented-legacy-routes: []
