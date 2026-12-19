@@ -182,8 +182,11 @@ fn yaml_parse_flow(buf: &str, line_no: usize) -> Result<Option<usize>, String> {
                 }
             }
         }
-        if c == b'#' && (i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t') {
-            break;
+        if c == b'#' && (i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n')) {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
         }
         match c {
             b'[' | b'{' => {
@@ -252,6 +255,31 @@ fn yaml_has_plain_colon_space(s: &str) -> bool {
     (0..b.len().saturating_sub(1)).any(|i| b[i] == b':' && (b[i + 1] == b' ' || b[i + 1] == b'\t'))
 }
 
+/// Strips optional leading YAML node properties (`&anchor`, `!tag`, `!!tag`) separated by
+/// horizontal whitespace so anchored/tagged scalars and collections dispatch to their actual kind.
+fn yaml_strip_node_properties(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start_matches([' ', '\t']);
+        if s.starts_with('&') || s.starts_with('!') {
+            let tok_len = s
+                .bytes()
+                .take_while(|b| !matches!(*b, b' ' | b'\t'))
+                .count();
+            let tok = &s[..tok_len];
+            if tok == "&" || tok == "!" || tok == "!!" {
+                return s;
+            }
+            let after = &s[tok_len..];
+            if after.is_empty() {
+                return "";
+            }
+            s = after;
+        } else {
+            return s;
+        }
+    }
+}
+
 /// Rejects unquoted `: ` (mapping value indicator) inside plain scalars of the OpenAPI YAML,
 /// the error class that makes PyYAML raise `ScannerError: mapping values are not allowed here`
 /// (e.g. `description: foo (bar: baz)`). Quoted scalars, block scalars (`>`/`|`), comments,
@@ -300,7 +328,7 @@ pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
                 flow_buf = Some((buf, start_line));
                 continue;
             }
-            buf.push(' ');
+            buf.push('\n');
             buf.push_str(trimmed);
             match yaml_parse_flow(&buf, start_line)? {
                 None => {
@@ -368,7 +396,7 @@ pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
             let mut i = 0;
             while i < bytes.len() {
                 let c = bytes[i];
-                if c == b'"' || c == b'\'' {
+                if depth > 0 && (c == b'"' || c == b'\'') {
                     match yaml_skip_quoted(bytes, i) {
                         Some(j) => {
                             i = j;
@@ -394,10 +422,11 @@ pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
             }
         }
 
-        let node: &str = match sep {
+        let raw_node: &str = match sep {
             Some(k) => rest[k + 1..].trim_start_matches([' ', '\t']),
             None => rest,
         };
+        let node = yaml_strip_node_properties(raw_node);
         if node.is_empty() || node.starts_with('#') {
             continue;
         }
@@ -405,15 +434,17 @@ pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
         let nb = node.as_bytes();
         if nb[0] == b'>' || nb[0] == b'|' {
             let header = node[1..].split('#').next().unwrap_or("").trim();
-            if !header
-                .bytes()
-                .all(|b| matches!(b, b'+' | b'-' | b'1'..=b'9'))
+            let chomp_count = header.bytes().filter(|b| matches!(b, b'+' | b'-')).count();
+            let indent_count = header.bytes().filter(|b| matches!(b, b'1'..=b'9')).count();
+            if chomp_count > 1
+                || indent_count > 1
+                || chomp_count + indent_count != header.len()
             {
                 return Err(format!(
                     "line {line_no}: invalid block scalar header `{node}`"
                 ));
             }
-            block_parent = Some(indent);
+            block_parent = Some(if sep.is_some() { col } else { indent });
             continue;
         }
         if nb[0] == b'"' || nb[0] == b'\'' {
@@ -769,7 +800,24 @@ mod tests {
         assert!(validate_openapi_yaml_syntax("a: >\n  plain: ok\n").is_ok());
         assert!(validate_openapi_yaml_syntax("description: first\n  second # comment: ok\n").is_ok());
         assert!(validate_openapi_yaml_syntax("a: { x: foo:, y: 1 }\n").is_err());
+        assert!(validate_openapi_yaml_syntax("a: { type: string: }\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: [foo:]\n").is_ok());
+        // Sequence item block scalar must not swallow sibling mapping keys at `col`.
+        assert!(validate_openapi_yaml_syntax(
+            "items:\n  - description: >\n      block: ok\n    summary: \"quoted: ok\"\n"
+        )
+        .is_ok());
+        assert!(validate_openapi_yaml_syntax(
+            "items:\n  - description: >\n      block: ok\n    summary: bad: unquoted\n"
+        )
+        .is_err());
+        // Anchors/tags, mid-plain apostrophes, multi-line flow comments, and invalid block headers.
+        assert!(validate_openapi_yaml_syntax("a: &x { type: string }\nb: !!str \"c: d\"\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("items:\n  - it's fine\n  - it's: bad: plain\n").is_err());
+        assert!(validate_openapi_yaml_syntax("items:\n  - it's fine\nit's: ok\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: [\n  x, # comment: ok\n  y\n]\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: >-2\n  ok\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: >-+-\n  bad\n").is_err());
     }
 
     #[test]
