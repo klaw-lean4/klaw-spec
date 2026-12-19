@@ -252,6 +252,67 @@ mod tests {
         assert!(serde_json::from_str::<InputPin>(bad).is_err());
     }
 
+    fn schema_required_fields<'a>(yaml: &'a str, schema: &str) -> Option<Vec<&'a str>> {
+        let header = format!("    {schema}:");
+        let mut in_schema = false;
+        for line in yaml.lines() {
+            if line == header {
+                in_schema = true;
+                continue;
+            }
+            if !in_schema {
+                continue;
+            }
+            if !line.is_empty() && !line.starts_with("      ") {
+                return None;
+            }
+            if let Some(rest) = line.strip_prefix("      required:") {
+                let inner = rest.trim().strip_prefix('[')?.strip_suffix(']')?;
+                return Some(
+                    inner
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+            }
+        }
+        None
+    }
+
+    /// `/v1/laws/{law_id}/graph` 스키마가 klaw-store `klaw-serve` 의 GraphLawNode/
+    /// GraphLawEdge/LawGraphResponse 직렬화 필드와 1:1 인지 확인한다 (INV-01).
+    fn law_graph_schema_matches_serve(yaml: &str) -> bool {
+        schema_required_fields(yaml, "LawGraphNode")
+            == Some(vec![
+                "law_id",
+                "name",
+                "level",
+                "kind",
+                "relation",
+                "defect_count",
+                "grade_counts",
+            ])
+            && schema_required_fields(yaml, "LawGraphEdge")
+                == Some(vec![
+                    "from",
+                    "to",
+                    "relation",
+                    "article_ref",
+                    "has_defect",
+                    "grade",
+                    "summary",
+                ])
+            && schema_required_fields(yaml, "LawGraphResponse")
+                == Some(vec![
+                    "center",
+                    "nodes",
+                    "edges",
+                    "total_neighbors",
+                    "defective_neighbors",
+                ])
+    }
+
     #[test]
     fn openapi_v1_contract_is_complete_and_rejects_drift() {
         let openapi_path = repo_root().join("openapi").join("v1").join("openapi.yaml");
@@ -293,5 +354,16 @@ mod tests {
 
         let broken_ref = yaml.replace("#/components/schemas/StoreStats", "#/components/schemas/MissingType");
         assert!(validate_openapi_contract_str(&broken_ref, &required).is_err());
+
+        // [INV-01/INV-10] /v1/laws/{law_id}/graph 응답 스키마는 실제 klaw-serve 응답 구조체와 1:1 이어야 한다.
+        assert!(
+            law_graph_schema_matches_serve(&yaml),
+            "LawGraphResponse/LawGraphNode/LawGraphEdge must match klaw-serve serialization"
+        );
+        let drifted_graph = yaml.replace(
+            "required: [center, nodes, edges, total_neighbors, defective_neighbors]",
+            "required: [center_law_id, nodes, edges]",
+        );
+        assert!(!law_graph_schema_matches_serve(&drifted_graph));
     }
 }

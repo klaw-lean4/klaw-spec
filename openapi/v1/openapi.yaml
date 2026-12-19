@@ -300,8 +300,8 @@ paths:
           schema:
             type: integer
             minimum: 1
-            maximum: 500
-            default: 100
+            maximum: 200
+            default: 50
       responses:
         "200":
           description: 조건에 부합하는 법령 판본 목록
@@ -672,13 +672,29 @@ components:
             $ref: "#/components/schemas/SearchHit"
     LawGraphNode:
       type: object
-      required: [law_id, name, kind, level]
+      required: [law_id, name, level, kind, relation, defect_count, grade_counts]
       properties:
         law_id: { type: string }
         name: { type: string }
-        kind: { type: string }
         level: { type: string }
+        kind: { type: string }
+        relation: { type: string }
         defect_count: { type: integer }
+        grade_counts:
+          type: object
+          additionalProperties:
+            type: integer
+    LawGraphEdge:
+      type: object
+      required: [from, to, relation, article_ref, has_defect, grade, summary]
+      properties:
+        from: { type: string }
+        to: { type: string }
+        relation: { type: string }
+        article_ref: { type: string }
+        has_defect: { type: boolean }
+        grade: { type: string }
+        summary: { type: string }
     LawRelationEdge:
       type: object
       required: [src_law_id, dst_law_id, edge_kind]
@@ -692,9 +708,10 @@ components:
         dst_art: { type: [string, "null"] }
     LawGraphResponse:
       type: object
-      required: [center_law_id, nodes, edges]
+      required: [center, nodes, edges, total_neighbors, defective_neighbors]
       properties:
-        center_law_id: { type: string }
+        center:
+          $ref: "#/components/schemas/LawGraphNode"
         nodes:
           type: array
           items:
@@ -702,7 +719,9 @@ components:
         edges:
           type: array
           items:
-            $ref: "#/components/schemas/LawRelationEdge"
+            $ref: "#/components/schemas/LawGraphEdge"
+        total_neighbors: { type: integer }
+        defective_neighbors: { type: integer }
     StoredNormItem:
       type: object
       required: [norm_key, law_id, law_name, jo, jo_br, para, item, modality, subj, act, text]
