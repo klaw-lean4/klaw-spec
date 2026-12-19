@@ -313,6 +313,28 @@ mod tests {
                 ])
     }
 
+    fn worker_queue_schema_matches_serve(yaml: &str) -> bool {
+        schema_required_fields(yaml, "WorkersSnapshot")
+            == Some(vec!["nodes", "jobs", "jobs_total"])
+            && schema_required_fields(yaml, "WorkerJob")
+                == Some(vec![
+                    "job_id",
+                    "shard_id",
+                    "batch_kind",
+                    "kind",
+                    "req_gpu",
+                    "req_vram_mb",
+                    "state",
+                    "status",
+                    "attempts",
+                    "audit_sampled",
+                    "updated_at",
+                    "created_at",
+                ])
+            && schema_required_fields(yaml, "PipelineStatusResponse")
+                == Some(vec!["plane1", "plane2", "gpu_engine"])
+    }
+
     #[test]
     fn openapi_v1_contract_is_complete_and_rejects_drift() {
         let openapi_path = repo_root().join("openapi").join("v1").join("openapi.yaml");
@@ -320,6 +342,9 @@ mod tests {
             .unwrap_or_else(|e| panic!("missing {}: {e}", openapi_path.display()));
         let required = [
             "/v1/health",
+            "/v1/openapi.yaml",
+            "/v1/pipeline/status",
+            "/v1/metrics/summary",
             "/v1/laws/{law_id}",
             "/v1/laws/{law_id}/articles",
             "/v1/laws/{law_id}/impact",
@@ -328,7 +353,17 @@ mod tests {
             "/v1/findings/{finding_id}",
             "/v1/cases",
             "/v1/cases/{law_id}",
+            "/v1/workers",
+            "/v1/workers/stream",
+            "/v1/workers/heartbeat",
+            "/v1/workers/config",
+            "/v1/workers/jobs",
+            "/v1/workers/jobs/claim",
+            "/v1/workers/jobs/{job_id}",
+            "/v1/workers/jobs/{job_id}/result",
+            "/v1/workers/jobs/{job_id}/cancel",
             "/v1/workers/{worker_id}",
+            "/v1/reviews",
             "/v1/search",
             "/v1/laws",
             "/v1/laws/{law_id}/graph",
@@ -343,27 +378,39 @@ mod tests {
         ];
         let count = validate_openapi_contract_str(&yaml, &required)
             .expect("openapi/v1/openapi.yaml must pass contract validation");
-        assert_eq!(count, 21);
+        assert_eq!(count, 34);
 
-        // Negative controls (INV-10): leftover undocumented route or broken $ref must fail.
+        // Negative controls (INV-10): leftover undocumented route, missing worker job route, or broken $ref must fail.
         let with_undoc = yaml.replace(
             "x-klaw-undocumented-legacy-routes: []",
             "x-klaw-undocumented-legacy-routes:\n  - path: /v1/stats\n    x-klaw-status: undocumented-legacy",
         );
         assert!(validate_openapi_contract_str(&with_undoc, &required).is_err());
 
+        let missing_job_route = yaml.replace("  /v1/workers/jobs/{job_id}:", "  /v1/workers/jobs_legacy:");
+        assert!(validate_openapi_contract_str(&missing_job_route, &required).is_err());
+
         let broken_ref = yaml.replace("#/components/schemas/StoreStats", "#/components/schemas/MissingType");
         assert!(validate_openapi_contract_str(&broken_ref, &required).is_err());
 
-        // [INV-01/INV-10] /v1/laws/{law_id}/graph 응답 스키마는 실제 klaw-serve 응답 구조체와 1:1 이어야 한다.
+        // [INV-01/INV-10] /v1/laws/{law_id}/graph 및 /v1/workers* 스키마는 실제 klaw-serve 응답 구조체와 1:1 이어야 한다.
         assert!(
             law_graph_schema_matches_serve(&yaml),
             "LawGraphResponse/LawGraphNode/LawGraphEdge must match klaw-serve serialization"
+        );
+        assert!(
+            worker_queue_schema_matches_serve(&yaml),
+            "WorkersSnapshot/WorkerJob/PipelineStatusResponse must match klaw-serve serialization"
         );
         let drifted_graph = yaml.replace(
             "required: [center, nodes, edges, total_neighbors, defective_neighbors]",
             "required: [center_law_id, nodes, edges]",
         );
         assert!(!law_graph_schema_matches_serve(&drifted_graph));
+        let drifted_worker = yaml.replace(
+            "required: [nodes, jobs, jobs_total]",
+            "required: [nodes, jobs]",
+        );
+        assert!(!worker_queue_schema_matches_serve(&drifted_worker));
     }
 }
