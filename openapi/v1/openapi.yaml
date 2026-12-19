@@ -238,6 +238,205 @@ paths:
           description: confirm 확인 없음
         "404":
           description: 해당 워커 없음
+  /v1/search:
+    get:
+      operationId: searchCorpus
+      summary: 법령·조문·규범 통합 전문/접두어 검색
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: kind
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: 검색 결과 목록
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchResponse"
+  /v1/laws:
+    get:
+      operationId: listLaws
+      summary: 법령 카탈로그 검색 및 결함·등급 필터 조회
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: kind
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: defective_only
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - name: grade
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [A, B, C, M]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: 조건에 부합하는 법령 판본 목록
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/LawVersion"
+  /v1/laws/{law_id}/graph:
+    get:
+      operationId: getLawGraph
+      summary: 특정 법령 중심 인용·위임·준용 국소 그래프 조회
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - name: defective_only
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: 노드·간선 그래프 응답
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LawGraphResponse"
+        "404":
+          description: 해당 법령 없음
+  /v1/laws/{law_id}/citations:
+    get:
+      operationId: listLawCitations
+      summary: 특정 법령의 발신·수신 인용 간선 목록 조회
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - $ref: "#/components/parameters/AsOfParam"
+      responses:
+        "200":
+          description: 인용 간선 목록
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/LawRelationEdge"
+  /v1/laws/{law_id}/delegations:
+    get:
+      operationId: listLawDelegations
+      summary: 특정 법령의 상위·하위 위임 입법 사슬 조회
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - $ref: "#/components/parameters/AsOfParam"
+      responses:
+        "200":
+          description: 위임 간선 목록
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/LawRelationEdge"
+  /v1/laws/{law_id}/norms:
+    get:
+      operationId: listLawNorms
+      summary: 특정 법령의 추출된 규범(의무·금지·허용·권한) 목록 조회
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+      responses:
+        "200":
+          description: 정규화된 규범 레코드 배열
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/StoredNormItem"
+  /v1/laws/{law_id}/timeline:
+    get:
+      operationId: getLawTimeline
+      summary: 법령 연혁·시행일·개정 타임라인 조회
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+      responses:
+        "200":
+          description: 시점별 판본 타임라인
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/LawVersion"
+  /v1/findings/summary:
+    get:
+      operationId: getFindingsSummary
+      summary: 검증 발견 등급별·종류별 집계 요약 조회
+      responses:
+        "200":
+          description: 등급별(A/B/C/M) 및 세부 유형별 집계
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FindingsSummary"
+  /v1/stats:
+    get:
+      operationId: getStoreStats
+      summary: Plane 1 세대 스토어 엔티티·간선·규범·판례 규모 통계 조회
+      responses:
+        "200":
+          description: 스토어 통계
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StoreStats"
+  /v1/metrics:
+    get:
+      operationId: getMetricsJson
+      summary: 서빙 지연시간·캐시·요청 카운터 JSON 메트릭 조회
+      responses:
+        "200":
+          description: 런타임 서빙 메트릭
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServeMetricsSnapshot"
+  /v1/version:
+    get:
+      operationId: getServeVersion
+      summary: 서빙 바이너리·스키마·활성 스토어 세대 버전 조회
+      responses:
+        "200":
+          description: 버전 메타데이터
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VersionInfo"
 components:
   parameters:
     LawIdParam:
@@ -453,27 +652,131 @@ components:
               type: array
               items:
                 $ref: "#/components/schemas/FindingPlace"
-# Undocumented legacy klaw-serve routes tracked for v1 migration
-x-klaw-undocumented-legacy-routes:
-  - path: /v1/search
-    x-klaw-status: undocumented-legacy
-  - path: /v1/laws
-    x-klaw-status: undocumented-legacy
-  - path: /v1/laws/{law_id}/graph
-    x-klaw-status: undocumented-legacy
-  - path: /v1/laws/{law_id}/citations
-    x-klaw-status: undocumented-legacy
-  - path: /v1/laws/{law_id}/delegations
-    x-klaw-status: undocumented-legacy
-  - path: /v1/laws/{law_id}/norms
-    x-klaw-status: undocumented-legacy
-  - path: /v1/laws/{law_id}/timeline
-    x-klaw-status: undocumented-legacy
-  - path: /v1/findings/summary
-    x-klaw-status: undocumented-legacy
-  - path: /v1/stats
-    x-klaw-status: undocumented-legacy
-  - path: /v1/metrics
-    x-klaw-status: undocumented-legacy
-  - path: /v1/version
-    x-klaw-status: undocumented-legacy
+    SearchHit:
+      type: object
+      required: [law_id, name, kind, snippet]
+      properties:
+        law_id: { type: string }
+        name: { type: string }
+        kind: { type: string }
+        jo: { type: [integer, "null"] }
+        snippet: { type: string }
+    SearchResponse:
+      type: object
+      required: [total, items]
+      properties:
+        total: { type: integer }
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SearchHit"
+    LawGraphNode:
+      type: object
+      required: [law_id, name, level, kind, relation, defect_count, grade_counts]
+      properties:
+        law_id: { type: string }
+        name: { type: string }
+        level: { type: string }
+        kind: { type: string }
+        relation: { type: string }
+        defect_count: { type: integer }
+        grade_counts:
+          type: object
+          additionalProperties:
+            type: integer
+    LawGraphEdge:
+      type: object
+      required: [from, to, relation, article_ref, has_defect, grade, summary]
+      properties:
+        from: { type: string }
+        to: { type: string }
+        relation: { type: string }
+        article_ref: { type: string }
+        has_defect: { type: boolean }
+        grade: { type: string }
+        summary: { type: string }
+    LawRelationEdge:
+      type: object
+      required: [src_law_id, dst_law_id, edge_kind]
+      properties:
+        src_law_id: { type: string }
+        dst_law_id: { type: string }
+        edge_kind:
+          type: string
+          enum: [cite, delegate, junyong, amend]
+        src_art: { type: [string, "null"] }
+        dst_art: { type: [string, "null"] }
+    LawGraphResponse:
+      type: object
+      required: [center, nodes, edges, total_neighbors, defective_neighbors]
+      properties:
+        center:
+          $ref: "#/components/schemas/LawGraphNode"
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/LawGraphNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/LawGraphEdge"
+        total_neighbors: { type: integer }
+        defective_neighbors: { type: integer }
+    StoredNormItem:
+      type: object
+      required: [norm_key, law_id, law_name, jo, jo_br, para, item, modality, subj, act, text]
+      properties:
+        norm_key: { type: string }
+        law_id: { type: string }
+        law_name: { type: string }
+        jo: { type: integer }
+        jo_br: { type: integer }
+        para: { type: integer }
+        item: { type: integer }
+        rec_kind: { type: string }
+        modality: { type: string }
+        subj: { type: string }
+        act: { type: string }
+        text: { type: string }
+    FindingsSummary:
+      type: object
+      required: [total, by_grade]
+      properties:
+        total: { type: integer }
+        by_grade:
+          type: object
+          additionalProperties:
+            type: integer
+        by_kind:
+          type: object
+          additionalProperties:
+            type: integer
+    StoreStats:
+      type: object
+      required: [generation, snap_date, laws_count, arts_count, edges_count, norms_count, conflicts_count]
+      properties:
+        generation: { type: integer }
+        snap_date: { type: string }
+        laws_count: { type: integer }
+        arts_count: { type: integer }
+        edges_count: { type: integer }
+        norms_count: { type: integer }
+        conflicts_count: { type: integer }
+        cases_count: { type: integer }
+    ServeMetricsSnapshot:
+      type: object
+      required: [uptime_sec, requests_total, errors_total]
+      properties:
+        uptime_sec: { type: number }
+        requests_total: { type: integer }
+        errors_total: { type: integer }
+    VersionInfo:
+      type: object
+      required: [service, version, generation, snap_date]
+      properties:
+        service: { type: string }
+        version: { type: string }
+        generation: { type: integer }
+        snap_date: { type: string }
+# Undocumented legacy klaw-serve routes tracked for v1 migration (0 remaining)
+x-klaw-undocumented-legacy-routes: []

@@ -22,6 +22,115 @@ pub use verification::{
     FindingGrade, FindingRecord, NormRecord, RecordId,
 };
 
+/// Validates that an OpenAPI v1 YAML specification documents all required routes,
+/// contains zero remaining `x-klaw-undocumented-legacy-routes` entries, has unique
+/// `operationId`s, and resolves every local `#/components/...` `$ref`.
+pub fn validate_openapi_contract_str(
+    yaml: &str,
+    required_paths: &[&str],
+) -> Result<usize, String> {
+    use std::collections::BTreeSet;
+
+    if !yaml.lines().any(|l| l.trim() == "openapi: 3.1.0") {
+        return Err("missing `openapi: 3.1.0` header".into());
+    }
+    if yaml.contains("x-klaw-status: undocumented-legacy") {
+        return Err("undocumented-legacy route entries remain in specification".into());
+    }
+    if !yaml
+        .lines()
+        .any(|l| l.trim() == "x-klaw-undocumented-legacy-routes: []")
+    {
+        return Err("expected `x-klaw-undocumented-legacy-routes: []`".into());
+    }
+
+    let mut section = "";
+    let mut comp_sub = "";
+    let mut documented_paths = BTreeSet::new();
+    let mut operation_ids = BTreeSet::new();
+    let mut defined_params = BTreeSet::new();
+    let mut defined_schemas = BTreeSet::new();
+    let mut refs = Vec::new();
+
+    for (idx, raw) in yaml.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start_matches(' ').len();
+        if indent == 0 {
+            section = trimmed.trim_end_matches(':');
+            comp_sub = "";
+            continue;
+        }
+        if section == "paths" && indent == 2 && trimmed.starts_with('/') && trimmed.ends_with(':') {
+            let p = trimmed.trim_end_matches(':');
+            if !documented_paths.insert(p.to_string()) {
+                return Err(format!("line {line_no}: duplicate path `{p}`"));
+            }
+        } else if section == "components" && indent == 2 && trimmed.ends_with(':') {
+            comp_sub = trimmed.trim_end_matches(':');
+        } else if section == "components" && indent == 4 && trimmed.ends_with(':') {
+            let name = trimmed.trim_end_matches(':').to_string();
+            match comp_sub {
+                "parameters" => {
+                    defined_params.insert(name);
+                }
+                "schemas" => {
+                    defined_schemas.insert(name);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(op) = trimmed.strip_prefix("operationId:") {
+            let op_id = op.trim();
+            if op_id.is_empty() {
+                return Err(format!("line {line_no}: empty operationId"));
+            }
+            if !operation_ids.insert(op_id.to_string()) {
+                return Err(format!("line {line_no}: duplicate operationId `{op_id}`"));
+            }
+        }
+        if let Some(pos) = trimmed.find("$ref:") {
+            let target = trimmed[pos + 5..].trim().trim_matches('"').trim_matches('\'');
+            refs.push((line_no, target.to_string()));
+        }
+    }
+
+    for req in required_paths {
+        if !documented_paths.contains(*req) {
+            return Err(format!("missing required documented OpenAPI path `{req}`"));
+        }
+    }
+    if operation_ids.len() < documented_paths.len() {
+        return Err(format!(
+            "documented paths ({}) exceed operationIds ({})",
+            documented_paths.len(),
+            operation_ids.len()
+        ));
+    }
+
+    for (line_no, r) in refs {
+        if let Some(param) = r.strip_prefix("#/components/parameters/") {
+            if !defined_params.contains(param) {
+                return Err(format!(
+                    "line {line_no}: unresolved parameter $ref `{r}`"
+                ));
+            }
+        } else if let Some(schema) = r.strip_prefix("#/components/schemas/") {
+            if !defined_schemas.contains(schema) {
+                return Err(format!("line {line_no}: unresolved schema $ref `{r}`"));
+            }
+        } else {
+            return Err(format!("line {line_no}: unsupported $ref `{r}`"));
+        }
+    }
+
+    Ok(documented_paths.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +250,120 @@ mod tests {
     fn deny_unknown_fields_enforced() {
         let bad = r#"{"spec_version":"1.0.0","toolchain_sha256":"a","payload_sha256":"b","extra":1}"#;
         assert!(serde_json::from_str::<InputPin>(bad).is_err());
+    }
+
+    fn schema_required_fields<'a>(yaml: &'a str, schema: &str) -> Option<Vec<&'a str>> {
+        let header = format!("    {schema}:");
+        let mut in_schema = false;
+        for line in yaml.lines() {
+            if line == header {
+                in_schema = true;
+                continue;
+            }
+            if !in_schema {
+                continue;
+            }
+            if !line.is_empty() && !line.starts_with("      ") {
+                return None;
+            }
+            if let Some(rest) = line.strip_prefix("      required:") {
+                let inner = rest.trim().strip_prefix('[')?.strip_suffix(']')?;
+                return Some(
+                    inner
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+            }
+        }
+        None
+    }
+
+    /// `/v1/laws/{law_id}/graph` 스키마가 klaw-store `klaw-serve` 의 GraphLawNode/
+    /// GraphLawEdge/LawGraphResponse 직렬화 필드와 1:1 인지 확인한다 (INV-01).
+    fn law_graph_schema_matches_serve(yaml: &str) -> bool {
+        schema_required_fields(yaml, "LawGraphNode")
+            == Some(vec![
+                "law_id",
+                "name",
+                "level",
+                "kind",
+                "relation",
+                "defect_count",
+                "grade_counts",
+            ])
+            && schema_required_fields(yaml, "LawGraphEdge")
+                == Some(vec![
+                    "from",
+                    "to",
+                    "relation",
+                    "article_ref",
+                    "has_defect",
+                    "grade",
+                    "summary",
+                ])
+            && schema_required_fields(yaml, "LawGraphResponse")
+                == Some(vec![
+                    "center",
+                    "nodes",
+                    "edges",
+                    "total_neighbors",
+                    "defective_neighbors",
+                ])
+    }
+
+    #[test]
+    fn openapi_v1_contract_is_complete_and_rejects_drift() {
+        let openapi_path = repo_root().join("openapi").join("v1").join("openapi.yaml");
+        let yaml = std::fs::read_to_string(&openapi_path)
+            .unwrap_or_else(|e| panic!("missing {}: {e}", openapi_path.display()));
+        let required = [
+            "/v1/health",
+            "/v1/laws/{law_id}",
+            "/v1/laws/{law_id}/articles",
+            "/v1/laws/{law_id}/impact",
+            "/v1/laws/{law_id}/shortest-path",
+            "/v1/findings",
+            "/v1/findings/{finding_id}",
+            "/v1/cases",
+            "/v1/cases/{law_id}",
+            "/v1/workers/{worker_id}",
+            "/v1/search",
+            "/v1/laws",
+            "/v1/laws/{law_id}/graph",
+            "/v1/laws/{law_id}/citations",
+            "/v1/laws/{law_id}/delegations",
+            "/v1/laws/{law_id}/norms",
+            "/v1/laws/{law_id}/timeline",
+            "/v1/findings/summary",
+            "/v1/stats",
+            "/v1/metrics",
+            "/v1/version",
+        ];
+        let count = validate_openapi_contract_str(&yaml, &required)
+            .expect("openapi/v1/openapi.yaml must pass contract validation");
+        assert_eq!(count, 21);
+
+        // Negative controls (INV-10): leftover undocumented route or broken $ref must fail.
+        let with_undoc = yaml.replace(
+            "x-klaw-undocumented-legacy-routes: []",
+            "x-klaw-undocumented-legacy-routes:\n  - path: /v1/stats\n    x-klaw-status: undocumented-legacy",
+        );
+        assert!(validate_openapi_contract_str(&with_undoc, &required).is_err());
+
+        let broken_ref = yaml.replace("#/components/schemas/StoreStats", "#/components/schemas/MissingType");
+        assert!(validate_openapi_contract_str(&broken_ref, &required).is_err());
+
+        // [INV-01/INV-10] /v1/laws/{law_id}/graph 응답 스키마는 실제 klaw-serve 응답 구조체와 1:1 이어야 한다.
+        assert!(
+            law_graph_schema_matches_serve(&yaml),
+            "LawGraphResponse/LawGraphNode/LawGraphEdge must match klaw-serve serialization"
+        );
+        let drifted_graph = yaml.replace(
+            "required: [center, nodes, edges, total_neighbors, defective_neighbors]",
+            "required: [center_law_id, nodes, edges]",
+        );
+        assert!(!law_graph_schema_matches_serve(&drifted_graph));
     }
 }
