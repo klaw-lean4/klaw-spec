@@ -1285,6 +1285,12 @@ components:
         note: { type: string }
         reviewer: { type: string }
         created_at: { type: string }
+    ErrorResponse:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string }
+        message: { type: string }
     ReviewCreateRequest:
       type: object
       properties:
