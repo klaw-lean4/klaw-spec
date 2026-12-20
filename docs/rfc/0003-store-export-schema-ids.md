@@ -52,3 +52,5 @@
 - 불변식 매핑: `INV-01,02,03,04,06,07,08,10`.
 
 - JSON 객체 중복 키는 last-wins로 접지 말고 파싱 단계에서 거부한다.
+
+- edges/norms/conflicts/cases 0건은 빈 슬라이스에서 정당하다. laws/arts는 양수 강제.

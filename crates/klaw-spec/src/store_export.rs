@@ -35,6 +35,9 @@ fn validate_snap_date(s: &str) -> Result<(), String> {
     if y.len() != 4 || m.len() != 2 || d.len() != 2 {
         return Err(bad());
     }
+    if ![y, m, d].iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(bad());
+    }
     let (y, m, d): (u32, u32, u32) = (
         y.parse().map_err(|_| bad())?,
         m.parse().map_err(|_| bad())?,
@@ -191,9 +194,14 @@ impl StoreReportMetrics {
         if self.active_laws_count > self.laws_count {
             return Err("active_laws_count exceeds laws_count".into());
         }
+        // superseded is a manifest axis independent of graph laws_count;
+        // only overflow safety is enforced here (see RFC-0003).
         if self.unique_units_count > self.total_units_count
             || self.arts_count == 0
-            || self.superseded_laws_count > self.laws_count + self.superseded_laws_count
+            || self
+                .active_laws_count
+                .checked_add(self.superseded_laws_count)
+                .is_none()
         {
             return Err("metrics count relations impossible".into());
         }
@@ -279,9 +287,10 @@ impl LeanLawInput {
             ("mst", &self.mst),
         ] {
             if value.trim().is_empty()
+                || value.contains("..")
                 || value.contains('/')
                 || value.contains('\\')
-                || value.chars().any(|c| c.is_control())
+                || value.chars().any(|c| c.is_control() || c.is_whitespace())
             {
                 return Err(format!("lean law {field} must be a non-empty token"));
             }
@@ -294,7 +303,7 @@ impl LeanLawInput {
             if value.is_empty() && field == "promulgated" {
                 continue;
             }
-            let dashed = if value.len() == 8 {
+            let dashed = if value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit()) {
                 format!("{}-{}-{}", &value[..4], &value[4..6], &value[6..8])
             } else {
                 return Err(format!("lean law {field} must be YYYYMMDD"));
@@ -302,8 +311,8 @@ impl LeanLawInput {
             validate_snap_date(&dashed)
                 .map_err(|_| format!("lean law {field} must be a calendar YYYYMMDD"))?;
         }
-        if self.articles.is_empty() {
-            return Err("lean law articles must not be empty (INV-03)".into());
+        if self.articles.is_empty() || self.articles.iter().any(|a| a.jo == 0) {
+            return Err("lean law articles must be non-empty with jo > 0 (INV-03)".into());
         }
         if !is_lower_hex64(&self.sha256) {
             return Err("lean law sha256 must be 64 lowercase hex".into());

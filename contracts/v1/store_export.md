@@ -18,3 +18,5 @@ Report and Lean bundles use distinct markers (`bundle_manifest.json` vs
 `lean_export_manifest.json`) and must not overwrite each other.
 
 Consumers must reject duplicate JSON object keys when parsing these artifacts (no last-wins).
+
+Zero edges/norms/conflicts/cases counts are legitimate for an empty slice; laws/arts counts must be positive.
