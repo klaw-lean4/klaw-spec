@@ -3,7 +3,7 @@
 - **상태**: Draft (Human Exclusive Gate 승인 대기)
 - **연결 이슈**: `klaw-lean4/klaw-spec#9` (상위 에픽: `klaw-lean4/klaw-lean4#1015`)
 - **미션 트랙**: `M0` (불변 명세·신뢰성)
-- **적용 분류**: `v1.x` 가산(Additive) 계약 모듈 (`sem_cache`)
+- **적용 분류**: breaking 계약 모듈 (pre-1.0, 0.2.0) (`sem_cache`)
 
 ## 1. 문제 배경 및 변경 동기
 
@@ -45,7 +45,7 @@
 - **매니페스트 폴백 및 진단**: `_manifest.jsonl`이 없거나 푸터·머클 루트·디스크 파일 집합 대조에 실패하면 침묵 오독 없이 stderr 경고를 출력하고 전수 파일 SHA-256 해싱으로 안전 폴백한다. 소비자는 파일 집합뿐 아니라 각 파일의 디스크 `stat` 길이가 매니페스트 `byte_len`과 일치하는지 반드시 대조해야 하며, 매니페스트 미갱신 상태로 개별 파일만 바뀐 경우의 stale 루트 재사용을 금지한다(`INV-07`). 하위 저장소 동기화 시 이 대조를 함께 구현한다.
 - **규칙 스냅샷 와이어 포맷**: `sem/_rules_snap_<rules_ver>.json`은 정규 타입 `RulesSnapshot`(`rules_snapshot` 레코드) `{schema: 2, rules_ver, content_sha256, norm_json, kb_json}`이며 골든 벡터에 등록한다. `content_sha256`은 길이 접두 프리이미지 `klaw-rules-snap-v2\0` ‖ u32le(len(rules_ver)) ‖ rules_ver ‖ (0x00 | 0x01 ‖ u64le(len(norm_json)) ‖ norm_json) ‖ (0x00 | 0x01 ‖ u64le(len(kb_json)) ‖ kb_json)의 소문자 hex SHA-256이다(0x00은 null). 최소 하나의 유효 JSON 규칙 본문이 필수이고, 16-hex `rules_ver`에서는 `norm_json`이 null이며 `sha256(":kb-term:" ‖ kb_json)` 앞 16 hex가 `rules_ver`로 되돌아와야 한다. 비-16hex는 레거시 토큰 형상으로, 본문+`content_sha256` 귀속은 동일하게 강제한다. 의미 검증의 규범은 Rust `validate()`이며 생성 JSON Schema는 구조 투영으로 더 느슨할 수 있다.
 - **릴리스·동기화 순서**: 본 계약은 spec SemVer 태그에 반영한 뒤 `ingest → parser → verify → store → web` 순으로 하위 저장소를 동기화한다. 구버전 소비자는 미지 필드를 침묵 오독하지 않고 명시적 버전 오류로 거부한다.
-- **롤백**: `sem/_manifest.jsonl`·`shards/_manifest.jsonl` 삭제 및 `klaw-verify#43` revert 시 구버전 소비자와 100% 호환된다.
+- **롤백**: `sem/_manifest.jsonl`·`shards/_manifest.jsonl` 삭제 및 `klaw-verify#43` revert 시 구버전 소비자와 완전 호환되지 않는다 (breaking).
 
 ## 4. `INV-10` 양성·음성 대조 검증
 
@@ -53,3 +53,5 @@
 - 불변식 매핑: `INV-01,02,03,04,05,06,07,09,10`.
 
 - 중복 JSON 키는 생산자 행 분류·봉인 전과 스냅샷 본문 소비 전에 전 레벨 거부한다(last-wins 금지). 본 변경은 breaking(0.2.0)이며 롤백 완전 호환이 아니다.
+
+- 생산자는 비정상 수치 표식(언더플로 등)을 방출하지 않는다.
