@@ -56,8 +56,9 @@ file-name tokens usable verbatim as one path component on every consumer
 platform — they must not contain whitespace, control characters,
 `/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, `.` (as a whole id), or `..`,
 must not start or end with `.`, must not be a Windows reserved device stem
-(`CON`/`PRN`/`AUX`/`NUL`/`COM1`-`COM9`/`LPT1`-`LPT9`/`CONIN$`/`CONOUT$`,
-case-insensitive, with or without an extension), and must be at most
+(`CON`/`PRN`/`AUX`/`NUL`/`COM1`-`COM9`/`LPT1`-`LPT9`/`COM¹`-`COM³`/
+`LPT¹`-`LPT³`/`CONIN$`/`CONOUT$`, case-insensitive, with or without an
+extension), and must be at most
 `MAX_SAFE_FILE_NAME_TOKEN_BYTES` (238) bytes so every derived name
 (`sem/<law_id>.jsonl`, `sem/_rules_snap_<rules_ver>.json`) stays within the
 255-byte path-component limit (Merkle preimage injection / path traversal /

@@ -137,7 +137,8 @@ pub const MAX_SAFE_FILE_NAME_TOKEN_BYTES: usize = 238;
 /// `.` (hidden-file / Windows trailing-dot stripping), whitespace/control,
 /// the path/reserved characters `/ \ : * ? " < > |`, Windows reserved
 /// device stems (`CON`/`PRN`/`AUX`/`NUL`/`COM1`-`COM9`/`LPT1`-`LPT9`/
-/// `CONIN$`/`CONOUT$`, case-insensitive, with or without an extension),
+/// `COM¹`-`COM³`/`LPT¹`-`LPT³`/`CONIN$`/`CONOUT$`, case-insensitive, with
+/// or without an extension),
 /// and tokens longer than `MAX_SAFE_FILE_NAME_TOKEN_BYTES`.
 fn is_safe_file_name_token(s: &str) -> bool {
     if s.is_empty()
@@ -157,12 +158,18 @@ fn is_safe_file_name_token(s: &str) -> bool {
     // extension, so `CON` and `con.jsonl` are both device names there.
     let stem = s.split('.').next().unwrap_or(s);
     let upper = stem.to_ascii_uppercase();
+    // Microsoft's reserved list also spells COM1-COM3 / LPT1-LPT3 with
+    // superscript digits (`COM¹`-`COM³`, `LPT¹`-`LPT³`).
+    let numbered_device = ["COM", "LPT"].iter().any(|prefix| {
+        matches!(
+            upper.strip_prefix(prefix),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+    });
     !matches!(
         upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) && !(upper.len() == 4
-        && (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+    ) && !numbered_device
 }
 
 impl SemMetaHeader {
@@ -1267,8 +1274,16 @@ mod tests {
             "NUL",
             "COM1",
             "lpt9",
+            "COM¹",
+            "com²",
+            "COM³",
+            "LPT¹",
+            "lpt²",
+            "LPT³",
             "con.jsonl",
             "COM1.txt",
+            "com².jsonl",
+            "lpt¹.txt",
             "a.",
             ".hidden",
             ".a",
@@ -1286,6 +1301,10 @@ mod tests {
         compute_sem_merkle_footer(&entry("a".repeat(MAX_SAFE_FILE_NAME_TOKEN_BYTES))).unwrap();
         compute_sem_merkle_footer(&entry("console".into())).unwrap();
         compute_sem_merkle_footer(&entry("com10".into())).unwrap();
+        // Superscript forms are reserved only for 1-3 as the whole stem:
+        // a longer stem or superscript 4 is an ordinary token.
+        compute_sem_merkle_footer(&entry("com¹0".into())).unwrap();
+        compute_sem_merkle_footer(&entry("com⁴".into())).unwrap();
         // rules_ver and shard_file share the same token rule.
         snap.kb_json = None;
         snap.norm_json = Some("{\"k\":1}".into());
