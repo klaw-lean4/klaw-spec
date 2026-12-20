@@ -191,6 +191,9 @@ impl SemMetaHeader {
                 }
                 SemArticleTuple::LegacySix(pos, _, c, s2, _, _) => (*pos, c, s2),
             };
+            if entry.n_rows() == 0 {
+                return Err("sem header `arts` n_rows must be > 0".into());
+            }
             if has_forbidden_token_chars(csig) || has_forbidden_token_chars(ssig) {
                 return Err("sem header `arts` csig/ssig must be non-empty tokens".into());
             }
@@ -304,7 +307,9 @@ pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
         return ART_USED_RULES_UNSEALED.into();
     }
     if used.is_empty() {
-        return if dep_flags == ART_DEP_CLASS_A {
+        return if dep_flags == ART_DEP_CLASS_A
+            && classify_producer_rows_dep_flags(rows) == ART_DEP_CLASS_A
+        {
             ART_USED_RULES_NONE.into()
         } else {
             ART_USED_RULES_UNSEALED.into()
@@ -412,8 +417,19 @@ impl RulesSnapshot {
         if self.schema != RULES_SNAPSHOT_SCHEMA {
             return Err(format!("rules snapshot schema must be {RULES_SNAPSHOT_SCHEMA}"));
         }
-        if has_forbidden_token_chars(&self.rules_ver) {
-            return Err("rules snapshot rules_ver must be a non-empty token".into());
+        if has_forbidden_token_chars(&self.rules_ver)
+            || self.rules_ver.contains('/')
+            || self.rules_ver.contains('\\')
+            || self.rules_ver.contains("..")
+        {
+            return Err("rules snapshot rules_ver must be a safe file-name token".into());
+        }
+        if self.norm_json.is_none() && self.kb_json.is_none() {
+            return Err("rules snapshot must carry at least one rules body".into());
+        }
+        for body in [&self.norm_json, &self.kb_json].into_iter().flatten() {
+            serde_json::from_str::<Value>(body)
+                .map_err(|_| "rules snapshot body must be valid JSON".to_string())?;
         }
         if self.content_sha256 != self.computed_content_sha256() {
             return Err("rules snapshot content_sha256 mismatch".into());
@@ -495,6 +511,7 @@ pub fn compute_sem_merkle_footer(
             || e.law_id == "."
             || e.law_id.contains("..")
             || e.byte_len == 0
+            || e.rows == 0
         {
             return Err(format!("invalid sem manifest law_id: {:?}", e.law_id));
         }
@@ -555,6 +572,7 @@ pub fn compute_shards_merkle_footer(
             || e.shard_file.contains('\\')
             || e.shard_file.contains("..")
             || e.byte_len == 0
+            || e.rows == 0
             || !ALLOWED_SHARD_PREFIXES
                 .iter()
                 .any(|pfx| e.shard_file.starts_with(pfx))

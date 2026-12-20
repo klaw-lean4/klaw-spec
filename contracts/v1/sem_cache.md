@@ -1,6 +1,6 @@
 # Contract v1: `sem_cache`
 
-- **Rust types**: `klaw_spec::sem_cache::{SemCacheContractRecord, SemMetaHeader, SemArticleTuple, SemManifestEntry, ShardManifestEntry, MerkleManifestFooter}`
+- **Rust types**: `klaw_spec::sem_cache::{SemCacheContractRecord, SemMetaHeader, SemArticleTuple, SemManifestEntry, ShardManifestEntry, MerkleManifestFooter, RulesSnapshot}`
 - **RFC**: [0002-sem-cache-two-axis-meta-and-merkle-manifests.md](../../docs/rfc/0002-sem-cache-two-axis-meta-and-merkle-manifests.md)
 - **JSON Schema**: [sem_cache.schema.json](../../schemas/v1/sem_cache.schema.json)
 - **Test Vector**: [sem_cache.jsonl](../../vectors/v1/sem_cache.jsonl)

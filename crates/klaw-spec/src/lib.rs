@@ -15,7 +15,7 @@ pub use ast::{
 };
 pub use bill_patch::{LegislativePatch, PartialAmendOp};
 pub use common::{Conservation, ConservationError, StreamHeader};
-pub use sem_cache::{MerkleManifestFooter, SemArticleTuple, SemCacheContractRecord, SemManifestEntry, SemMetaHeader, ShardManifestEntry};
+pub use sem_cache::{MerkleManifestFooter, RulesSnapshot, SemArticleTuple, SemCacheContractRecord, SemManifestEntry, SemMetaHeader, ShardManifestEntry};
 pub use sentence_ir::{ClauseParseResult, ClauseReading};
 pub use snapshot::{CorpusKind, SnapshotManifest};
 pub use store_abi::{SectionDigest, StoreManifestHeader};
