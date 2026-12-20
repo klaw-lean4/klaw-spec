@@ -5,7 +5,7 @@
 - **JSON Schema**: [sem_cache.schema.json](../../schemas/v1/sem_cache.schema.json)
 - **Test Vector**: [sem_cache.jsonl](../../vectors/v1/sem_cache.jsonl)
 
-Defines the additive v1.x incremental semantic cache header (`sem/<law_id>.jsonl`
+Defines the breaking (pre-1.0 minor bump, 0.2.0) incremental semantic cache header (`sem/<law_id>.jsonl`
 line-1 `_meta`, at most `MAX_META_FIRST_LINE_BYTES` = 64 KiB) with two-axis
 `code_ver::rules_ver` (each axis 16 lowercase hex; `code_ver`/`rules_ver` appear
 together or not at all; 8-tuple `arts` require the two-axis form), optional
@@ -67,3 +67,5 @@ form: it must still carry at least one non-empty JSON-object rules body bound by
 `content_sha256` (null/scalar/empty bodies are rejected, INV-03; a 16-char hex
 `rules_ver` must be lowercase, uppercase/mixed-case is rejected); the 16-hex form additionally requires `norm_json: null`
 and the `kb_json` hash binding above.
+
+Consumers must reject duplicate JSON object keys at every level before classifying/sealing producer rows or consuming snapshot bodies (no last-wins). This change is breaking for pre-1.0 consumers (0.2.0): `manifest_footer` is renamed and `validate()` is tightened; rollback is not fully compatible.

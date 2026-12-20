@@ -51,3 +51,5 @@
 
 - `crates/klaw-spec/src/sem_cache.rs` 단위 테스트(양성·음성 대조, 골든 벡터 `validate()` + 머클 루트 재계산) 및 [sem_cache.schema.json](../../schemas/v1/sem_cache.schema.json) · [sem_cache.jsonl](../../vectors/v1/sem_cache.jsonl) 왕복 검증으로 스키마 0-드리프트를 강제한다.
 - 불변식 매핑: `INV-01,02,03,04,05,06,07,09,10`.
+
+- 중복 JSON 키는 생산자 행 분류·봉인 전과 스냅샷 본문 소비 전에 전 레벨 거부한다(last-wins 금지). 본 변경은 breaking(0.2.0)이며 롤백 완전 호환이 아니다.

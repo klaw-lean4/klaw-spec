@@ -463,6 +463,7 @@ impl RulesSnapshot {
             || self.rules_ver == "."
             || self.rules_ver.contains('/')
             || self.rules_ver.contains('\\')
+            || self.rules_ver.chars().any(|c| ":*?|<>\"".contains(c))
             || self.rules_ver == "."
             || self.rules_ver.contains("..")
         {
@@ -529,7 +530,12 @@ impl MerkleManifestFooter {
         if !is_lower_hex64(&self.merkle_root) {
             return Err("manifest footer `_merkle_root` must be 64 lowercase hex".into());
         }
-        if self.count == 0 || self.total_bytes == 0 || self.total_rows == 0 {
+        if self.count == 0
+            || self.total_bytes == 0
+            || self.total_rows == 0
+            || self.count > self.total_rows
+            || self.count > self.total_bytes
+        {
             return Err("manifest footer count/total_bytes must be > 0 (INV-03)".into());
         }
         Ok(())
@@ -561,6 +567,7 @@ pub fn compute_sem_merkle_footer(
             || has_forbidden_token_chars(&e.law_id)
             || e.law_id.contains('/')
             || e.law_id.contains('\\')
+            || e.law_id.chars().any(|c| ":*?|<>\"".contains(c))
             || e.law_id == "."
             || e.law_id.contains("..")
             || e.byte_len == 0
