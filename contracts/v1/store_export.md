@@ -44,7 +44,13 @@ decisions. A mismatch rejects the bundle; counts are never advisory.
 Report and Lean bundles use distinct markers and must not overwrite each other.
 
 Count relations enforced where they hold by construction:
-`active_laws_count <= laws_count`, `unique_units_count <= total_units_count`,
+`active_laws_count <= laws_count`, `unique_units_count <= total_units_count`
+with `(total_units_count == 0) == (unique_units_count == 0)`: a unit is a
+sentence-IR text unit submitted to the store's de-duplicating unit pack,
+`total_units_count` counts submissions with duplicates and
+`unique_units_count` the distinct units stored, so a generation built
+without a unit pack legally records both as `0` even with positive
+laws/arts, while any submitted unit stores at least one distinct unit,
 `arts_count > 0` and `arts_count >= laws_count` (metrics and Lean manifest;
 every law carries at least one article), the per-kind map sums with every
 recorded map value `> 0`, and
@@ -57,7 +63,7 @@ can remain after the only edge naming it is dropped or de-duplicated.
 `laws_count` and is deliberately not bounded by it; zero
 `edges_count`/`norms_count`/`conflicts_count`/`cases_count` are legal shapes
 (a store may have none), so they are not rejected — the same enumeration as
-RFC-0003.
+RFC-0003, together with the all-or-nothing zero units pair above.
 
 `LeanLawInput` identifier fields (`law_id`/`bare_id`/`kind`/`mst` — `mst`
 is a serial-based identifier, not display text) and internal
@@ -66,7 +72,16 @@ no `/`, `\`, whitespace, control characters, `.` alone, or `..` anywhere.
 Display fields are non-empty and control-free: `LeanLawInput.name`, and
 `LeanEdgeInput.dst_law` when `is_external` is true, since an external edge
 names the unresolved cited law by its display name (spaces and `/` are
-legitimate), not by identifier. `effective` is a
+legitimate), not by identifier. The external `dst_law` must additionally be
+trim-stable (`dst_law == dst_law.trim()`, like `cases_by_court` keys): it is
+a sentinel identity, so `" X "` beside `"X"` would double-count one
+unresolved target in `ext_sentinels_count` and fail to join. `law_id` must
+be unique across `laws.jsonl` records: recount equality alone cannot see a
+duplicated record standing in for a missing law, so consumers discharge
+the collection obligation via `LeanExportManifest::
+validate_companion_law_records` (per-record validation, `law_id`
+uniqueness, record count and article sum bound to the manifest) before
+trusting the counts. `effective` is a
 calendar `YYYYMMDD` date, `promulgated` is empty or a calendar `YYYYMMDD`
 date, `articles` must not be empty, must contain no duplicate
 `(jo, jo_br, ord)` entry, and every `jo > 0`. Edge

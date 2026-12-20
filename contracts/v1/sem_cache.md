@@ -52,9 +52,17 @@ read the domain-tagged footers.
 
 Also defines the domain-separated Merkle directory manifests
 (`sem/_manifest.jsonl`, `shards/_manifest.jsonl`): ids/file names are safe
-file-name tokens — they must not contain whitespace, control characters,
-`/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, `.` (as a whole id), or `..`
-(Merkle preimage injection / path traversal / platform-reserved names),
+file-name tokens usable verbatim as one path component on every consumer
+platform — they must not contain whitespace, control characters,
+`/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, `.` (as a whole id), or `..`,
+must not start or end with `.`, must not be a Windows reserved device stem
+(`CON`/`PRN`/`AUX`/`NUL`/`COM1`-`COM9`/`LPT1`-`LPT9`/`COM¹`-`COM³`/
+`LPT¹`-`LPT³`/`CONIN$`/`CONOUT$`, case-insensitive, with or without an
+extension), and must be at most
+`MAX_SAFE_FILE_NAME_TOKEN_BYTES` (238) bytes so every derived name
+(`sem/<law_id>.jsonl`, `sem/_rules_snap_<rules_ver>.json`) stays within the
+255-byte path-component limit (Merkle preimage injection / path traversal /
+platform-reserved names),
 `byte_len > 0`, footer `count`/`total_rows`/`total_bytes > 0` with
 `count <= total_rows` and `count <= total_bytes` (every entry carries
 `rows >= 1` and `byte_len >= 1`), and footers are domain-tagged record
@@ -102,5 +110,10 @@ and `{"ok":true,"norm":["x"],"norm":[]}` collapse last-wins and would
 classify a failed or fallback-dependent row as Class-A, sealing it for stale
 reuse across a `rules_ver` change (INV-01/05). Struct-typed headers reject
 duplicate fields via serde derive, but producer rows are untyped `Value`s,
-so the obligation must be discharged by the parser feeding classification,
-sealing, and snapshot-body consumption.
+so the obligation must be discharged by the parser feeding classification
+and sealing. `RulesSnapshot` bodies are the exception that proves the
+rule: the raw `norm_json`/`kb_json` strings reach `RulesSnapshot::
+validate()`, so `validate()` itself parses them with a strict
+duplicate-key-rejecting parser (every object level, including nested
+objects and arrays) and rejects duplicate keys even when
+`content_sha256` is recomputed over the duplicate-key body.
