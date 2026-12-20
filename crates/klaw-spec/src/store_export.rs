@@ -237,7 +237,9 @@ impl StoreReportMetrics {
         // superseded is a manifest axis independent of graph laws_count;
         // only overflow safety is enforced here (see RFC-0003).
         if self.unique_units_count > self.total_units_count
+            || self.arts_count < self.active_laws_count
             || self.arts_count == 0
+            || self.ext_sentinels_count > self.edges_count
             || self
                 .active_laws_count
                 .checked_add(self.superseded_laws_count)
@@ -389,6 +391,14 @@ impl LeanLawInput {
             validate_snap_date(&dashed)
                 .map_err(|_| format!("lean law {field} must be a calendar YYYYMMDD"))?;
         }
+        let mut seen = std::collections::BTreeSet::new();
+        if self
+            .articles
+            .iter()
+            .any(|a| !seen.insert((a.jo, a.jo_br, a.ord)))
+        {
+            return Err("lean law articles must be unique".into());
+        }
         if self.articles.is_empty() || self.articles.iter().any(|a| a.jo == 0) {
             return Err("lean law articles must be non-empty with jo > 0 (INV-03)".into());
         }
@@ -413,11 +423,16 @@ pub struct LeanEdgeInput {
 
 impl LeanEdgeInput {
     pub fn validate(&self) -> Result<(), String> {
-        if !is_identifier_token(&self.src_law)
-            || !is_identifier_token(&self.dst_law)
-            || !is_identifier_token(&self.kind)
-        {
-            return Err("lean edge src_law/dst_law/kind must be non-empty tokens".into());
+        // External edges carry a display name in dst_law (producer shape);
+        // only internal dst_law must be an identifier token.
+        let dst_ok = if self.is_external {
+            !self.dst_law.trim().is_empty()
+                && !self.dst_law.chars().any(|c| c.is_control())
+        } else {
+            is_identifier_token(&self.dst_law)
+        };
+        if !is_identifier_token(&self.src_law) || !dst_ok || !is_identifier_token(&self.kind) {
+            return Err("lean edge src_law/dst_law/kind shape invalid".into());
         }
         // Article numbers start at 1 (same shape as `LeanLawInput` articles);
         // 0 is not an external sentinel in this contract.
@@ -457,8 +472,10 @@ impl LeanExportManifest {
             &self.source_manifest_sha256,
             &self.ingest_fingerprint,
         )?;
-        if self.laws_count == 0 || self.arts_count == 0 {
-            return Err("lean export laws_count/arts_count must be > 0 (INV-03)".into());
+        if self.laws_count == 0
+            || self.arts_count < self.laws_count
+        {
+            return Err("lean export count relations impossible (INV-02/03)".into());
         }
         if self.inline_lean_conflicts_count != self.conflicts_count.min(MAX_INLINE_LEAN_CONFLICTS) {
             return Err("inline_lean_conflicts_count must equal min(conflicts_count, 512)".into());

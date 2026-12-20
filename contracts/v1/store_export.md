@@ -59,3 +59,5 @@ JSON parser (strict duplicate detection at every object level) before or while
 deserializing into these types. Count-map keys must be non-empty labels without
 whitespace/control characters, and `conflicts_by_grade` keys are exactly
 `A|B|C|M|Abstained`.
+
+Consumers must verify bundle envelope equality with enclosed metrics.json and recount companion JSONL records/article sums against manifest counts before trusting them. ext_sentinels_count counts external citation sentinels and must not exceed edges_count.

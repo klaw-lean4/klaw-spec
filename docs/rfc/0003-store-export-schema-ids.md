@@ -67,3 +67,5 @@
   동반 파일(metrics.json·report.md·laws.jsonl·KLawStoreExport.lean)은
   `bytes > 0` 필수다. 엣지 엔드포인트 식별자는 법령 식별자와 같은 토큰
   형상(단독 `.`·`..` 차단)을 쓰고 `src_art_jo`/`dst_art_jo > 0`이다.
+
+- 소비자는 번들 봉투와 metrics.json 봉투 일치를 확인하고 동반 JSONL 레코드·조문 합계를 재계수해 매니페스트 카운트와 대조한다. ext_sentinels_count는 외부 인용 센티넬 수로 edges_count를 넘지 않는다.
