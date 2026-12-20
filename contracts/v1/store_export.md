@@ -35,6 +35,6 @@ have none), so they are not rejected.
 are non-empty tokens without `/`, `\`, whitespace, or control characters;
 display fields (`name`/`mst`) are non-empty and control-free. `effective` is a
 calendar `YYYYMMDD` date, `promulgated` is empty or a calendar `YYYYMMDD`
-date, and `articles` must not be empty.
+date, and `articles` must not be empty with every `jo > 0`.
 
 Consumers must reject duplicate JSON object keys when parsing these artifacts (no last-wins).

@@ -196,11 +196,17 @@ impl StoreReportMetrics {
         if self.active_laws_count > self.laws_count {
             return Err("active_laws_count exceeds laws_count".into());
         }
-        if self.unique_units_count > self.total_units_count || self.arts_count == 0 {
+        // superseded is a manifest axis independent of graph laws_count;
+        // only overflow safety is enforced here (see RFC-0003).
+        if self.unique_units_count > self.total_units_count
+            || self.arts_count == 0
+            || self
+                .active_laws_count
+                .checked_add(self.superseded_laws_count)
+                .is_none()
+        {
             return Err("metrics count relations impossible".into());
         }
-        // `superseded_laws_count` is a manifest-axis count (see above): it is
-        // not bounded by the graph `laws_count`, so no relation is enforced.
         if map_sum(&self.laws_by_kind)? != self.active_laws_count {
             return Err("laws_by_kind sum must equal active_laws_count".into());
         }
@@ -284,6 +290,7 @@ impl LeanLawInput {
             ("kind", &self.kind),
         ] {
             if value.trim().is_empty()
+                || value.contains("..")
                 || value.contains('/')
                 || value.contains('\\')
                 || value.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -314,8 +321,8 @@ impl LeanLawInput {
             validate_snap_date(&dashed)
                 .map_err(|_| format!("lean law {field} must be a calendar YYYYMMDD"))?;
         }
-        if self.articles.is_empty() {
-            return Err("lean law articles must not be empty (INV-03)".into());
+        if self.articles.is_empty() || self.articles.iter().any(|a| a.jo == 0) {
+            return Err("lean law articles must be non-empty with jo > 0 (INV-03)".into());
         }
         if !is_lower_hex64(&self.sha256) {
             return Err("lean law sha256 must be 64 lowercase hex".into());
@@ -596,6 +603,10 @@ mod tests {
             |l: &mut LeanLawInput| l.effective = "abc\u{e9}def".into(),
             |l: &mut LeanLawInput| l.promulgated = "20251301".into(),
             |l: &mut LeanLawInput| l.articles = vec![],
+            |l: &mut LeanLawInput| l.law_id = "..".into(),
+            |l: &mut LeanLawInput| l.bare_id = " 1 ".into(),
+            |l: &mut LeanLawInput| l.articles[0].jo = 0,
+            |l: &mut LeanLawInput| l.effective = "202\u{e9}123".into(),
         ] {
             let mut bad = law.clone();
             mutate(&mut bad);
