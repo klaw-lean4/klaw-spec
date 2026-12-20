@@ -121,8 +121,21 @@ fn validate_files(
         {
             return Err(format!("invalid export file name: {name:?}"));
         }
-        if digest.bytes == 0 {
+        // Always-nonempty artifacts must have bytes > 0. Variable JSONL may be
+        // 0-byte for an empty slice, iff its digest is the empty SHA-256.
+        const EMPTY_SHA256: &str =
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let always_nonempty = matches!(
+            name.as_str(),
+            "metrics.json" | "report.md" | "laws.jsonl" | "KLawStoreExport.lean"
+        );
+        if always_nonempty && digest.bytes == 0 {
             return Err(format!("export file {name} bytes must be > 0"));
+        }
+        if !always_nonempty && ((digest.bytes == 0) != (digest.sha256 == EMPTY_SHA256)) {
+            return Err(format!(
+                "export file {name} zero-byte iff empty-sha256 equivalence violated"
+            ));
         }
         if !is_lower_hex64(&digest.sha256) {
             return Err(format!("export file {name} sha256 must be 64 lowercase hex"));
@@ -290,7 +303,7 @@ impl LeanLawInput {
             ("kind", &self.kind),
         ] {
             if value.trim().is_empty()
-                || value.contains("..")
+                || value == "." || value.contains("..")
                 || value.contains('/')
                 || value.contains('\\')
                 || value.chars().any(|c| c.is_control() || c.is_whitespace())
