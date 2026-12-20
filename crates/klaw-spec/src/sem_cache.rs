@@ -124,6 +124,20 @@ fn has_forbidden_token_chars(s: &str) -> bool {
     s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// Safe file-name token: usable verbatim as one path component on every
+/// consumer platform. Rejects empty, `.`, any `..`, whitespace/control, and
+/// the path/reserved characters `/ \ : * ? " < > |`.
+fn is_safe_file_name_token(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && !s.contains("..")
+        && !s.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+}
+
 impl SemMetaHeader {
     pub fn validate(&self) -> Result<(), String> {
         if !self.is_meta {
@@ -249,6 +263,15 @@ fn aux_flag_on(v: Option<&Value>) -> bool {
 }
 
 /// Classifies an article's emitted `ksem-front` JSON rows into `ART_DEP_*` bitflags.
+///
+/// Duplicate-key obligation (INV-01/05): `rows` must come from a
+/// duplicate-key-rejecting JSON parse (strict duplicate detection at every
+/// object level). Plain `serde_json` parsing into `Value` is last-wins, so
+/// `{"ok":false,"ok":true}` or `{"norm":["x"],"norm":[]}` would silently
+/// classify Class-A and be sealed for stale reuse across a `rules_ver`
+/// change. The same obligation covers the `_meta` header, manifest
+/// rows/footers, and `RulesSnapshot` bodies (`norm_json`/`kb_json`) before
+/// classification, sealing, or consumption; see `contracts/v1/sem_cache.md`.
 pub fn classify_producer_rows_dep_flags(rows: &[Value]) -> u8 {
     if rows.is_empty() {
         return ART_DEP_HAS_FAIL;
@@ -459,14 +482,7 @@ impl RulesSnapshot {
         if self.schema != RULES_SNAPSHOT_SCHEMA {
             return Err(format!("rules snapshot schema must be {RULES_SNAPSHOT_SCHEMA}"));
         }
-        if has_forbidden_token_chars(&self.rules_ver)
-            || self.rules_ver == "."
-            || self.rules_ver.contains('/')
-            || self.rules_ver.contains('\\')
-            || self.rules_ver.chars().any(|c| ":*?|<>\"".contains(c))
-            || self.rules_ver == "."
-            || self.rules_ver.contains("..")
-        {
+        if !is_safe_file_name_token(&self.rules_ver) {
             return Err("rules snapshot rules_ver must be a safe file-name token".into());
         }
         if self.norm_json.is_none() && self.kb_json.is_none() {
@@ -530,13 +546,14 @@ impl MerkleManifestFooter {
         if !is_lower_hex64(&self.merkle_root) {
             return Err("manifest footer `_merkle_root` must be 64 lowercase hex".into());
         }
-        if self.count == 0
-            || self.total_bytes == 0
-            || self.total_rows == 0
-            || self.count > self.total_rows
-            || self.count > self.total_bytes
-        {
+        if self.count == 0 || self.total_bytes == 0 || self.total_rows == 0 {
             return Err("manifest footer count/total_bytes must be > 0 (INV-03)".into());
+        }
+        // Every manifest entry carries rows >= 1 and byte_len >= 1, so the
+        // totals can never be smaller than the entry count (INV-02). The
+        // recompute-from-rows obligation still binds the exact values.
+        if self.count > self.total_rows || self.count > self.total_bytes {
+            return Err("manifest footer count must not exceed total_rows/total_bytes".into());
         }
         Ok(())
     }
@@ -564,12 +581,7 @@ pub fn compute_sem_merkle_footer(
     let mut prev_id: Option<&str> = None;
     for e in entries {
         if e.law_id.starts_with('_')
-            || has_forbidden_token_chars(&e.law_id)
-            || e.law_id.contains('/')
-            || e.law_id.contains('\\')
-            || e.law_id.chars().any(|c| ":*?|<>\"".contains(c))
-            || e.law_id == "."
-            || e.law_id.contains("..")
+            || !is_safe_file_name_token(&e.law_id)
             || e.byte_len == 0
             || e.rows == 0
         {
@@ -627,10 +639,7 @@ pub fn compute_shards_merkle_footer(
     for e in entries {
         if !e.shard_file.ends_with(".jsonl")
             || e.shard_file.starts_with('_')
-            || has_forbidden_token_chars(&e.shard_file)
-            || e.shard_file.contains('/')
-            || e.shard_file.contains('\\')
-            || e.shard_file.contains("..")
+            || !is_safe_file_name_token(&e.shard_file)
             || e.byte_len == 0
             || e.rows == 0
             || !ALLOWED_SHARD_PREFIXES
@@ -1016,6 +1025,69 @@ mod tests {
         snap.norm_json = Some("{\"k\":1}".into());
         snap.content_sha256 = snap.computed_content_sha256();
         snap.validate().unwrap();
+    }
+
+    #[test]
+    fn inv10_final_review_controls() {
+        // Footer totals: every entry has rows >= 1 and byte_len >= 1, so
+        // count <= total_rows and count <= total_bytes by construction.
+        let footer = |count, total_rows, total_bytes| MerkleManifestFooter {
+            merkle_root: "a".repeat(64),
+            count,
+            total_rows,
+            total_bytes,
+        };
+        footer(1, 1, 1).validate().unwrap();
+        footer(2, 5, 300).validate().unwrap();
+        assert!(footer(10, 1, 100).validate().is_err(), "count > total_rows");
+        assert!(
+            footer(10, 100, 1).validate().is_err(),
+            "count > total_bytes"
+        );
+
+        // Safe file-name tokens reject platform-reserved characters, not
+        // just whitespace/control/slash (positive controls: plain tokens).
+        let mut snap = RulesSnapshot {
+            schema: RULES_SNAPSHOT_SCHEMA,
+            rules_ver: "legacy-token_1".into(),
+            content_sha256: String::new(),
+            norm_json: Some("{\"k\":1}".into()),
+            kb_json: None,
+        };
+        snap.content_sha256 = snap.computed_content_sha256();
+        snap.validate().unwrap();
+        for ver in ["a:b*c?d|e", "a\"b", "a<b>c", "a:b"] {
+            snap.rules_ver = ver.into();
+            snap.content_sha256 = snap.computed_content_sha256();
+            assert!(snap.validate().is_err(), "rules_ver {ver:?} rejected");
+        }
+        for id in ["a:b", "a*b", "a?b", "a|b", "a\"b", "a<b", "a>b"] {
+            let e = vec![SemManifestEntry {
+                law_id: id.into(),
+                sem_sha256: "a".repeat(64),
+                rows: 1,
+                byte_len: 1,
+            }];
+            assert!(compute_sem_merkle_footer(&e).is_err(), "law_id {id:?}");
+        }
+        let e = vec![ShardManifestEntry {
+            shard_file: "norm-a:b.jsonl".into(),
+            sha256: "a".repeat(64),
+            rows: 1,
+            byte_len: 1,
+        }];
+        assert!(
+            compute_shards_merkle_footer(&e).is_err(),
+            "shard reserved char"
+        );
+        // Positive: ordinary shard file name still validates.
+        let e = vec![ShardManifestEntry {
+            shard_file: "norm-000.jsonl".into(),
+            sha256: "a".repeat(64),
+            rows: 1,
+            byte_len: 1,
+        }];
+        compute_shards_merkle_footer(&e).unwrap();
     }
 
     #[test]

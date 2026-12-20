@@ -5,7 +5,7 @@
 - **JSON Schema**: [sem_cache.schema.json](../../schemas/v1/sem_cache.schema.json)
 - **Test Vector**: [sem_cache.jsonl](../../vectors/v1/sem_cache.jsonl)
 
-Defines the breaking (pre-1.0 minor bump, 0.2.0) incremental semantic cache header (`sem/<law_id>.jsonl`
+Defines the incremental semantic cache header (`sem/<law_id>.jsonl`
 line-1 `_meta`, at most `MAX_META_FIRST_LINE_BYTES` = 64 KiB) with two-axis
 `code_ver::rules_ver` (each axis 16 lowercase hex; `code_ver`/`rules_ver` appear
 together or not at all; 8-tuple `arts` require the two-axis form), optional
@@ -32,11 +32,28 @@ injectively (control-character or non-string labels, non-array markers,
 truthy non-string `kb_rule`, label-less `via_fallback`/`rescued` markers)
 demotes the seal to `unsealed` (conservative re-parse), never a colliding seal.
 
+**Release classification: breaking, not additive.** `sem_cache` shipped in
+spec tag `v0.1.1` with a single `manifest_footer` record kind. This revision
+splits it into the domain-tagged `sem_manifest_footer`/`shard_manifest_footer`
+kinds and tightens `validate()` (seal/flag pair contract, snapshot shapes,
+file-name tokens, footer totals), so the next spec release carrying it must
+be a pre-1.0 breaking bump (`0.2.0`), followed by the sync order
+ingest → parser → verify → store → web. Consumers built against `v0.1.1`
+must reject the new record kinds with an explicit version error, never
+silently misread them; no released schema_id is reused with a changed
+meaning. Rollback is likewise not transparently compatible: reverting
+requires reverting producers and consumers together and regenerating the
+manifests (or falling back to full re-parse), because old consumers cannot
+read the domain-tagged footers.
+
 Also defines the domain-separated Merkle directory manifests
-(`sem/_manifest.jsonl`, `shards/_manifest.jsonl`): ids/file names must not
-contain whitespace, control characters, `/`, `\`, `.` (as a whole id), or `..`
-(Merkle preimage injection / path traversal), `byte_len > 0`, footer
-`count`/`total_rows`/`total_bytes > 0`, and footers are domain-tagged record
+(`sem/_manifest.jsonl`, `shards/_manifest.jsonl`): ids/file names are safe
+file-name tokens — they must not contain whitespace, control characters,
+`/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, `.` (as a whole id), or `..`
+(Merkle preimage injection / path traversal / platform-reserved names),
+`byte_len > 0`, footer `count`/`total_rows`/`total_bytes > 0` with
+`count <= total_rows` and `count <= total_bytes` (every entry carries
+`rows >= 1` and `byte_len >= 1`), and footers are domain-tagged record
 kinds (`sem_manifest_footer` / `shard_manifest_footer`) whose roots must
 recompute from the rows. Consumers must verify the on-disk file set **and**
 each file's `stat` length against `byte_len` before trusting a manifest root;
@@ -66,6 +83,20 @@ on legitimate ids. A non-16-hex `rules_ver` snapshot is the legacy token
 form: it must still carry at least one non-empty JSON-object rules body bound by
 `content_sha256` (null/scalar/empty bodies are rejected, INV-03; a 16-char hex
 `rules_ver` must be lowercase, uppercase/mixed-case is rejected); the 16-hex form additionally requires `norm_json: null`
-and the `kb_json` hash binding above.
+and the `kb_json` hash binding above. `rules_ver` is a safe file-name token
+under the same character rules as manifest ids, since it names
+`sem/_rules_snap_<rules_ver>.json` on disk.
 
-Consumers must reject duplicate JSON object keys at every level before classifying/sealing producer rows or consuming snapshot bodies (no last-wins). This change is breaking for pre-1.0 consumers (0.2.0): `manifest_footer` is renamed and `validate()` is tightened; rollback is not fully compatible.
+Consumers and producers must reject duplicate JSON object keys when parsing
+anything in this contract (no last-wins): producer rows before
+`classify_producer_rows_dep_flags`/`compute_art_used_rules_hash`, the
+`_meta` header, manifest rows and footers, and the `RulesSnapshot` record
+including its nested `norm_json`/`kb_json` bodies, with strict duplicate
+detection at every object level. Plain `serde_json` parsing into
+`serde_json::Value` does **not** satisfy this rule: `{"ok":false,"ok":true}`
+and `{"ok":true,"norm":["x"],"norm":[]}` collapse last-wins and would
+classify a failed or fallback-dependent row as Class-A, sealing it for stale
+reuse across a `rules_ver` change (INV-01/05). Struct-typed headers reject
+duplicate fields via serde derive, but producer rows are untyped `Value`s,
+so the obligation must be discharged by the parser feeding classification,
+sealing, and snapshot-body consumption.
