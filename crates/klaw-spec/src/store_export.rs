@@ -220,6 +220,27 @@ impl StoreReportMetrics {
         {
             return Err("metrics count relations impossible".into());
         }
+        for map in [
+            &self.laws_by_kind,
+            &self.edges_by_kind,
+            &self.norms_by_modality,
+            &self.conflicts_by_grade,
+            &self.conflicts_by_kind,
+            &self.cases_by_court,
+        ] {
+            if map.keys().any(|k| {
+                k.trim().is_empty() || k.chars().any(|c| c.is_control())
+            }) {
+                return Err("metrics count map keys must be non-empty labels".into());
+            }
+        }
+        if self
+            .conflicts_by_grade
+            .keys()
+            .any(|g| !matches!(g.as_str(), "A" | "B" | "C" | "M" | "Abstained"))
+        {
+            return Err("conflicts_by_grade keys must be A|B|C|M|Abstained".into());
+        }
         if map_sum(&self.laws_by_kind)? != self.active_laws_count {
             return Err("laws_by_kind sum must equal active_laws_count".into());
         }
