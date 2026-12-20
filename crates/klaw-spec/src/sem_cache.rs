@@ -183,7 +183,7 @@ impl SemMetaHeader {
                     let consistent = match seal.as_str() {
                         ART_USED_RULES_NONE => *flags == ART_DEP_CLASS_A,
                         ART_USED_RULES_UNSEALED => *flags != ART_DEP_CLASS_A,
-                        _ => *flags & ART_DEP_FALLBACK_HIT != 0,
+                        _ => *flags == ART_DEP_FALLBACK_HIT,
                     };
                     if !consistent {
                         return Err(format!(
@@ -331,7 +331,10 @@ pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
             }
         }
     }
-    if unsealable {
+    if unsealable
+        || dep_flags & ART_DEP_HAS_FAIL != 0
+        || rows.iter().any(|r| r.get("ok") != Some(&Value::Bool(true)))
+    {
         return ART_USED_RULES_UNSEALED.into();
     }
     if used.is_empty() {
@@ -448,6 +451,7 @@ impl RulesSnapshot {
         if has_forbidden_token_chars(&self.rules_ver)
             || self.rules_ver.contains('/')
             || self.rules_ver.contains('\\')
+            || self.rules_ver == "."
             || self.rules_ver.contains("..")
         {
             return Err("rules snapshot rules_ver must be a safe file-name token".into());
