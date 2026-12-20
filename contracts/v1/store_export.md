@@ -16,3 +16,5 @@ silently reused. Bundle manifests must list the required companion files with
 `(bytes, sha256)` digests; consumers verify every file digest before use.
 Report and Lean bundles use distinct markers (`bundle_manifest.json` vs
 `lean_export_manifest.json`) and must not overwrite each other.
+
+Consumers must reject duplicate JSON object keys when parsing these artifacts (no last-wins).

@@ -48,7 +48,7 @@ fn validate_snap_date(s: &str) -> Result<(), String> {
         2 => 28,
         _ => return Err(bad()),
     };
-    if d == 0 || d > dim {
+    if y == 0 || d == 0 || d > dim {
         return Err(bad());
     }
     Ok(())
@@ -60,7 +60,13 @@ fn validate_envelope(
     store_version: u64,
     snap_date: &str,
     source_manifest_sha256: &str,
+    ingest_fingerprint: &Option<String>,
 ) -> Result<(), String> {
+    if let Some(fp) = ingest_fingerprint {
+        if !is_lower_hex64(fp) {
+            return Err("ingest_fingerprint must be 64 lowercase hex".into());
+        }
+    }
     if schema_id != want {
         return Err(format!(
             "unregistered or stale schema_id {schema_id:?} (want {want:?})"
@@ -95,18 +101,26 @@ fn validate_files(
             ));
         }
     }
+    if files.len() != required.len() {
+        return Err("export files must be exactly the required companion set".into());
+    }
     for (name, digest) in files {
-        if name.is_empty()
+        if !required.contains(&name.as_str())
             || name.contains('/')
+            || name.contains('\\')
             || name.contains("..")
+            || name == "."
+            || name == "bundle_manifest.json"
+            || name == "lean_export_manifest.json"
             || name.chars().any(|c| c.is_control() || c.is_whitespace())
         {
             return Err(format!("invalid export file name: {name:?}"));
         }
+        if digest.bytes == 0 {
+            return Err(format!("export file {name} bytes must be > 0"));
+        }
         if !is_lower_hex64(&digest.sha256) {
-            return Err(format!(
-                "export file {name} sha256 must be 64 lowercase hex"
-            ));
+            return Err(format!("export file {name} sha256 must be 64 lowercase hex"));
         }
     }
     Ok(())
@@ -167,12 +181,8 @@ impl StoreReportMetrics {
             self.store_version,
             &self.snap_date,
             &self.source_manifest_sha256,
+            &self.ingest_fingerprint,
         )?;
-        if let Some(fp) = &self.ingest_fingerprint {
-            if !is_lower_hex64(fp) {
-                return Err("ingest_fingerprint must be 64 lowercase hex".into());
-            }
-        }
         if self.laws_count == 0 || self.active_laws_count == 0 {
             return Err("metrics laws_count/active_laws_count must be > 0 (INV-03)".into());
         }
@@ -180,6 +190,12 @@ impl StoreReportMetrics {
         // separate axis and need not equal it.
         if self.active_laws_count > self.laws_count {
             return Err("active_laws_count exceeds laws_count".into());
+        }
+        if self.unique_units_count > self.total_units_count
+            || self.arts_count == 0
+            || self.superseded_laws_count > self.laws_count + self.superseded_laws_count
+        {
+            return Err("metrics count relations impossible".into());
         }
         if map_sum(&self.laws_by_kind)? != self.active_laws_count {
             return Err("laws_by_kind sum must equal active_laws_count".into());
@@ -223,6 +239,7 @@ impl ReportBundleManifest {
             self.store_version,
             &self.snap_date,
             &self.source_manifest_sha256,
+            &self.ingest_fingerprint,
         )?;
         validate_files(&self.files, REPORT_BUNDLE_FILES)
     }
@@ -254,8 +271,39 @@ pub struct LeanLawInput {
 
 impl LeanLawInput {
     pub fn validate(&self) -> Result<(), String> {
-        if self.law_id.is_empty() || self.bare_id.is_empty() || self.kind.is_empty() {
-            return Err("lean law law_id/bare_id/kind must not be empty".into());
+        for (field, value) in [
+            ("law_id", &self.law_id),
+            ("bare_id", &self.bare_id),
+            ("kind", &self.kind),
+            ("name", &self.name),
+            ("mst", &self.mst),
+        ] {
+            if value.trim().is_empty()
+                || value.contains('/')
+                || value.contains('\\')
+                || value.chars().any(|c| c.is_control())
+            {
+                return Err(format!("lean law {field} must be a non-empty token"));
+            }
+        }
+        for (field, value) in [
+            ("effective", &self.effective),
+            ("promulgated", &self.promulgated),
+        ] {
+            // YYYYMMDD calendar date, or empty only for promulgated.
+            if value.is_empty() && field == "promulgated" {
+                continue;
+            }
+            let dashed = if value.len() == 8 {
+                format!("{}-{}-{}", &value[..4], &value[4..6], &value[6..8])
+            } else {
+                return Err(format!("lean law {field} must be YYYYMMDD"));
+            };
+            validate_snap_date(&dashed)
+                .map_err(|_| format!("lean law {field} must be a calendar YYYYMMDD"))?;
+        }
+        if self.articles.is_empty() {
+            return Err("lean law articles must not be empty (INV-03)".into());
         }
         if !is_lower_hex64(&self.sha256) {
             return Err("lean law sha256 must be 64 lowercase hex".into());
@@ -303,9 +351,10 @@ impl LeanExportManifest {
             self.store_version,
             &self.snap_date,
             &self.source_manifest_sha256,
+            &self.ingest_fingerprint,
         )?;
-        if self.laws_count == 0 {
-            return Err("lean export laws_count must be > 0 (INV-03)".into());
+        if self.laws_count == 0 || self.arts_count == 0 {
+            return Err("lean export laws_count/arts_count must be > 0 (INV-03)".into());
         }
         if self.inline_lean_conflicts_count != self.conflicts_count.min(MAX_INLINE_LEAN_CONFLICTS) {
             return Err("inline_lean_conflicts_count must equal min(conflicts_count, 512)".into());
@@ -425,5 +474,28 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 5);
+    }
+
+    #[test]
+    fn inv10_round1_review_controls() {
+        let mut bundle = ReportBundleManifest {
+            schema_id: REPORT_BUNDLE_SCHEMA_ID.into(),
+            store_version: 1,
+            snap_date: "0000-02-29".into(),
+            source_manifest_sha256: "b".repeat(64),
+            ingest_fingerprint: Some("xyz".into()),
+            files: files(REPORT_BUNDLE_FILES),
+        };
+        assert!(bundle.validate().is_err(), "fingerprint/date rejected");
+        bundle.snap_date = "2026-12-18".into();
+        bundle.ingest_fingerprint = None;
+        bundle.files.insert(
+            "bundle_manifest.json".into(),
+            ExportFileDigest { bytes: 1, sha256: "a".repeat(64) },
+        );
+        assert!(bundle.validate().is_err(), "marker self-reference rejected");
+        bundle.files.remove("bundle_manifest.json");
+        bundle.files.get_mut("metrics.json").unwrap().bytes = 0;
+        assert!(bundle.validate().is_err(), "zero-byte required file rejected");
     }
 }
