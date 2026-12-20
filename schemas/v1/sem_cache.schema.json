@@ -1,0 +1,296 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "MerkleManifestFooter": {
+      "additionalProperties": false,
+      "description": "Final line footer of `sem/_manifest.jsonl` and `shards/_manifest.jsonl`.",
+      "properties": {
+        "_merkle_root": {
+          "type": "string"
+        },
+        "count": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "total_rows": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "_merkle_root",
+        "count",
+        "total_bytes",
+        "total_rows"
+      ],
+      "type": "object"
+    },
+    "SemArticleTuple": {
+      "anyOf": [
+        {
+          "items": [
+            {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            {
+              "format": "int64",
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            {
+              "format": "uint8",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "maxItems": 8,
+          "minItems": 8,
+          "type": "array"
+        },
+        {
+          "items": [
+            {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            {
+              "format": "int64",
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          ],
+          "maxItems": 6,
+          "minItems": 6,
+          "type": "array"
+        }
+      ],
+      "description": "Per-article slice index entry in `sem/<law_id>.jsonl` `_meta.arts`. Supports legacy 6-tuple `[pos, code, csig, ssig, future, n_rows]` (conservative fallback on `rules_ver` change) and v1.x 8-tuple `[..., art_dep_flags, art_used_rules_hash]`."
+    },
+    "SemManifestEntry": {
+      "additionalProperties": false,
+      "description": "Row entry in `sem/_manifest.jsonl` (`klaw-verify#35`, `klaw-store#18`, `klaw-lean4#1018`).",
+      "properties": {
+        "byte_len": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "law_id": {
+          "type": "string"
+        },
+        "rows": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "sem_sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "byte_len",
+        "law_id",
+        "rows",
+        "sem_sha256"
+      ],
+      "type": "object"
+    },
+    "SemMetaHeader": {
+      "additionalProperties": false,
+      "description": "First-line `_meta: true` header record of `sem/<law_id>.jsonl`.",
+      "properties": {
+        "_meta": {
+          "type": "boolean"
+        },
+        "arts": {
+          "items": {
+            "$ref": "#/definitions/SemArticleTuple"
+          },
+          "type": "array"
+        },
+        "ast": {
+          "type": "string"
+        },
+        "code_ver": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rows": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "rules_ver": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "_meta",
+        "ast",
+        "rows",
+        "sha256",
+        "version"
+      ],
+      "type": "object"
+    },
+    "ShardManifestEntry": {
+      "additionalProperties": false,
+      "description": "Row entry in `shards/_manifest.jsonl`.",
+      "properties": {
+        "byte_len": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "rows": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "shard_file": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "byte_len",
+        "rows",
+        "sha256",
+        "shard_file"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Tagged envelope uniting all `sem_cache` v1.x records for JSON Schema & golden vector verification.",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "header": {
+          "$ref": "#/definitions/SemMetaHeader"
+        },
+        "record_kind": {
+          "enum": [
+            "sem_meta"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "header",
+        "record_kind"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "entry": {
+          "$ref": "#/definitions/SemManifestEntry"
+        },
+        "record_kind": {
+          "enum": [
+            "sem_manifest_row"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "entry",
+        "record_kind"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "entry": {
+          "$ref": "#/definitions/ShardManifestEntry"
+        },
+        "record_kind": {
+          "enum": [
+            "shard_manifest_row"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "entry",
+        "record_kind"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "footer": {
+          "$ref": "#/definitions/MerkleManifestFooter"
+        },
+        "record_kind": {
+          "enum": [
+            "manifest_footer"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "footer",
+        "record_kind"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "SemCacheContractRecord"
+}

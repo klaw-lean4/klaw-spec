@@ -2,6 +2,7 @@ pub mod api_worker;
 pub mod ast;
 pub mod bill_patch;
 pub mod common;
+pub mod sem_cache;
 pub mod sentence_ir;
 pub mod snapshot;
 pub mod store_abi;
@@ -14,6 +15,7 @@ pub use ast::{
 };
 pub use bill_patch::{LegislativePatch, PartialAmendOp};
 pub use common::{Conservation, ConservationError, StreamHeader};
+pub use sem_cache::{MerkleManifestFooter, SemArticleTuple, SemCacheContractRecord, SemManifestEntry, SemMetaHeader, ShardManifestEntry};
 pub use sentence_ir::{ClauseParseResult, ClauseReading};
 pub use snapshot::{CorpusKind, SnapshotManifest};
 pub use store_abi::{SectionDigest, StoreManifestHeader};
@@ -21,6 +23,489 @@ pub use verification::{
     AmbiguityKind, CitationEdge, ConflictCertificate, DelegationEdge, DelegationTargetKind,
     FindingGrade, FindingRecord, NormRecord, RecordId,
 };
+
+/// Validates that an OpenAPI v1 YAML specification documents all required routes,
+/// contains zero remaining `x-klaw-undocumented-legacy-routes` entries, has unique
+/// `operationId`s, and resolves every local `#/components/...` `$ref`.
+pub fn validate_openapi_contract_str(
+    yaml: &str,
+    required_paths: &[&str],
+) -> Result<usize, String> {
+    use std::collections::BTreeSet;
+
+    if !yaml.lines().any(|l| l.trim() == "openapi: 3.1.0") {
+        return Err("missing `openapi: 3.1.0` header".into());
+    }
+    if yaml.contains("x-klaw-status: undocumented-legacy") {
+        return Err("undocumented-legacy route entries remain in specification".into());
+    }
+    if !yaml
+        .lines()
+        .any(|l| l.trim() == "x-klaw-undocumented-legacy-routes: []")
+    {
+        return Err("expected `x-klaw-undocumented-legacy-routes: []`".into());
+    }
+    validate_openapi_yaml_syntax(yaml)?;
+
+    let mut section = "";
+    let mut comp_sub = "";
+    let mut documented_paths = BTreeSet::new();
+    let mut operation_ids = BTreeSet::new();
+    let mut defined_params = BTreeSet::new();
+    let mut defined_schemas = BTreeSet::new();
+    let mut refs = Vec::new();
+
+    for (idx, raw) in yaml.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start_matches(' ').len();
+        if indent == 0 {
+            section = trimmed.trim_end_matches(':');
+            comp_sub = "";
+            continue;
+        }
+        if section == "paths" && indent == 2 && trimmed.starts_with('/') && trimmed.ends_with(':') {
+            let p = trimmed.trim_end_matches(':');
+            if !documented_paths.insert(p.to_string()) {
+                return Err(format!("line {line_no}: duplicate path `{p}`"));
+            }
+        } else if section == "components" && indent == 2 && trimmed.ends_with(':') {
+            comp_sub = trimmed.trim_end_matches(':');
+        } else if section == "components" && indent == 4 && trimmed.ends_with(':') {
+            let name = trimmed.trim_end_matches(':').to_string();
+            match comp_sub {
+                "parameters" => {
+                    defined_params.insert(name);
+                }
+                "schemas" => {
+                    defined_schemas.insert(name);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(op) = trimmed.strip_prefix("operationId:") {
+            let op_id = op.trim();
+            if op_id.is_empty() {
+                return Err(format!("line {line_no}: empty operationId"));
+            }
+            if !operation_ids.insert(op_id.to_string()) {
+                return Err(format!("line {line_no}: duplicate operationId `{op_id}`"));
+            }
+        }
+        if let Some(pos) = trimmed.find("$ref:") {
+            let target = trimmed[pos + 5..].trim().trim_matches('"').trim_matches('\'');
+            refs.push((line_no, target.to_string()));
+        }
+    }
+
+    for req in required_paths {
+        if !documented_paths.contains(*req) {
+            return Err(format!("missing required documented OpenAPI path `{req}`"));
+        }
+    }
+    if operation_ids.len() < documented_paths.len() {
+        return Err(format!(
+            "documented paths ({}) exceed operationIds ({})",
+            documented_paths.len(),
+            operation_ids.len()
+        ));
+    }
+
+    for (line_no, r) in refs {
+        if let Some(param) = r.strip_prefix("#/components/parameters/") {
+            if !defined_params.contains(param) {
+                return Err(format!(
+                    "line {line_no}: unresolved parameter $ref `{r}`"
+                ));
+            }
+        } else if let Some(schema) = r.strip_prefix("#/components/schemas/") {
+            if !defined_schemas.contains(schema) {
+                return Err(format!("line {line_no}: unresolved schema $ref `{r}`"));
+            }
+        } else {
+            return Err(format!("line {line_no}: unsupported $ref `{r}`"));
+        }
+    }
+
+    Ok(documented_paths.len())
+}
+
+fn yaml_leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ').count()
+}
+
+/// Skips a single-line quoted YAML scalar starting at `start`; returns the index just past
+/// the closing quote, or `None` when the quote is not closed on this line.
+fn yaml_skip_quoted(bytes: &[u8], start: usize) -> Option<usize> {
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == b'"' && b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == quote {
+            if quote == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Validates one flow collection (`[...]` / `{...}`) beginning at byte 0 of `buf`.
+/// Returns `Ok(Some(end))` with the index just past the matching close, `Ok(None)` when the
+/// collection continues on the next line, or an error when an entry contains a second
+/// unquoted `: ` (mapping value indicator inside a plain scalar).
+fn yaml_parse_flow(buf: &str, line_no: usize) -> Result<Option<usize>, String> {
+    let b = buf.as_bytes();
+    let mut stack: Vec<(u8, bool)> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            match yaml_skip_quoted(b, i) {
+                Some(j) => {
+                    i = j;
+                    continue;
+                }
+                None => {
+                    return Err(format!(
+                        "line {line_no}: unterminated quoted scalar inside flow collection"
+                    ));
+                }
+            }
+        }
+        if c == b'#' && (i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n')) {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            b'[' | b'{' => {
+                stack.push((c, false));
+                i += 1;
+            }
+            b']' | b'}' => {
+                let Some((open, _)) = stack.pop() else {
+                    return Err(format!("line {line_no}: unexpected `{}`", c as char));
+                };
+                if (open == b'[' && c != b']') || (open == b'{' && c != b'}') {
+                    return Err(format!(
+                        "line {line_no}: mismatched `{}` ... `{}`",
+                        open as char, c as char
+                    ));
+                }
+                i += 1;
+                if stack.is_empty() {
+                    return Ok(Some(i));
+                }
+            }
+            b',' => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 = false;
+                }
+                i += 1;
+            }
+            b':' => {
+                let next = b.get(i + 1).copied();
+                if next.is_none()
+                    || matches!(next, Some(b' ' | b'\t' | b',' | b']' | b'}'))
+                {
+                    if let Some(top) = stack.last_mut() {
+                        if top.1 {
+                            return Err(format!(
+                                "line {line_no}: unquoted `: ` inside flow collection entry — quote the value"
+                            ));
+                        }
+                        top.1 = true;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if stack.is_empty() {
+        Ok(Some(b.len()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn yaml_strip_plain_comment(s: &str) -> &str {
+    let b = s.as_bytes();
+    for i in 1..b.len() {
+        if b[i] == b'#' && (b[i - 1] == b' ' || b[i - 1] == b'\t') {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+fn yaml_has_plain_colon_space(s: &str) -> bool {
+    let b = s.as_bytes();
+    (0..b.len().saturating_sub(1)).any(|i| b[i] == b':' && (b[i + 1] == b' ' || b[i + 1] == b'\t'))
+}
+
+/// Strips optional leading YAML node properties (`&anchor`, `!tag`, `!!tag`) separated by
+/// horizontal whitespace so anchored/tagged scalars and collections dispatch to their actual kind.
+fn yaml_strip_node_properties(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start_matches([' ', '\t']);
+        if s.starts_with('&') || s.starts_with('!') {
+            let tok_len = s
+                .bytes()
+                .take_while(|b| !matches!(*b, b' ' | b'\t'))
+                .count();
+            let tok = &s[..tok_len];
+            if tok == "&" || tok == "!" || tok == "!!" {
+                return s;
+            }
+            let after = &s[tok_len..];
+            if after.is_empty() {
+                return "";
+            }
+            s = after;
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Rejects unquoted `: ` (mapping value indicator) inside plain scalars of the OpenAPI YAML,
+/// the error class that makes PyYAML raise `ScannerError: mapping values are not allowed here`
+/// (e.g. `description: foo (bar: baz)`). Quoted scalars, block scalars (`>`/`|`), comments,
+/// URLs (`http://...`), and flow collections (`{ type: string }`) are accepted.
+///
+/// This is a focused syntax guard for plain-scalar quoting, not a full YAML parser.
+pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
+    let mut block_parent: Option<usize> = None;
+    let mut cont_indent: Option<usize> = None;
+    let mut flow_buf: Option<(String, usize)> = None;
+
+    for (idx, raw) in yaml.lines().enumerate() {
+        let line_no = idx + 1;
+        let raw = raw.trim_end_matches('\r');
+
+        if let Some(parent) = block_parent {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if yaml_leading_spaces(raw) > parent {
+                continue;
+            }
+            block_parent = None;
+        }
+
+        if let Some(cont) = cont_indent {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                if yaml_leading_spaces(raw) > cont {
+                    let plain_cont = yaml_strip_plain_comment(trimmed);
+                    if yaml_has_plain_colon_space(plain_cont) || plain_cont.trim_end().ends_with(':') {
+                        return Err(format!(
+                            "line {line_no}: unquoted `: ` inside a multi-line plain scalar — quote the value"
+                        ));
+                    }
+                    continue;
+                }
+                cont_indent = None;
+            }
+        }
+
+        if let Some((mut buf, start_line)) = flow_buf.take() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                flow_buf = Some((buf, start_line));
+                continue;
+            }
+            buf.push('\n');
+            buf.push_str(trimmed);
+            match yaml_parse_flow(&buf, start_line)? {
+                None => {
+                    flow_buf = Some((buf, start_line));
+                    continue;
+                }
+                Some(end) => {
+                    let tail = buf[end..].trim();
+                    if !tail.is_empty() && !tail.starts_with('#') {
+                        return Err(format!(
+                            "line {start_line}: trailing content after flow collection: `{tail}`"
+                        ));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = yaml_leading_spaces(raw);
+        let mut rest = &raw[indent..];
+        let mut col = indent;
+        loop {
+            if rest == "-" {
+                rest = "";
+                break;
+            }
+            if let Some(after) = rest.strip_prefix("- ") {
+                let extra = yaml_leading_spaces(after);
+                rest = &after[extra..];
+                col += 2 + extra;
+                continue;
+            }
+            break;
+        }
+        if rest.is_empty() || rest.starts_with('#') {
+            continue;
+        }
+
+        // Locate the mapping key separator (`: ` or `:` at end of line) outside quotes.
+        let bytes = rest.as_bytes();
+        let mut sep: Option<usize> = None;
+        let starts_as_value = bytes[0] == b'[' || bytes[0] == b'{';
+        if starts_as_value {
+            // sequence item holding a flow collection or scalar node
+        } else if bytes[0] == b'"' || bytes[0] == b'\'' {
+            let Some(j) = yaml_skip_quoted(bytes, 0) else {
+                return Err(format!("line {line_no}: unterminated quoted scalar"));
+            };
+            let mut k = j;
+            while k < bytes.len() && bytes[k] == b' ' {
+                k += 1;
+            }
+            if k < bytes.len()
+                && bytes[k] == b':'
+                && (k + 1 == bytes.len() || bytes[k + 1] == b' ' || bytes[k + 1] == b'\t')
+            {
+                sep = Some(k);
+            }
+        } else {
+            let mut depth = 0usize;
+            let mut i = 0;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if depth > 0 && (c == b'"' || c == b'\'') {
+                    match yaml_skip_quoted(bytes, i) {
+                        Some(j) => {
+                            i = j;
+                            continue;
+                        }
+                        None => return Err(format!("line {line_no}: unterminated quoted scalar")),
+                    }
+                }
+                match c {
+                    b'[' | b'{' => depth += 1,
+                    b']' | b'}' => depth = depth.saturating_sub(1),
+                    b':' if depth == 0
+                        && (i + 1 == bytes.len()
+                            || bytes[i + 1] == b' '
+                            || bytes[i + 1] == b'\t') =>
+                    {
+                        sep = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+
+        let raw_node: &str = match sep {
+            Some(k) => rest[k + 1..].trim_start_matches([' ', '\t']),
+            None => rest,
+        };
+        let node = yaml_strip_node_properties(raw_node);
+        if node.is_empty() || node.starts_with('#') {
+            continue;
+        }
+
+        let nb = node.as_bytes();
+        if nb[0] == b'>' || nb[0] == b'|' {
+            let header = node[1..].split('#').next().unwrap_or("").trim();
+            let chomp_count = header.bytes().filter(|b| matches!(b, b'+' | b'-')).count();
+            let indent_count = header.bytes().filter(|b| matches!(b, b'1'..=b'9')).count();
+            if chomp_count > 1
+                || indent_count > 1
+                || chomp_count + indent_count != header.len()
+            {
+                return Err(format!(
+                    "line {line_no}: invalid block scalar header `{node}`"
+                ));
+            }
+            block_parent = Some(if sep.is_some() { col } else { indent });
+            continue;
+        }
+        if nb[0] == b'"' || nb[0] == b'\'' {
+            let Some(j) = yaml_skip_quoted(nb, 0) else {
+                return Err(format!("line {line_no}: unterminated quoted scalar"));
+            };
+            let tail = node[j..].trim();
+            if !tail.is_empty() && !tail.starts_with('#') {
+                return Err(format!(
+                    "line {line_no}: trailing content after quoted scalar: `{tail}`"
+                ));
+            }
+            continue;
+        }
+        if nb[0] == b'[' || nb[0] == b'{' {
+            match yaml_parse_flow(node, line_no)? {
+                None => {
+                    flow_buf = Some((node.to_string(), line_no));
+                    continue;
+                }
+                Some(end) => {
+                    let tail = node[end..].trim();
+                    if !tail.is_empty() && !tail.starts_with('#') {
+                        return Err(format!(
+                            "line {line_no}: trailing content after flow collection: `{tail}`"
+                        ));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let plain = yaml_strip_plain_comment(node);
+        if yaml_has_plain_colon_space(plain) {
+            return Err(format!(
+                "line {line_no}: unquoted `: ` inside a plain scalar — wrap the value in double quotes"
+            ));
+        }
+        let plain_trimmed = plain.trim_end();
+        if plain_trimmed.ends_with(':') {
+            return Err(format!(
+                "line {line_no}: plain scalar ends with `:` — wrap the value in double quotes"
+            ));
+        }
+        if plain_trimmed == "-" || plain_trimmed.starts_with("- ") {
+            return Err(format!(
+                "line {line_no}: plain scalar starts with sequence indicator `- ` — wrap the value in double quotes"
+            ));
+        }
+        cont_indent = Some(col);
+    }
+
+    if let Some((_, start_line)) = flow_buf {
+        return Err(format!(
+            "line {start_line}: unterminated flow collection at end of file"
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -67,6 +552,10 @@ mod tests {
             (
                 "api_worker.schema.json",
                 serde_json::to_value(schema_for!(InputPin)).unwrap(),
+            ),
+            (
+                "sem_cache.schema.json",
+                serde_json::to_value(schema_for!(SemCacheContractRecord)).unwrap(),
             ),
         ];
 
@@ -135,11 +624,307 @@ mod tests {
         roundtrip_jsonl::<FindingRecord>("verification.jsonl");
         roundtrip_jsonl::<StoreManifestHeader>("store_abi.jsonl");
         roundtrip_jsonl::<InputPin>("api_worker.jsonl");
+        roundtrip_jsonl::<SemCacheContractRecord>("sem_cache.jsonl");
     }
 
     #[test]
     fn deny_unknown_fields_enforced() {
         let bad = r#"{"spec_version":"1.0.0","toolchain_sha256":"a","payload_sha256":"b","extra":1}"#;
         assert!(serde_json::from_str::<InputPin>(bad).is_err());
+    }
+
+    fn schema_required_fields<'a>(yaml: &'a str, schema: &str) -> Option<Vec<&'a str>> {
+        let header = format!("    {schema}:");
+        let mut in_schema = false;
+        for line in yaml.lines() {
+            if line == header {
+                in_schema = true;
+                continue;
+            }
+            if !in_schema {
+                continue;
+            }
+            if !line.is_empty() && !line.starts_with("      ") {
+                return None;
+            }
+            if let Some(rest) = line.strip_prefix("      required:") {
+                let inner = rest.trim().strip_prefix('[')?.strip_suffix(']')?;
+                return Some(
+                    inner
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+            }
+        }
+        None
+    }
+
+    /// `/v1/laws/{law_id}/graph` 스키마가 klaw-store `klaw-serve` 의 GraphLawNode/
+    /// GraphLawEdge/LawGraphResponse 직렬화 필드와 1:1 인지 확인한다 (INV-01).
+    fn law_graph_schema_matches_serve(yaml: &str) -> bool {
+        schema_required_fields(yaml, "LawGraphNode")
+            == Some(vec![
+                "law_id",
+                "name",
+                "level",
+                "kind",
+                "relation",
+                "defect_count",
+                "grade_counts",
+            ])
+            && schema_required_fields(yaml, "LawGraphEdge")
+                == Some(vec![
+                    "from",
+                    "to",
+                    "relation",
+                    "article_ref",
+                    "has_defect",
+                    "grade",
+                    "summary",
+                ])
+            && schema_required_fields(yaml, "LawGraphResponse")
+                == Some(vec![
+                    "center",
+                    "nodes",
+                    "edges",
+                    "total_neighbors",
+                    "defective_neighbors",
+                ])
+    }
+
+    fn worker_queue_schema_matches_serve(yaml: &str) -> bool {
+        !yaml.contains("operationId: updatePipelineStatus")
+            && !yaml.contains("operationId: updateMetricsSummary")
+            && yaml.contains("$ref: \"#/components/schemas/WorkerJobResultResponse\"")
+            && yaml.contains("$ref: \"#/components/schemas/ObservabilitySnapshot\"")
+            && yaml.contains("gpu_name: { type: string }")
+            && yaml.contains("gpu_backend: { type: string }")
+            && yaml.contains("req_vram_mb: { type: integer }")
+            && !yaml.contains("last_seen_secs:")
+            && schema_required_fields(yaml, "ErrorResponse")
+                == Some(vec!["error", "message"])
+            && schema_required_fields(yaml, "SseMaxClientsErrorResponse")
+                == Some(vec!["ok", "error", "max_clients"])
+            && schema_required_fields(yaml, "ObservabilitySnapshot")
+                == Some(vec![
+                    "http",
+                    "sse",
+                    "workers",
+                    "plane2",
+                    "graph",
+                    "verify",
+                    "norms",
+                    "storage",
+                ])
+            && schema_required_fields(yaml, "MetricsSummaryResponse")
+                == Some(vec![
+                    "uptime_sec",
+                    "requests_total",
+                    "errors_total",
+                    "cache_304_hits",
+                    "etag_hit_rate_pct",
+                    "endpoints",
+                    "psql_pool",
+                    "workers",
+                    "observability",
+                ])
+            && schema_required_fields(yaml, "WorkerNode")
+                == Some(vec![
+                    "worker_id",
+                    "worker",
+                    "online",
+                    "last_heartbeat_age_sec",
+                    "cpu_pct",
+                    "free_disk_gb",
+                    "gpu",
+                    "gpu_busy",
+                    "vram_free_mb",
+                    "active_leases",
+                    "completed_jobs",
+                    "failed_jobs",
+                    "audit_pass_rate",
+                    "last_seen",
+                ])
+            && schema_required_fields(yaml, "WorkersSnapshot")
+                == Some(vec![
+                    "nodes",
+                    "jobs",
+                    "jobs_total",
+                    "audit_sample_bps",
+                    "determinism_failures",
+                    "min_idle_vram_mb",
+                    "heartbeat_interval_sec",
+                ])
+            && schema_required_fields(yaml, "WorkerJob")
+                == Some(vec![
+                    "job_id",
+                    "shard_id",
+                    "batch_kind",
+                    "req_gpu",
+                    "req_vram_mb",
+                    "state",
+                    "attempts",
+                    "updated_at",
+                ])
+            && schema_required_fields(yaml, "WorkerJobResultResponse")
+                == Some(vec!["ok", "job"])
+            && schema_required_fields(yaml, "ReviewRecord")
+                == Some(vec![
+                    "id",
+                    "law_id",
+                    "art",
+                    "finding_id",
+                    "verdict",
+                    "status",
+                    "note",
+                    "reviewer",
+                    "created_at",
+                ])
+            && schema_required_fields(yaml, "PipelineStatusResponse")
+                == Some(vec!["plane1", "plane2", "gpu_engine"])
+    }
+
+    #[test]
+    fn openapi_yaml_syntax_guard_rejects_unquoted_plain_colon() {
+        // [INV-10] Positive/negative pairs for the plain-scalar YAML guard.
+        assert!(validate_openapi_yaml_syntax("a: \"b: c\"\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: b: c\n").is_err());
+        assert!(validate_openapi_yaml_syntax("a: 'b: c'\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: \"b \\\" c: d\"\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: >\n  b: c\n  d: e\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: b # comment: ok\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: { type: string }\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: { type: string: bad }\n").is_err());
+        assert!(validate_openapi_yaml_syntax("a: [x: 1, y: 2]\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: http://example.invalid/x\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("items:\n  - name: x\n    in: query\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("description: foo\n  bar: baz\n").is_err());
+        assert!(validate_openapi_yaml_syntax("a: [\n  x,\n  y\n]\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: foo:\n").is_err());
+        assert!(validate_openapi_yaml_syntax("a: \"unterminated\n").is_err());
+        assert!(validate_openapi_yaml_syntax("a: >\n  plain: ok\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("description: first\n  second # comment: ok\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: { x: foo:, y: 1 }\n").is_err());
+        assert!(validate_openapi_yaml_syntax("a: { type: string: }\n").is_err());
+        assert!(validate_openapi_yaml_syntax("a: [foo:]\n").is_ok());
+        // Sequence item block scalar must not swallow sibling mapping keys at `col`.
+        assert!(validate_openapi_yaml_syntax(
+            "items:\n  - description: >\n      block: ok\n    summary: \"quoted: ok\"\n"
+        )
+        .is_ok());
+        assert!(validate_openapi_yaml_syntax(
+            "items:\n  - description: >\n      block: ok\n    summary: bad: unquoted\n"
+        )
+        .is_err());
+        // Anchors/tags, mid-plain apostrophes, multi-line flow comments, and invalid block headers.
+        assert!(validate_openapi_yaml_syntax("a: &x { type: string }\nb: !!str \"c: d\"\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("items:\n  - it's fine\n  - it's: bad: plain\n").is_err());
+        assert!(validate_openapi_yaml_syntax("items:\n  - it's fine\nit's: ok\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: [\n  x, # comment: ok\n  y\n]\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: >-2\n  ok\n").is_ok());
+        assert!(validate_openapi_yaml_syntax("a: >-+-\n  bad\n").is_err());
+    }
+
+    #[test]
+    fn openapi_v1_contract_is_complete_and_rejects_drift() {
+        let openapi_path = repo_root().join("openapi").join("v1").join("openapi.yaml");
+        let yaml = std::fs::read_to_string(&openapi_path)
+            .unwrap_or_else(|e| panic!("missing {}: {e}", openapi_path.display()));
+        let required = [
+            "/v1/health",
+            "/v1/openapi.yaml",
+            "/v1/pipeline/status",
+            "/v1/metrics/summary",
+            "/v1/laws/{law_id}",
+            "/v1/laws/{law_id}/articles",
+            "/v1/laws/{law_id}/impact",
+            "/v1/laws/{law_id}/shortest-path",
+            "/v1/findings",
+            "/v1/findings/{finding_id}",
+            "/v1/cases",
+            "/v1/cases/{law_id}",
+            "/v1/workers",
+            "/v1/workers/stream",
+            "/v1/workers/heartbeat",
+            "/v1/workers/config",
+            "/v1/workers/jobs",
+            "/v1/workers/jobs/claim",
+            "/v1/workers/jobs/{job_id}",
+            "/v1/workers/jobs/{job_id}/result",
+            "/v1/workers/jobs/{job_id}/cancel",
+            "/v1/workers/{worker_id}",
+            "/v1/reviews",
+            "/v1/search",
+            "/v1/laws",
+            "/v1/laws/{law_id}/graph",
+            "/v1/laws/{law_id}/citations",
+            "/v1/laws/{law_id}/delegations",
+            "/v1/laws/{law_id}/norms",
+            "/v1/laws/{law_id}/timeline",
+            "/v1/findings/summary",
+            "/v1/stats",
+            "/v1/metrics",
+            "/v1/version",
+        ];
+        let count = validate_openapi_contract_str(&yaml, &required)
+            .expect("openapi/v1/openapi.yaml must pass contract validation");
+        assert_eq!(count, 34);
+
+        // [INV-10] Unquoted `: ` inside a plain scalar is invalid YAML (PyYAML ScannerError).
+        let unquoted_sse = yaml.replace(
+            "description: \"동시 SSE 연결 상한 초과 (`sse_max_clients_reached`, `Retry-After: 5`)\"",
+            "description: 동시 SSE 연결 상한 초과 (`sse_max_clients_reached`, `Retry-After: 5`)",
+        );
+        assert_ne!(unquoted_sse, yaml);
+        assert!(validate_openapi_contract_str(&unquoted_sse, &required).is_err());
+
+        // Negative controls (INV-10): leftover undocumented route, missing worker job route, or broken $ref must fail.
+        let with_undoc = yaml.replace(
+            "x-klaw-undocumented-legacy-routes: []",
+            "x-klaw-undocumented-legacy-routes:\n  - path: /v1/stats\n    x-klaw-status: undocumented-legacy",
+        );
+        assert!(validate_openapi_contract_str(&with_undoc, &required).is_err());
+
+        let missing_job_route = yaml.replace("  /v1/workers/jobs/{job_id}:", "  /v1/workers/jobs_legacy:");
+        assert!(validate_openapi_contract_str(&missing_job_route, &required).is_err());
+
+        let broken_ref = yaml.replace("#/components/schemas/StoreStats", "#/components/schemas/MissingType");
+        assert!(validate_openapi_contract_str(&broken_ref, &required).is_err());
+
+        // [INV-01/INV-10] /v1/laws/{law_id}/graph 및 /v1/workers* 스키마는 실제 klaw-serve 응답 구조체와 1:1 이어야 한다.
+        assert!(
+            law_graph_schema_matches_serve(&yaml),
+            "LawGraphResponse/LawGraphNode/LawGraphEdge must match klaw-serve serialization"
+        );
+        assert!(
+            worker_queue_schema_matches_serve(&yaml),
+            "WorkersSnapshot/WorkerJob/PipelineStatusResponse must match klaw-serve serialization"
+        );
+        let drifted_graph = yaml.replace(
+            "required: [center, nodes, edges, total_neighbors, defective_neighbors]",
+            "required: [center_law_id, nodes, edges]",
+        );
+        assert!(!law_graph_schema_matches_serve(&drifted_graph));
+        let drifted_worker = yaml.replace(
+            "required: [nodes, jobs, jobs_total, audit_sample_bps, determinism_failures, min_idle_vram_mb, heartbeat_interval_sec]",
+            "required: [nodes, jobs]",
+        );
+        assert!(!worker_queue_schema_matches_serve(&drifted_worker));
+        let phantom_post = format!("{yaml}\noperationId: updatePipelineStatus\n");
+        assert!(!worker_queue_schema_matches_serve(&phantom_post));
+        let leaked_skip = format!("{yaml}\nlast_seen_secs: {{ type: number }}\n");
+        assert!(!worker_queue_schema_matches_serve(&leaked_skip));
+        let missing_err_schema = yaml.replace("    ErrorResponse:", "    LegacyErrorResponse:");
+        assert!(!worker_queue_schema_matches_serve(&missing_err_schema));
+        assert!(validate_openapi_contract_str(&missing_err_schema, &required).is_err());
+        let drifted_gpu_type = yaml.replace("gpu_name: { type: string }", "gpu_name: { type: [string, \"null\"] }");
+        assert!(!worker_queue_schema_matches_serve(&drifted_gpu_type));
+        let open_obs = yaml.replace(
+            "$ref: \"#/components/schemas/ObservabilitySnapshot\"",
+            "type: object",
+        );
+        assert!(!worker_queue_schema_matches_serve(&open_obs));
     }
 }

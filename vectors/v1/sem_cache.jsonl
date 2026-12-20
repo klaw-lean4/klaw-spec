@@ -1,0 +1,5 @@
+{"schema_id": "klaw.spec.v1.sem_cache", "producer": "klaw-spec-test", "expected_rows": 4}
+{"record_kind": "sem_meta", "header": {"_meta": true, "sha256": "1111111111111111111111111111111111111111111111111111111111111111", "version": "0123456789abcdef::fedcba9876543210", "code_ver": "0123456789abcdef", "rules_ver": "fedcba9876543210", "ast": "ast_sig_01", "rows": 3, "arts": [[0, 1000, "csig_a", "ssig_a", false, 2, 0, "none"], [1, 2000, "csig_c", "ssig_c", false, 1, 1, "sha256:0123456789abcdef"]]}}
+{"record_kind": "sem_manifest_row", "entry": {"law_id": "000001", "sem_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "rows": 3, "byte_len": 256}}
+{"record_kind": "shard_manifest_row", "entry": {"shard_file": "norm-000.jsonl", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "rows": 12, "byte_len": 1024}}
+{"record_kind": "manifest_footer", "footer": {"_merkle_root": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "count": 1, "total_rows": 3, "total_bytes": 256}}
