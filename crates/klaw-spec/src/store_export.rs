@@ -255,14 +255,22 @@ impl StoreReportMetrics {
             &self.norms_by_modality,
             &self.conflicts_by_grade,
             &self.conflicts_by_kind,
-            &self.cases_by_court,
         ] {
+            if map.values().any(|v| *v == 0) {
+                return Err("metrics count map entries must be > 0".into());
+            }
             if map
                 .keys()
                 .any(|k| k.trim().is_empty() || k.chars().any(|c| c.is_control() || c.is_whitespace()))
             {
                 return Err("metrics count map keys must be non-empty labels".into());
             }
+        }
+        // cases_by_court keys are display labels (court names may contain spaces).
+        if self.cases_by_court.iter().any(|(k, v)| {
+            *v == 0 || k.trim().is_empty() || k.chars().any(|c| c.is_control())
+        }) {
+            return Err("cases_by_court keys must be non-empty labels with counts > 0".into());
         }
         if self
             .conflicts_by_grade
@@ -363,12 +371,13 @@ impl LeanLawInput {
             ("law_id", &self.law_id),
             ("bare_id", &self.bare_id),
             ("kind", &self.kind),
+            ("mst", &self.mst),
         ] {
             if !is_identifier_token(value) {
                 return Err(format!("lean law {field} must be a non-empty token"));
             }
         }
-        for (field, value) in [("name", &self.name), ("mst", &self.mst)] {
+        for (field, value) in [("name", &self.name)] {
             if value.trim().is_empty() || value.chars().any(|c| c.is_control()) {
                 return Err(format!("lean law {field} must be non-empty"));
             }
@@ -434,11 +443,7 @@ impl LeanEdgeInput {
         if !is_identifier_token(&self.src_law) || !dst_ok || !is_identifier_token(&self.kind) {
             return Err("lean edge src_law/dst_law/kind shape invalid".into());
         }
-        // Article numbers start at 1 (same shape as `LeanLawInput` articles);
-        // 0 is not an external sentinel in this contract.
-        if self.src_art_jo == 0 || self.dst_art_jo == 0 {
-            return Err("lean edge src_art_jo/dst_art_jo must be > 0 (INV-02)".into());
-        }
+        // jo == 0 is the law-level citation sentinel (producer shape).
         Ok(())
     }
 }
@@ -852,8 +857,6 @@ mod tests {
             .validate()
             .unwrap();
         for mutate in [
-            |e: &mut LeanEdgeInput| e.src_art_jo = 0,
-            |e: &mut LeanEdgeInput| e.dst_art_jo = 0,
             |e: &mut LeanEdgeInput| e.src_law = "..".into(),
             |e: &mut LeanEdgeInput| e.dst_law = ".".into(),
             |e: &mut LeanEdgeInput| e.kind = "a/b".into(),

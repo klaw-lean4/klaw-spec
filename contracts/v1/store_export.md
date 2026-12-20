@@ -61,3 +61,5 @@ whitespace/control characters, and `conflicts_by_grade` keys are exactly
 `A|B|C|M|Abstained`.
 
 Consumers must verify bundle envelope equality with enclosed metrics.json and recount companion JSONL records/article sums against manifest counts before trusting them. ext_sentinels_count counts external citation sentinels and must not exceed edges_count.
+
+Edge jo==0 denotes a law-level citation. External edge dst_law is a display name; internal dst_law is an identifier token. Count relations include arts_count >= laws_count/active_laws_count and ext_sentinels_count <= edges_count.

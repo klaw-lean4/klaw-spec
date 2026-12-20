@@ -69,3 +69,5 @@
   형상(단독 `.`·`..` 차단)을 쓰고 `src_art_jo`/`dst_art_jo > 0`이다.
 
 - 소비자는 번들 봉투와 metrics.json 봉투 일치를 확인하고 동반 JSONL 레코드·조문 합계를 재계수해 매니페스트 카운트와 대조한다. ext_sentinels_count는 외부 인용 센티넬 수로 edges_count를 넘지 않는다.
+
+- 간선 jo==0은 법령 단위 인용이다. 외부 간선 dst_law는 표시명, 내부 간선은 식별자 토큰이다. 카운트 관계에 arts>=laws/active, ext_sentinels<=edges 포함.
