@@ -245,6 +245,30 @@ impl StoreReportMetrics {
         {
             return Err("metrics count relations impossible".into());
         }
+        // Count-map keys are labels, not free text: empty/whitespace/control
+        // keys and grades outside A|B|C|M|Abstained are silent mislabels.
+        for map in [
+            &self.laws_by_kind,
+            &self.edges_by_kind,
+            &self.norms_by_modality,
+            &self.conflicts_by_grade,
+            &self.conflicts_by_kind,
+            &self.cases_by_court,
+        ] {
+            if map
+                .keys()
+                .any(|k| k.trim().is_empty() || k.chars().any(|c| c.is_control() || c.is_whitespace()))
+            {
+                return Err("metrics count map keys must be non-empty labels".into());
+            }
+        }
+        if self
+            .conflicts_by_grade
+            .keys()
+            .any(|g| !matches!(g.as_str(), "A" | "B" | "C" | "M" | "Abstained"))
+        {
+            return Err("conflicts_by_grade keys must be A|B|C|M|Abstained".into());
+        }
         if map_sum(&self.laws_by_kind)? != self.active_laws_count {
             return Err("laws_by_kind sum must equal active_laws_count".into());
         }
@@ -776,6 +800,26 @@ mod tests {
             bad.files.insert(n.into(), empty());
             assert!(bad.validate().is_err(), "0-byte {n} rejected");
         }
+
+        // Count-map key shape (INV-01/02): positive metrics, then mislabels.
+        let metrics: StoreReportMetrics = serde_json::from_value(json!({
+            "schema_id": REPORT_METRICS_SCHEMA_ID, "store_version": 1,
+            "snap_date": "2026-12-18", "source_manifest_sha256": "b".repeat(64),
+            "laws_count": 2, "active_laws_count": 2, "superseded_laws_count": 0,
+            "arts_count": 3, "edges_count": 0, "ext_sentinels_count": 0,
+            "total_units_count": 5, "unique_units_count": 5, "norms_count": 0,
+            "conflicts_count": 1, "cases_count": 0,
+            "laws_by_kind": {"law": 2}, "edges_by_kind": {},
+            "norms_by_modality": {}, "conflicts_by_grade": {"A": 1},
+            "conflicts_by_kind": {"dangling": 1}, "cases_by_court": {}}))
+        .unwrap();
+        metrics.validate().unwrap();
+        let mut bad = metrics.clone();
+        bad.laws_by_kind = [("".to_string(), 2)].into_iter().collect();
+        assert!(bad.validate().is_err(), "empty count-map key rejected");
+        let mut bad = metrics;
+        bad.conflicts_by_grade = [("X".to_string(), 1)].into_iter().collect();
+        assert!(bad.validate().is_err(), "grade outside domain rejected");
 
         // Edge shape: positive control, then jo=0 / dot-token negatives.
         let edge = LeanEdgeInput {

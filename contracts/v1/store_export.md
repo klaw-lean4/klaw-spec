@@ -51,4 +51,11 @@ date, `articles` must not be empty with every `jo > 0`, and edge
 `src_art_jo`/`dst_art_jo` must likewise be `> 0` (0 is not an external
 sentinel in this contract).
 
-Consumers must reject duplicate JSON object keys when parsing these artifacts (no last-wins).
+Consumers must reject duplicate JSON object keys when parsing these artifacts
+(no last-wins). Plain `serde_json::from_str` into these types does **not**
+satisfy that rule for map fields (`files`, the count maps): duplicate map keys
+parse last-wins. A conforming consumer must parse with a duplicate-key-rejecting
+JSON parser (strict duplicate detection at every object level) before or while
+deserializing into these types. Count-map keys must be non-empty labels without
+whitespace/control characters, and `conflicts_by_grade` keys are exactly
+`A|B|C|M|Abstained`.

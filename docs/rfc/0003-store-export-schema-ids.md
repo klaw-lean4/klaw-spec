@@ -52,6 +52,11 @@
 - 불변식 매핑: `INV-01,02,03,04,06,07,08,10`.
 
 - JSON 객체 중복 키는 last-wins로 접지 말고 파싱 단계에서 거부한다.
+  `serde_json::from_str`로 이 타입들에 바로 파싱하면 맵 필드(`files`·카운트
+  맵)의 중복 키가 last-wins로 접히므로 그 자체로는 계약을 만족하지 않으며,
+  모든 객체 수준에서 중복 키를 거부하는 엄격 파서를 거쳐야 한다. 카운트 맵
+  키는 공백·제어문자 없는 비어 있지 않은 라벨이고 `conflicts_by_grade` 키는
+  `A|B|C|M|Abstained`만 허용한다.
 
 - edges/norms/conflicts/cases 0건은 빈 슬라이스에서 정당하다(계약 문서와
   동일 열거). laws/arts는 양수 강제. 가변 JSONL 동반 파일
