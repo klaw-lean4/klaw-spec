@@ -13,8 +13,22 @@ pub const ART_DEP_KNOWN_MASK: u8 = ART_DEP_FALLBACK_HIT | ART_DEP_HAS_FAIL;
 pub const ART_USED_RULES_NONE: &str = "none";
 pub const ART_USED_RULES_UNSEALED: &str = "unsealed";
 
-/// Producer fallback rescue fields emitted by `ksem-front` on rescued rows.
+/// Producer fallback rescue array fields emitted by `ksem-front` on rescued rows.
 pub const PRODUCER_FALLBACK_FIELDS: &[&str] = &["norm", "kb_term"];
+/// Auxiliary producer fallback markers also classified as fallback-dependent by `klaw-sem`.
+/// Any truthy value (non-empty string other than `"false"`, `true`, non-zero number,
+/// non-empty array/object) marks the article non-Class-A; producers must not emit
+/// these on Class-A rows.
+pub const PRODUCER_FALLBACK_AUX_FIELDS: &[&str] = &["via_fallback", "kb_rule", "rescued"];
+/// Domain separator for the `art_used_rules_hash` seal preimage. The preimage is this
+/// header followed by sorted, de-duplicated `"<tag>:<label>\n"` lines where tag is
+/// `norm`, `kb_term`, or `kb_rule`; the seal is `sha256:<first 16 hex of SHA-256>`.
+pub const ART_USED_RULES_SEAL_DOMAIN: &str = "klaw-art-used-rules-v1\n";
+/// Maximum accepted byte length of the first `_meta` line in `sem/<law_id>.jsonl`.
+pub const MAX_META_FIRST_LINE_BYTES: u64 = 64 * 1024;
+/// Wire schema version of `sem/_rules_snap_<rules_ver>.json`
+/// (`{schema, rules_ver, content_sha256, norm_json, kb_json}`).
+pub const RULES_SNAPSHOT_SCHEMA: u64 = 2;
 
 /// Domain separators for `sem/_manifest.jsonl` and `shards/_manifest.jsonl` Merkle roots.
 pub const SEM_MANIFEST_DOMAIN: &str = "klaw-sem-manifest-v1\n";
@@ -65,6 +79,11 @@ pub struct SemMetaHeader {
     pub rules_ver: Option<String>,
     pub ast: String,
     pub rows: u64,
+    /// Present (and `true`) iff the law contains future-effective articles.
+    /// The legacy spelling `volatile` is not part of the contract and is rejected
+    /// by `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_future: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arts: Vec<SemArticleTuple>,
 }
@@ -97,58 +116,109 @@ fn is_valid_seal_token(seal: &str) -> bool {
     false
 }
 
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn has_forbidden_token_chars(s: &str) -> bool {
+    s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 impl SemMetaHeader {
     pub fn validate(&self) -> Result<(), String> {
         if !self.is_meta {
             return Err("sem header `_meta` must be true".into());
         }
-        if self.sha256.trim().is_empty() {
-            return Err("sem header `sha256` must not be empty".into());
+        if !is_lower_hex(&self.sha256, 64) {
+            return Err("sem header `sha256` must be 64 lowercase hex".into());
         }
-        if self.ast.trim().is_empty() {
-            return Err("sem header `ast` must not be empty".into());
+        if has_forbidden_token_chars(&self.ast) {
+            return Err("sem header `ast` must be a non-empty token".into());
+        }
+        if self.has_future == Some(false) {
+            return Err("sem header `has_future` must be true when present".into());
         }
         let (ver_code, ver_rules) = split_two_axis_version(&self.version)?;
-        if let Some(cv) = &self.code_ver {
-            if cv != ver_code {
-                return Err(format!(
-                    "sem header `code_ver` ({cv:?}) mismatches `version` axis ({ver_code:?})"
-                ));
-            }
+        if !is_lower_hex(ver_code, 16) {
+            return Err("sem header version code axis must be 16 lowercase hex".into());
         }
-        if let Some(rv) = &self.rules_ver {
-            if rv != ver_rules {
-                return Err(format!(
-                    "sem header `rules_ver` ({rv:?}) mismatches `version` axis ({ver_rules:?})"
-                ));
-            }
+        let two_axis = self.version.contains("::");
+        if two_axis && !is_lower_hex(ver_rules, 16) {
+            return Err("sem header version rules axis must be 16 lowercase hex".into());
         }
-        if !self.arts.is_empty() {
-            let mut sum_rows = 0u64;
-            for entry in &self.arts {
-                sum_rows = sum_rows
-                    .checked_add(entry.n_rows())
-                    .ok_or_else(|| "sem header `arts` row sum overflow".to_string())?;
-                if let SemArticleTuple::TwoAxisEight(_, _, csig, ssig, _, _, flags, seal) = entry {
-                    if csig.is_empty() || ssig.is_empty() {
-                        return Err("sem header `arts` csig/ssig must not be empty".into());
-                    }
+        match (&self.code_ver, &self.rules_ver) {
+            (None, None) => {}
+            (Some(cv), Some(rv)) => {
+                if !two_axis {
+                    return Err("sem header code_ver/rules_ver require two-axis version".into());
+                }
+                if cv != ver_code || rv != ver_rules {
+                    return Err("sem header code_ver/rules_ver mismatch version axes".into());
+                }
+            }
+            _ => return Err("sem header code_ver and rules_ver must appear together".into()),
+        }
+        if self.rows > 0 && self.arts.is_empty() {
+            return Err("sem header `arts` must not be empty when rows > 0 (INV-03)".into());
+        }
+        let mut sum_rows = 0u64;
+        let mut prev_pos: Option<u64> = None;
+        for entry in &self.arts {
+            sum_rows = sum_rows
+                .checked_add(entry.n_rows())
+                .ok_or_else(|| "sem header `arts` row sum overflow".to_string())?;
+            let (pos, csig, ssig) = match entry {
+                SemArticleTuple::TwoAxisEight(pos, _, c, s2, _, _, flags, seal) => {
                     if *flags > ART_DEP_KNOWN_MASK {
                         return Err(format!("unknown art_dep_flags bits: {flags}"));
                     }
                     if !is_valid_seal_token(seal) {
                         return Err(format!("invalid art_used_rules_hash seal token: {seal:?}"));
                     }
+                    // Seal/flag consistency: `none` is exactly Class-A, a sealed
+                    // hash implies a fallback hit, `unsealed` implies non-Class-A.
+                    let consistent = match seal.as_str() {
+                        ART_USED_RULES_NONE => *flags == ART_DEP_CLASS_A,
+                        ART_USED_RULES_UNSEALED => *flags != ART_DEP_CLASS_A,
+                        _ => *flags & ART_DEP_FALLBACK_HIT != 0,
+                    };
+                    if !consistent {
+                        return Err(format!(
+                            "art_dep_flags {flags} inconsistent with seal {seal:?}"
+                        ));
+                    }
+                    (*pos, c, s2)
+                }
+                SemArticleTuple::LegacySix(pos, _, c, s2, _, _) => (*pos, c, s2),
+            };
+            if has_forbidden_token_chars(csig) || has_forbidden_token_chars(ssig) {
+                return Err("sem header `arts` csig/ssig must be non-empty tokens".into());
+            }
+            if let Some(prev) = prev_pos {
+                if pos <= prev {
+                    return Err("sem header `arts` pos must be strictly increasing".into());
                 }
             }
-            if sum_rows != self.rows {
-                return Err(format!(
-                    "sem header row conservation mismatch (INV-02): rows={} != sum(arts)={sum_rows}",
-                    self.rows
-                ));
-            }
+            prev_pos = Some(pos);
+        }
+        if sum_rows != self.rows {
+            return Err(format!(
+                "sem header row conservation mismatch (INV-02): rows={} != sum(arts)={sum_rows}",
+                self.rows
+            ));
         }
         Ok(())
+    }
+}
+
+fn aux_flag_on(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.is_empty() && s != "false",
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        Some(Value::Bool(true)) => true,
     }
 }
 
@@ -169,8 +239,53 @@ pub fn classify_producer_rows_dep_flags(rows: &[Value]) -> u8 {
                 Some(_) => flags |= ART_DEP_FALLBACK_HIT,
             }
         }
+        for field in PRODUCER_FALLBACK_AUX_FIELDS {
+            if aux_flag_on(row.get(*field)) {
+                flags |= ART_DEP_FALLBACK_HIT;
+            }
+        }
     }
     flags
+}
+
+/// Computes the canonical `art_used_rules_hash` seal for an article's rows.
+/// Mirrors the producer preimage exactly (see `ART_USED_RULES_SEAL_DOMAIN`):
+/// sorted de-duplicated `norm:`/`kb_term:` array labels plus `kb_rule:` label.
+pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
+    let mut used: Vec<String> = Vec::new();
+    for row in rows {
+        for field in PRODUCER_FALLBACK_FIELDS {
+            if let Some(Value::Array(arr)) = row.get(*field) {
+                for item in arr {
+                    match item.as_str() {
+                        Some(s) => used.push(format!("{field}:{s}")),
+                        None => used.push(format!("{field}:{item}")),
+                    }
+                }
+            }
+        }
+        if let Some(s) = row.get("kb_rule").and_then(|v| v.as_str()) {
+            if !s.is_empty() && s != "false" {
+                used.push(format!("kb_rule:{s}"));
+            }
+        }
+    }
+    if used.is_empty() {
+        return if dep_flags == ART_DEP_CLASS_A {
+            ART_USED_RULES_NONE.into()
+        } else {
+            ART_USED_RULES_UNSEALED.into()
+        };
+    }
+    used.sort();
+    used.dedup();
+    let mut h = Sha256::new();
+    h.update(ART_USED_RULES_SEAL_DOMAIN.as_bytes());
+    for u in &used {
+        h.update(u.as_bytes());
+        h.update(b"\n");
+    }
+    format!("sha256:{}", &hex_lower(&h.finalize())[..16])
 }
 
 /// Row entry in `sem/_manifest.jsonl` (`klaw-verify#35`, `klaw-store#18`, `klaw-lean4#1018`).
@@ -208,10 +323,52 @@ pub struct MerkleManifestFooter {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "record_kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SemCacheContractRecord {
-    SemMeta { header: SemMetaHeader },
-    SemManifestRow { entry: SemManifestEntry },
-    ShardManifestRow { entry: ShardManifestEntry },
-    ManifestFooter { footer: MerkleManifestFooter },
+    SemMeta {
+        header: SemMetaHeader,
+    },
+    SemManifestRow {
+        entry: SemManifestEntry,
+    },
+    ShardManifestRow {
+        entry: ShardManifestEntry,
+    },
+    /// Footer of `sem/_manifest.jsonl` (domain `SEM_MANIFEST_DOMAIN`).
+    SemManifestFooter {
+        footer: MerkleManifestFooter,
+    },
+    /// Footer of `shards/_manifest.jsonl` (domain `SHARDS_MANIFEST_DOMAIN`).
+    ShardManifestFooter {
+        footer: MerkleManifestFooter,
+    },
+}
+
+impl SemCacheContractRecord {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::SemMeta { header } => header.validate(),
+            Self::SemManifestRow { entry } => {
+                compute_sem_merkle_footer(std::slice::from_ref(entry)).map(|_| ())
+            }
+            Self::ShardManifestRow { entry } => {
+                compute_shards_merkle_footer(std::slice::from_ref(entry)).map(|_| ())
+            }
+            Self::SemManifestFooter { footer } | Self::ShardManifestFooter { footer } => {
+                footer.validate()
+            }
+        }
+    }
+}
+
+impl MerkleManifestFooter {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_lower_hex64(&self.merkle_root) {
+            return Err("manifest footer `_merkle_root` must be 64 lowercase hex".into());
+        }
+        if self.count == 0 || self.total_bytes == 0 {
+            return Err("manifest footer count/total_bytes must be > 0 (INV-03)".into());
+        }
+        Ok(())
+    }
 }
 
 fn is_lower_hex64(s: &str) -> bool {
@@ -223,7 +380,9 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Validates sorted `sem/_manifest.jsonl` entries and computes the canonical Merkle footer.
-pub fn compute_sem_merkle_footer(entries: &[SemManifestEntry]) -> Result<MerkleManifestFooter, String> {
+pub fn compute_sem_merkle_footer(
+    entries: &[SemManifestEntry],
+) -> Result<MerkleManifestFooter, String> {
     if entries.is_empty() {
         return Err("sem manifest entries must not be empty (INV-03)".into());
     }
@@ -233,23 +392,42 @@ pub fn compute_sem_merkle_footer(entries: &[SemManifestEntry]) -> Result<MerkleM
     let mut total_bytes = 0u64;
     let mut prev_id: Option<&str> = None;
     for e in entries {
-        if e.law_id.is_empty() || e.law_id.starts_with('_') {
+        if e.law_id.starts_with('_')
+            || has_forbidden_token_chars(&e.law_id)
+            || e.law_id.contains('/')
+            || e.law_id.contains("..")
+            || e.byte_len == 0
+        {
             return Err(format!("invalid sem manifest law_id: {:?}", e.law_id));
         }
         if let Some(p) = prev_id {
             if e.law_id.as_str() <= p {
-                return Err(format!("sem manifest not strictly sorted: {} after {p}", e.law_id));
+                return Err(format!(
+                    "sem manifest not strictly sorted: {} after {p}",
+                    e.law_id
+                ));
             }
         }
         prev_id = Some(&e.law_id);
         if !is_lower_hex64(&e.sem_sha256) {
-            return Err(format!("invalid sem_sha256 for {}: {:?}", e.law_id, e.sem_sha256));
+            return Err(format!(
+                "invalid sem_sha256 for {}: {:?}",
+                e.law_id, e.sem_sha256
+            ));
         }
-        total_rows = total_rows.checked_add(e.rows).ok_or("sem manifest total_rows overflow")?;
+        total_rows = total_rows
+            .checked_add(e.rows)
+            .ok_or("sem manifest total_rows overflow")?;
         total_bytes = total_bytes
             .checked_add(e.byte_len)
             .ok_or("sem manifest total_bytes overflow")?;
-        h.update(format!("{}\t{}\t{}\t{}\n", e.law_id, e.sem_sha256, e.rows, e.byte_len).as_bytes());
+        h.update(
+            format!(
+                "{}\t{}\t{}\t{}\n",
+                e.law_id, e.sem_sha256, e.rows, e.byte_len
+            )
+            .as_bytes(),
+        );
     }
     Ok(MerkleManifestFooter {
         merkle_root: hex_lower(&h.finalize()),
@@ -274,11 +452,18 @@ pub fn compute_shards_merkle_footer(
     for e in entries {
         if !e.shard_file.ends_with(".jsonl")
             || e.shard_file.starts_with('_')
+            || has_forbidden_token_chars(&e.shard_file)
+            || e.shard_file.contains('/')
+            || e.shard_file.contains("..")
+            || e.byte_len == 0
             || !ALLOWED_SHARD_PREFIXES
                 .iter()
                 .any(|pfx| e.shard_file.starts_with(pfx))
         {
-            return Err(format!("invalid shard_file in manifest: {:?}", e.shard_file));
+            return Err(format!(
+                "invalid shard_file in manifest: {:?}",
+                e.shard_file
+            ));
         }
         if let Some(p) = prev_name {
             if e.shard_file.as_str() <= p {
@@ -290,14 +475,23 @@ pub fn compute_shards_merkle_footer(
         }
         prev_name = Some(&e.shard_file);
         if !is_lower_hex64(&e.sha256) {
-            return Err(format!("invalid shard sha256 for {}: {:?}", e.shard_file, e.sha256));
+            return Err(format!(
+                "invalid shard sha256 for {}: {:?}",
+                e.shard_file, e.sha256
+            ));
         }
-        total_rows = total_rows.checked_add(e.rows).ok_or("shards manifest total_rows overflow")?;
+        total_rows = total_rows
+            .checked_add(e.rows)
+            .ok_or("shards manifest total_rows overflow")?;
         total_bytes = total_bytes
             .checked_add(e.byte_len)
             .ok_or("shards manifest total_bytes overflow")?;
         h.update(
-            format!("{}\t{}\t{}\t{}\n", e.shard_file, e.sha256, e.rows, e.byte_len).as_bytes(),
+            format!(
+                "{}\t{}\t{}\t{}\n",
+                e.shard_file, e.sha256, e.rows, e.byte_len
+            )
+            .as_bytes(),
         );
     }
     Ok(MerkleManifestFooter {
@@ -343,7 +537,8 @@ mod tests {
             "rows": 2,
             "arts": [[0, 1000, "csig_leg", "ssig_leg", false, 2]]
         });
-        let h_v1: SemMetaHeader = serde_json::from_value(raw_v1).expect("valid legacy 6-tuple _meta");
+        let h_v1: SemMetaHeader =
+            serde_json::from_value(raw_v1).expect("valid legacy 6-tuple _meta");
         h_v1.validate().expect("legacy header must pass validation");
         assert!(!h_v1.arts[0].is_reusable_on_rules_ver_change());
 
@@ -393,8 +588,18 @@ mod tests {
         let sha_a = "a".repeat(64);
         let sha_b = "b".repeat(64);
         let sem_entries = vec![
-            SemManifestEntry { law_id: "001".into(), sem_sha256: sha_a.clone(), rows: 2, byte_len: 120 },
-            SemManifestEntry { law_id: "002".into(), sem_sha256: sha_b.clone(), rows: 3, byte_len: 180 },
+            SemManifestEntry {
+                law_id: "001".into(),
+                sem_sha256: sha_a.clone(),
+                rows: 2,
+                byte_len: 120,
+            },
+            SemManifestEntry {
+                law_id: "002".into(),
+                sem_sha256: sha_b.clone(),
+                rows: 3,
+                byte_len: 180,
+            },
         ];
         let sem_footer = compute_sem_merkle_footer(&sem_entries).expect("valid sem manifest");
         assert_eq!(sem_footer.count, 2);
@@ -425,5 +630,138 @@ mod tests {
             byte_len: 16,
         }];
         assert!(compute_shards_merkle_footer(&bad_prefix).is_err());
+    }
+
+    #[test]
+    fn inv10_hardening_negative_controls() {
+        // has_future producer spelling round-trips; legacy `volatile` is rejected.
+        let raw = json!({"_meta":true,"sha256":"1".repeat(64),
+            "version":"0123456789abcdef::fedcba9876543210",
+            "code_ver":"0123456789abcdef","rules_ver":"fedcba9876543210",
+            "ast":"a","rows":1,"has_future":true,
+            "arts":[[0,1,"c","s",true,1,0,"none"]]});
+        let h: SemMetaHeader = serde_json::from_value(raw.clone()).unwrap();
+        h.validate().unwrap();
+        let mut legacy = raw.clone();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .insert("volatile".into(), json!(true));
+        assert!(serde_json::from_value::<SemMetaHeader>(legacy).is_err());
+
+        let mut bad = h.clone();
+        bad.rules_ver = Some(String::new());
+        assert!(bad.validate().is_err());
+        let mut bad = h.clone();
+        bad.sha256 = "xyz".into();
+        assert!(bad.validate().is_err());
+        let mut bad = h.clone();
+        bad.arts = vec![];
+        assert!(bad.validate().is_err(), "arts empty with rows>0");
+        let mut bad = h.clone();
+        bad.arts = vec![
+            SemArticleTuple::TwoAxisEight(0, 1, "c".into(), "s".into(), false, 0, 0, "none".into()),
+            SemArticleTuple::TwoAxisEight(0, 2, "c".into(), "s".into(), false, 1, 0, "none".into()),
+        ];
+        assert!(bad.validate().is_err(), "duplicate pos");
+        let mut bad = h.clone();
+        bad.arts = vec![SemArticleTuple::TwoAxisEight(
+            0,
+            1,
+            "c".into(),
+            "s".into(),
+            false,
+            1,
+            0,
+            "unsealed".into(),
+        )];
+        assert!(bad.validate().is_err(), "flags=0 with unsealed");
+        let mut bad = h.clone();
+        bad.arts = vec![SemArticleTuple::LegacySix(
+            0,
+            1,
+            "".into(),
+            "s".into(),
+            false,
+            1,
+        )];
+        assert!(bad.validate().is_err(), "legacy empty csig");
+
+        // Auxiliary fallback markers classify non-Class-A and seal canonically.
+        for row in [
+            json!({"ok":true,"via_fallback":true}),
+            json!({"ok":true,"kb_rule":"R1"}),
+            json!({"ok":true,"rescued":true}),
+        ] {
+            assert_eq!(
+                classify_producer_rows_dep_flags(&[row]),
+                ART_DEP_FALLBACK_HIT
+            );
+        }
+        assert_eq!(
+            classify_producer_rows_dep_flags(&[json!({"ok":true,"kb_rule":"false"})]),
+            ART_DEP_CLASS_A
+        );
+        let seal = compute_art_used_rules_hash(
+            &[json!({"ok":true,"kb_rule":"R1","norm":["N1"]})],
+            ART_DEP_FALLBACK_HIT,
+        );
+        assert!(seal.starts_with("sha256:") && seal.len() == 23);
+        assert_eq!(
+            compute_art_used_rules_hash(&[json!({"ok":true})], 0),
+            "none"
+        );
+        assert_eq!(
+            compute_art_used_rules_hash(&[json!({"ok":false})], ART_DEP_HAS_FAIL),
+            "unsealed"
+        );
+
+        // Merkle preimage injection via tab/newline/slash in ids is rejected.
+        for id in ["a\tb", "a\nb", "a/b", "..", "a b"] {
+            let e = vec![SemManifestEntry {
+                law_id: id.into(),
+                sem_sha256: "a".repeat(64),
+                rows: 1,
+                byte_len: 1,
+            }];
+            assert!(compute_sem_merkle_footer(&e).is_err(), "law_id {id:?}");
+        }
+        let e = vec![ShardManifestEntry {
+            shard_file: "norm-../x.jsonl".into(),
+            sha256: "a".repeat(64),
+            rows: 1,
+            byte_len: 1,
+        }];
+        assert!(compute_shards_merkle_footer(&e).is_err());
+    }
+
+    #[test]
+    fn inv10_golden_vector_validates_and_merkle_roots_recompute() {
+        let content = include_str!("../../../vectors/v1/sem_cache.jsonl");
+        let mut sem_rows = Vec::new();
+        let mut shard_rows = Vec::new();
+        let mut sem_footer = None;
+        let mut shard_footer = None;
+        for line in content.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+            let rec: SemCacheContractRecord = serde_json::from_str(line).unwrap();
+            rec.validate().unwrap();
+            match rec {
+                SemCacheContractRecord::SemManifestRow { entry } => sem_rows.push(entry),
+                SemCacheContractRecord::ShardManifestRow { entry } => shard_rows.push(entry),
+                SemCacheContractRecord::SemManifestFooter { footer } => sem_footer = Some(footer),
+                SemCacheContractRecord::ShardManifestFooter { footer } => {
+                    shard_footer = Some(footer)
+                }
+                SemCacheContractRecord::SemMeta { .. } => {}
+            }
+        }
+        assert_eq!(
+            compute_sem_merkle_footer(&sem_rows).unwrap(),
+            sem_footer.unwrap()
+        );
+        assert_eq!(
+            compute_shards_merkle_footer(&shard_rows).unwrap(),
+            shard_footer.unwrap()
+        );
     }
 }

@@ -156,6 +156,13 @@
             "null"
           ]
         },
+        "has_future": {
+          "description": "Present (and `true`) iff the law contains future-effective articles. The legacy spelling `volatile` is not part of the contract and is rejected by `deny_unknown_fields`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "rows": {
           "format": "uint64",
           "minimum": 0.0,
@@ -274,13 +281,34 @@
     },
     {
       "additionalProperties": false,
+      "description": "Footer of `sem/_manifest.jsonl` (domain `SEM_MANIFEST_DOMAIN`).",
       "properties": {
         "footer": {
           "$ref": "#/definitions/MerkleManifestFooter"
         },
         "record_kind": {
           "enum": [
-            "manifest_footer"
+            "sem_manifest_footer"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "footer",
+        "record_kind"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Footer of `shards/_manifest.jsonl` (domain `SHARDS_MANIFEST_DOMAIN`).",
+      "properties": {
+        "footer": {
+          "$ref": "#/definitions/MerkleManifestFooter"
+        },
+        "record_kind": {
+          "enum": [
+            "shard_manifest_footer"
           ],
           "type": "string"
         }
