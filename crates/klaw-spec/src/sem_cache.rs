@@ -164,6 +164,9 @@ impl SemMetaHeader {
         let mut sum_rows = 0u64;
         let mut prev_pos: Option<u64> = None;
         for entry in &self.arts {
+            if entry.n_rows() == 0 {
+                return Err("sem header `arts` n_rows must be > 0 (INV-03)".into());
+            }
             sum_rows = sum_rows
                 .checked_add(entry.n_rows())
                 .ok_or_else(|| "sem header `arts` row sum overflow".to_string())?;
@@ -269,8 +272,12 @@ pub fn classify_producer_rows_dep_flags(rows: &[Value]) -> u8 {
 }
 
 /// Computes the canonical `art_used_rules_hash` seal for an article's rows.
-/// Mirrors the producer preimage exactly (see `ART_USED_RULES_SEAL_DOMAIN`):
-/// sorted de-duplicated `norm:`/`kb_term:` array labels plus `kb_rule:` label.
+/// Mirrors the producer preimage (see `ART_USED_RULES_SEAL_DOMAIN`): sorted
+/// de-duplicated `norm:`/`kb_term:` array labels plus `kb_rule:` label.
+/// Dependence the label preimage cannot capture injectively (control-character
+/// or non-string labels, non-array markers, truthy non-string `kb_rule`, or
+/// label-less `via_fallback`/`rescued` markers) demotes to `unsealed`, forcing
+/// a conservative re-parse instead of sealing a possible collision.
 pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
     let mut used: Vec<String> = Vec::new();
     // Labels containing control characters (incl. newline) or non-string items
@@ -279,24 +286,48 @@ pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
     let mut unsealable = false;
     for row in rows {
         for field in PRODUCER_FALLBACK_FIELDS {
-            if let Some(Value::Array(arr)) = row.get(*field) {
-                for item in arr {
-                    match item.as_str() {
-                        Some(s) if !s.chars().any(|c| c.is_control()) => {
-                            used.push(format!("{field}:{s}"))
+            match row.get(*field) {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(arr)) => {
+                    for item in arr {
+                        match item.as_str() {
+                            Some(s) if !s.is_empty() && !s.chars().any(|c| c.is_control()) => {
+                                used.push(format!("{field}:{s}"))
+                            }
+                            _ => unsealable = true,
                         }
-                        _ => unsealable = true,
+                    }
+                }
+                // A non-array fallback marker is dependence the label preimage
+                // cannot capture; sealing the remaining labels would collide
+                // with rows lacking that dependence.
+                Some(_) => unsealable = true,
+            }
+        }
+        match row.get("kb_rule") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => {
+                if !s.is_empty() && s != "false" {
+                    if s.chars().any(|c| c.is_control()) {
+                        unsealable = true;
+                    } else {
+                        used.push(format!("kb_rule:{s}"));
                     }
                 }
             }
-        }
-        if let Some(s) = row.get("kb_rule").and_then(|v| v.as_str()) {
-            if !s.is_empty() && s != "false" {
-                if s.chars().any(|c| c.is_control()) {
+            // Truthy non-string `kb_rule` (e.g. a number) is uncaptured
+            // dependence, same collision class as a non-array marker.
+            Some(v) => {
+                if aux_flag_on(Some(v)) {
                     unsealable = true;
-                } else {
-                    used.push(format!("kb_rule:{s}"));
                 }
+            }
+        }
+        // `via_fallback`/`rescued` mark fallback dependence without naming a
+        // rule label, so no label preimage can capture them.
+        for field in ["via_fallback", "rescued"] {
+            if aux_flag_on(row.get(field)) {
+                unsealable = true;
             }
         }
     }
@@ -875,7 +906,40 @@ mod tests {
         assert!(h.validate().is_err(), "future art without has_future");
         let mut ok = base.clone();
         ok.as_object_mut().unwrap().insert("has_future".into(), json!(true));
-        serde_json::from_value::<SemMetaHeader>(ok).unwrap().validate().unwrap();
+        serde_json::from_value::<SemMetaHeader>(ok.clone()).unwrap().validate().unwrap();
+        // Reverse direction: has_future=true but no future art.
+        let mut bad = ok.clone();
+        bad["arts"] = json!([[0, 1, "c", "s", false, 1, 0, "none"]]);
+        assert!(
+            serde_json::from_value::<SemMetaHeader>(bad).unwrap().validate().is_err(),
+            "has_future without future art"
+        );
+        // Legacy 6-tuple future art is cross-checked the same way.
+        let mut legacy = base.clone();
+        legacy["version"] = json!("0123456789abcdef");
+        legacy.as_object_mut().unwrap().remove("code_ver");
+        legacy.as_object_mut().unwrap().remove("rules_ver");
+        legacy["arts"] = json!([[0, 1, "c", "s", true, 1]]);
+        assert!(
+            serde_json::from_value::<SemMetaHeader>(legacy.clone()).unwrap().validate().is_err(),
+            "legacy future art without has_future"
+        );
+        legacy.as_object_mut().unwrap().insert("has_future".into(), json!(true));
+        serde_json::from_value::<SemMetaHeader>(legacy).unwrap().validate().unwrap();
+        // Shape: zero-row art, zero header rows, 8-tuple on single-axis version.
+        let mut bad = ok.clone();
+        bad["arts"] = json!([[0, 1, "c", "s", true, 0, 0, "none"], [1, 2, "c", "s", false, 1, 0, "none"]]);
+        assert!(serde_json::from_value::<SemMetaHeader>(bad).unwrap().validate().is_err(), "zero-row art");
+        let mut bad = ok.clone();
+        bad["rows"] = json!(0);
+        bad["arts"] = json!([]);
+        bad.as_object_mut().unwrap().remove("has_future");
+        assert!(serde_json::from_value::<SemMetaHeader>(bad).unwrap().validate().is_err(), "rows=0");
+        let mut bad = ok;
+        bad["version"] = json!("0123456789abcdef");
+        bad.as_object_mut().unwrap().remove("code_ver");
+        bad.as_object_mut().unwrap().remove("rules_ver");
+        assert!(serde_json::from_value::<SemMetaHeader>(bad).unwrap().validate().is_err(), "8-tuple single-axis");
 
         // Seal preimage injection demotes to unsealed, no collision.
         let a = compute_art_used_rules_hash(&[json!({"ok":true,"norm":["a\nnorm:b"]})], 1);
@@ -886,6 +950,47 @@ mod tests {
             compute_art_used_rules_hash(&[json!({"ok":true,"norm":[1]})], 1),
             "unsealed"
         );
+        // Uncaptured dependence alongside sealable labels must not seal:
+        // each of these would otherwise collide with plain `norm:["a"]`.
+        for row in [
+            json!({"ok":true,"norm":["a"],"kb_rule":123}),
+            json!({"ok":true,"norm":["a"],"via_fallback":true}),
+            json!({"ok":true,"norm":["a"],"rescued":true}),
+            json!({"ok":true,"kb_term":["a"],"norm":"x"}),
+            json!({"ok":true,"norm":["a"],"kb_rule":"R\nnorm:x"}),
+        ] {
+            assert_eq!(compute_art_used_rules_hash(&[row], 1), "unsealed");
+        }
+        assert_ne!(
+            compute_art_used_rules_hash(&[json!({"ok":true,"norm":["a"]})], 1),
+            "unsealed",
+            "positive control: plain label still seals"
+        );
+        // Manifest ids: `.` and backslash are rejected like `/` and `..`.
+        for id in [".", "a\\b"] {
+            let e = vec![SemManifestEntry {
+                law_id: id.into(),
+                sem_sha256: "a".repeat(64),
+                rows: 1,
+                byte_len: 1,
+            }];
+            assert!(compute_sem_merkle_footer(&e).is_err(), "law_id {id:?}");
+        }
+        let e = vec![ShardManifestEntry {
+            shard_file: "norm-\\evil.jsonl".into(),
+            sha256: "a".repeat(64),
+            rows: 1,
+            byte_len: 1,
+        }];
+        assert!(compute_shards_merkle_footer(&e).is_err(), "shard backslash");
+        // Footer with zero total_rows is a vacuous pass (INV-03).
+        let footer = MerkleManifestFooter {
+            merkle_root: "a".repeat(64),
+            count: 1,
+            total_rows: 0,
+            total_bytes: 1,
+        };
+        assert!(footer.validate().is_err(), "footer total_rows=0");
 
         // Rules snapshot canonical type validates content binding.
         let kb = "{\"rules\":[]}";
