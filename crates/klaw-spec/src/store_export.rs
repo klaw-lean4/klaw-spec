@@ -202,6 +202,11 @@ pub struct StoreReportMetrics {
     pub superseded_laws_count: u64,
     pub arts_count: u64,
     pub edges_count: u64,
+    /// Distinct unresolved external citation targets (display names) in the
+    /// store graph. Not bounded by `edges_count`: a sentinel is recorded
+    /// when an external reference is seen, and it can remain in the graph
+    /// even if the only edge naming it is later dropped or de-duplicated,
+    /// so `ext_sentinels_count > edges_count` is a legal shape.
     pub ext_sentinels_count: u64,
     pub total_units_count: u64,
     pub unique_units_count: u64,
@@ -237,9 +242,7 @@ impl StoreReportMetrics {
         // superseded is a manifest axis independent of graph laws_count;
         // only overflow safety is enforced here (see RFC-0003).
         if self.unique_units_count > self.total_units_count
-            || self.arts_count < self.active_laws_count
             || self.arts_count == 0
-            || self.ext_sentinels_count > self.edges_count
             || self
                 .active_laws_count
                 .checked_add(self.superseded_laws_count)
@@ -247,8 +250,19 @@ impl StoreReportMetrics {
         {
             return Err("metrics count relations impossible".into());
         }
+        // Every law in this contract carries at least one article
+        // (`LeanLawInput.articles` is non-empty), so arts >= laws holds by
+        // construction in both the metrics and the Lean manifest (INV-02).
+        if self.arts_count < self.laws_count {
+            return Err("metrics arts_count must be >= laws_count".into());
+        }
         // Count-map keys are labels, not free text: empty/whitespace/control
         // keys and grades outside A|B|C|M|Abstained are silent mislabels.
+        // `cases_by_court` is the exception: court names are display text
+        // with legitimate internal spaces, so only leading/trailing
+        // whitespace, emptiness, and control characters are rejected there.
+        // Zero-valued entries are mislabels too: the producer only inserts
+        // a key when incrementing it, so a recorded 0 never occurs.
         for map in [
             &self.laws_by_kind,
             &self.edges_by_kind,
@@ -256,21 +270,30 @@ impl StoreReportMetrics {
             &self.conflicts_by_grade,
             &self.conflicts_by_kind,
         ] {
-            if map.values().any(|v| *v == 0) {
-                return Err("metrics count map entries must be > 0".into());
-            }
-            if map
-                .keys()
-                .any(|k| k.trim().is_empty() || k.chars().any(|c| c.is_control() || c.is_whitespace()))
-            {
+            if map.keys().any(|k| {
+                k.trim().is_empty() || k.chars().any(|c| c.is_control() || c.is_whitespace())
+            }) {
                 return Err("metrics count map keys must be non-empty labels".into());
             }
         }
-        // cases_by_court keys are display labels (court names may contain spaces).
-        if self.cases_by_court.iter().any(|(k, v)| {
-            *v == 0 || k.trim().is_empty() || k.chars().any(|c| c.is_control())
-        }) {
-            return Err("cases_by_court keys must be non-empty labels with counts > 0".into());
+        if self
+            .cases_by_court
+            .keys()
+            .any(|k| k.is_empty() || k != k.trim() || k.chars().any(char::is_control))
+        {
+            return Err("cases_by_court keys must be trimmed non-empty court names".into());
+        }
+        for map in [
+            &self.laws_by_kind,
+            &self.edges_by_kind,
+            &self.norms_by_modality,
+            &self.conflicts_by_grade,
+            &self.conflicts_by_kind,
+            &self.cases_by_court,
+        ] {
+            if map.values().any(|v| *v == 0) {
+                return Err("metrics count map values must be > 0".into());
+            }
         }
         if self
             .conflicts_by_grade
@@ -314,6 +337,27 @@ pub struct ReportBundleManifest {
 }
 
 impl ReportBundleManifest {
+    /// Binds the bundle envelope to the enclosed `metrics.json` envelope.
+    /// Digests alone do not: a generation-A `metrics.json` listed with its
+    /// correct digest inside a generation-B bundle passes digest checks, so
+    /// consumers must require envelope equality (store_version, snap_date,
+    /// source_manifest_sha256, ingest_fingerprint) before trusting the
+    /// bundle as one store generation (INV-04).
+    pub fn validate_against_metrics(&self, metrics: &StoreReportMetrics) -> Result<(), String> {
+        self.validate()?;
+        metrics.validate()?;
+        if self.store_version != metrics.store_version
+            || self.snap_date != metrics.snap_date
+            || self.source_manifest_sha256 != metrics.source_manifest_sha256
+            || self.ingest_fingerprint != metrics.ingest_fingerprint
+        {
+            return Err(
+                "bundle manifest envelope must equal enclosed metrics.json envelope".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_envelope(
             &self.schema_id,
@@ -364,9 +408,10 @@ fn is_identifier_token(v: &str) -> bool {
 
 impl LeanLawInput {
     pub fn validate(&self) -> Result<(), String> {
-        // Identifier fields are path/preimage tokens; display fields (`name`,
-        // `mst`) only need to be non-empty and control-free, since law names
-        // may legitimately contain `/` or spaces.
+        // Identifier fields are path/preimage tokens. `mst` is one too: it
+        // is a serial-based identifier (`{db_kind}:{serial}[_{sfx}]`), never
+        // display text. Only `name` is display text, since law names may
+        // legitimately contain `/` or spaces.
         for (field, value) in [
             ("law_id", &self.law_id),
             ("bare_id", &self.bare_id),
@@ -377,10 +422,8 @@ impl LeanLawInput {
                 return Err(format!("lean law {field} must be a non-empty token"));
             }
         }
-        for (field, value) in [("name", &self.name)] {
-            if value.trim().is_empty() || value.chars().any(|c| c.is_control()) {
-                return Err(format!("lean law {field} must be non-empty"));
-            }
+        if self.name.trim().is_empty() || self.name.chars().any(|c| c.is_control()) {
+            return Err("lean law name must be non-empty".into());
         }
         for (field, value) in [
             ("effective", &self.effective),
@@ -400,16 +443,18 @@ impl LeanLawInput {
             validate_snap_date(&dashed)
                 .map_err(|_| format!("lean law {field} must be a calendar YYYYMMDD"))?;
         }
+        if self.articles.is_empty() || self.articles.iter().any(|a| a.jo == 0) {
+            return Err("lean law articles must be non-empty with jo > 0 (INV-03)".into());
+        }
+        // Duplicate (jo, jo_br, ord) entries double-count one article; the
+        // producer graph de-duplicates on exactly this triple (INV-02).
         let mut seen = std::collections::BTreeSet::new();
         if self
             .articles
             .iter()
             .any(|a| !seen.insert((a.jo, a.jo_br, a.ord)))
         {
-            return Err("lean law articles must be unique".into());
-        }
-        if self.articles.is_empty() || self.articles.iter().any(|a| a.jo == 0) {
-            return Err("lean law articles must be non-empty with jo > 0 (INV-03)".into());
+            return Err("lean law articles must not contain duplicates".into());
         }
         if !is_lower_hex64(&self.sha256) {
             return Err("lean law sha256 must be 64 lowercase hex".into());
@@ -432,18 +477,25 @@ pub struct LeanEdgeInput {
 
 impl LeanEdgeInput {
     pub fn validate(&self) -> Result<(), String> {
-        // External edges carry a display name in dst_law (producer shape);
-        // only internal dst_law must be an identifier token.
-        let dst_ok = if self.is_external {
-            !self.dst_law.trim().is_empty()
-                && !self.dst_law.chars().any(|c| c.is_control())
-        } else {
-            is_identifier_token(&self.dst_law)
-        };
-        if !is_identifier_token(&self.src_law) || !dst_ok || !is_identifier_token(&self.kind) {
-            return Err("lean edge src_law/dst_law/kind shape invalid".into());
+        if !is_identifier_token(&self.src_law) || !is_identifier_token(&self.kind) {
+            return Err("lean edge src_law/kind must be non-empty tokens".into());
         }
-        // jo == 0 is the law-level citation sentinel (producer shape).
+        // Internal edges name the target law by identifier token. External
+        // edges (`is_external`) name an unresolved cited law by its display
+        // name (the producer's external sentinel), which legitimately
+        // contains spaces and `/`; it follows the `LeanLawInput.name`
+        // display rule instead.
+        if self.is_external {
+            if self.dst_law.trim().is_empty() || self.dst_law.chars().any(|c| c.is_control()) {
+                return Err("lean edge external dst_law must be a non-empty display name".into());
+            }
+        } else if !is_identifier_token(&self.dst_law) {
+            return Err("lean edge dst_law must be a non-empty token".into());
+        }
+        // `src_art_jo`/`dst_art_jo` are article numbers, or 0 for a
+        // non-article endpoint: a whole-law citation (no target article) or
+        // a citation sourced from supplementary provisions/annexes/preamble.
+        // 0 is a legitimate producer value, not an error (INV-02).
         Ok(())
     }
 }
@@ -468,6 +520,32 @@ pub struct LeanExportManifest {
 }
 
 impl LeanExportManifest {
+    /// Binds manifest counts to recounted companion contents. Digests bind
+    /// file bytes to the manifest, but nothing in `validate()` binds the
+    /// counts to the records inside those files, so consumers must recount
+    /// (`laws.jsonl` records, the sum of their `articles`, and the
+    /// `edges`/`norms`/`conflicts` JSONL records) and require equality
+    /// before trusting counts for reuse or inline decisions (INV-02/04).
+    pub fn validate_companion_counts(
+        &self,
+        laws: u64,
+        arts: u64,
+        edges: u64,
+        norms: u64,
+        conflicts: u64,
+    ) -> Result<(), String> {
+        self.validate()?;
+        if laws != self.laws_count
+            || arts != self.arts_count
+            || edges != self.edges_count
+            || norms != self.norms_count
+            || conflicts != self.conflicts_count
+        {
+            return Err("lean export counts must equal recounted companion records".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_envelope(
             &self.schema_id,
@@ -477,10 +555,13 @@ impl LeanExportManifest {
             &self.source_manifest_sha256,
             &self.ingest_fingerprint,
         )?;
-        if self.laws_count == 0
-            || self.arts_count < self.laws_count
-        {
-            return Err("lean export count relations impossible (INV-02/03)".into());
+        if self.laws_count == 0 || self.arts_count == 0 {
+            return Err("lean export laws_count/arts_count must be > 0 (INV-03)".into());
+        }
+        // Every `laws.jsonl` record carries non-empty `articles`, so
+        // arts >= laws holds by construction (INV-02).
+        if self.arts_count < self.laws_count {
+            return Err("lean export arts_count must be >= laws_count".into());
         }
         if self.inline_lean_conflicts_count != self.conflicts_count.min(MAX_INLINE_LEAN_CONFLICTS) {
             return Err("inline_lean_conflicts_count must equal min(conflicts_count, 512)".into());
@@ -843,7 +924,8 @@ mod tests {
         bad.conflicts_by_grade = [("X".to_string(), 1)].into_iter().collect();
         assert!(bad.validate().is_err(), "grade outside domain rejected");
 
-        // Edge shape: positive control, then jo=0 / dot-token negatives.
+        // Edge shape: positive control, then dot-token negatives.
+        // jo=0 is a legitimate non-article endpoint, not a negative.
         let edge = LeanEdgeInput {
             src_law: "000001".into(),
             src_art_jo: 1,
@@ -865,5 +947,136 @@ mod tests {
             mutate(&mut bad);
             assert!(bad.validate().is_err(), "lean edge negative control");
         }
+    }
+    #[test]
+    fn inv10_final_review_controls() {
+        // External edges: dst_law is a display name (spaces, `/` legal);
+        // internal edges keep the identifier-token rule.
+        let ext = LeanEdgeInput {
+            src_law: "000001".into(),
+            src_art_jo: 0,
+            dst_law: "sample / law name".into(),
+            dst_art_jo: 0,
+            kind: "cite".into(),
+            is_external: true,
+        };
+        ext.validate().unwrap();
+        let mut bad = ext.clone();
+        bad.is_external = false;
+        assert!(bad.validate().is_err(), "internal dst_law display name rejected");
+        for name in ["", " ", "a\u{1}b"] {
+            let mut bad = ext.clone();
+            bad.dst_law = name.into();
+            assert!(bad.validate().is_err(), "external dst_law {name:?} rejected");
+        }
+        // jo=0 endpoints (whole-law citation, annex source) are legal.
+        let mut whole = ext.clone();
+        whole.is_external = false;
+        whole.dst_law = "000002".into();
+        whole.validate().unwrap();
+
+        // Metrics: arts >= laws, zero map values, court-name keys.
+        let metrics: StoreReportMetrics = serde_json::from_value(json!({
+            "schema_id": REPORT_METRICS_SCHEMA_ID, "store_version": 1,
+            "snap_date": "2026-12-18", "source_manifest_sha256": "b".repeat(64),
+            "laws_count": 2, "active_laws_count": 2, "superseded_laws_count": 0,
+            "arts_count": 3, "edges_count": 0, "ext_sentinels_count": 999,
+            "total_units_count": 5, "unique_units_count": 5, "norms_count": 0,
+            "conflicts_count": 0, "cases_count": 1,
+            "laws_by_kind": {"law": 2}, "edges_by_kind": {},
+            "norms_by_modality": {}, "conflicts_by_grade": {},
+            "conflicts_by_kind": {}, "cases_by_court": {"court branch": 1}}))
+        .unwrap();
+        // ext_sentinels_count is not bounded by edges_count; court names
+        // may contain internal spaces.
+        metrics.validate().unwrap();
+        let mut bad = metrics.clone();
+        bad.arts_count = 1;
+        assert!(bad.validate().is_err(), "metrics arts < laws rejected");
+        let mut bad = metrics.clone();
+        bad.laws_by_kind.insert("ghost".into(), 0);
+        assert!(bad.validate().is_err(), "zero count-map value rejected");
+        let mut bad = metrics.clone();
+        bad.conflicts_by_grade.insert("A".into(), 0);
+        assert!(bad.validate().is_err(), "zero grade entry rejected");
+        for court in [" court", "court ", "", "a\u{1}b"] {
+            let mut bad = metrics.clone();
+            bad.cases_by_court = [(court.to_string(), 1)].into_iter().collect();
+            assert!(bad.validate().is_err(), "court key {court:?} rejected");
+        }
+        let mut bad = metrics.clone();
+        bad.laws_by_kind = [("a b".to_string(), 2)].into_iter().collect();
+        assert!(bad.validate().is_err(), "label map internal space rejected");
+
+        // Lean manifest: arts >= laws and recount binding.
+        let lean = LeanExportManifest {
+            schema_id: LEAN_EXPORT_SCHEMA_ID.into(),
+            store_version: 1,
+            snap_date: "2026-12-18".into(),
+            source_manifest_sha256: "b".repeat(64),
+            ingest_fingerprint: None,
+            laws_count: 2,
+            arts_count: 3,
+            edges_count: 1,
+            norms_count: 1,
+            conflicts_count: 1,
+            inline_lean_conflicts_count: 1,
+            files: files(LEAN_EXPORT_FILES),
+        };
+        lean.validate().unwrap();
+        lean.validate_companion_counts(2, 3, 1, 1, 1).unwrap();
+        assert!(
+            lean.validate_companion_counts(2, 3, 0, 1, 1).is_err(),
+            "recount mismatch rejected"
+        );
+        let mut bad = lean.clone();
+        bad.laws_count = 5;
+        bad.arts_count = 1;
+        assert!(bad.validate().is_err(), "lean arts < laws rejected");
+
+        // Bundle envelope must equal enclosed metrics envelope.
+        let bundle = ReportBundleManifest {
+            schema_id: REPORT_BUNDLE_SCHEMA_ID.into(),
+            store_version: 1,
+            snap_date: "2026-12-18".into(),
+            source_manifest_sha256: "b".repeat(64),
+            ingest_fingerprint: None,
+            files: files(REPORT_BUNDLE_FILES),
+        };
+        bundle.validate_against_metrics(&metrics).unwrap();
+        let mut other_gen = metrics.clone();
+        other_gen.source_manifest_sha256 = "c".repeat(64);
+        assert!(
+            bundle.validate_against_metrics(&other_gen).is_err(),
+            "cross-generation metrics rejected"
+        );
+        let mut other_gen = metrics;
+        other_gen.store_version = 2;
+        assert!(bundle.validate_against_metrics(&other_gen).is_err());
+
+        // LeanLaw: mst is an identifier token; duplicate articles rejected.
+        let law = LeanLawInput {
+            law_id: "000001".into(),
+            bare_id: "1".into(),
+            kind: "law".into(),
+            name: "sample / law".into(),
+            mst: "law:1001".into(),
+            effective: "20260101".into(),
+            promulgated: String::new(),
+            sha256: "c".repeat(64),
+            articles: vec![
+                LeanArtInput { jo: 1, jo_br: 0, ord: 0 },
+                LeanArtInput { jo: 1, jo_br: 0, ord: 1 },
+            ],
+        };
+        law.validate().unwrap();
+        for mst in [" 1001 ", "10 01", "..", "a/b"] {
+            let mut bad = law.clone();
+            bad.mst = mst.into();
+            assert!(bad.validate().is_err(), "mst {mst:?} rejected");
+        }
+        let mut bad = law;
+        bad.articles.push(LeanArtInput { jo: 1, jo_br: 0, ord: 0 });
+        assert!(bad.validate().is_err(), "duplicate article rejected");
     }
 }

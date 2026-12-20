@@ -29,27 +29,50 @@ EMPTY_FILE_SHA256)` is bidirectional for every companion, and for the Lean
 export `(bytes == 0) == (count == 0)` also holds per file against
 `edges_count`/`norms_count`/`conflicts_count` (`findings.jsonl` has no count
 field, so only the digest equivalence applies). Consumers verify every file
-digest before use.
+digest before use. Digests alone do not bind a bundle to one generation or
+bind manifest counts to companion contents, so consumers must additionally:
+(a) require the `bundle_manifest.json` envelope (`store_version`,
+`snap_date`, `source_manifest_sha256`, `ingest_fingerprint`) to equal the
+enclosed `metrics.json` envelope (`ReportBundleManifest::
+validate_against_metrics`) — a generation-A `metrics.json` listed with its
+correct digest inside a generation-B bundle must be rejected, not reused;
+and (b) recount the Lean companions (`laws.jsonl` records, the sum of their
+`articles`, and the `edges`/`norms`/`conflicts` JSONL records) and require
+equality with the manifest counts (`LeanExportManifest::
+validate_companion_counts`) before trusting any count for reuse or inline
+decisions. A mismatch rejects the bundle; counts are never advisory.
 Report and Lean bundles use distinct markers and must not overwrite each other.
 
 Count relations enforced where they hold by construction:
 `active_laws_count <= laws_count`, `unique_units_count <= total_units_count`,
-`arts_count > 0` (metrics and Lean manifest), the per-kind map sums, and
+`arts_count > 0` and `arts_count >= laws_count` (metrics and Lean manifest;
+every law carries at least one article), the per-kind map sums with every
+recorded map value `> 0`, and
 `inline_lean_conflicts_count == min(conflicts_count, 512)`.
+`ext_sentinels_count` counts distinct unresolved external citation targets
+(display names) in the store graph and is deliberately not bounded by
+`edges_count`: a sentinel is recorded when an external reference is seen and
+can remain after the only edge naming it is dropped or de-duplicated.
 `superseded_laws_count` is a manifest-axis count separate from the graph
 `laws_count` and is deliberately not bounded by it; zero
 `edges_count`/`norms_count`/`conflicts_count`/`cases_count` are legal shapes
 (a store may have none), so they are not rejected — the same enumeration as
 RFC-0003.
 
-`LeanLawInput` identifier fields (`law_id`/`bare_id`/`kind`) and
+`LeanLawInput` identifier fields (`law_id`/`bare_id`/`kind`/`mst` — `mst`
+is a serial-based identifier, not display text) and internal
 `LeanEdgeInput` endpoints/`kind` share one identifier-token shape: non-empty,
 no `/`, `\`, whitespace, control characters, `.` alone, or `..` anywhere.
-Display fields (`name`/`mst`) are non-empty and control-free. `effective` is a
+Display fields are non-empty and control-free: `LeanLawInput.name`, and
+`LeanEdgeInput.dst_law` when `is_external` is true, since an external edge
+names the unresolved cited law by its display name (spaces and `/` are
+legitimate), not by identifier. `effective` is a
 calendar `YYYYMMDD` date, `promulgated` is empty or a calendar `YYYYMMDD`
-date, `articles` must not be empty with every `jo > 0`, and edge
-`src_art_jo`/`dst_art_jo` must likewise be `> 0` (0 is not an external
-sentinel in this contract).
+date, `articles` must not be empty, must contain no duplicate
+`(jo, jo_br, ord)` entry, and every `jo > 0`. Edge
+`src_art_jo`/`dst_art_jo` are article numbers or `0` for a non-article
+endpoint (whole-law citation, or a citation sourced from supplementary
+provisions/annexes/preamble); `0` is a legitimate producer value.
 
 Consumers must reject duplicate JSON object keys when parsing these artifacts
 (no last-wins). Plain `serde_json::from_str` into these types does **not**
@@ -58,8 +81,6 @@ parse last-wins. A conforming consumer must parse with a duplicate-key-rejecting
 JSON parser (strict duplicate detection at every object level) before or while
 deserializing into these types. Count-map keys must be non-empty labels without
 whitespace/control characters, and `conflicts_by_grade` keys are exactly
-`A|B|C|M|Abstained`.
-
-Consumers must verify bundle envelope equality with enclosed metrics.json and recount companion JSONL records/article sums against manifest counts before trusting them. ext_sentinels_count counts external citation sentinels and must not exceed edges_count.
-
-Edge jo==0 denotes a law-level citation. External edge dst_law is a display name; internal dst_law is an identifier token. Count relations include arts_count >= laws_count/active_laws_count and ext_sentinels_count <= edges_count.
+`A|B|C|M|Abstained`; the exception is `cases_by_court`, whose keys are court
+display names with legitimate internal spaces, so only emptiness,
+leading/trailing whitespace, and control characters are rejected there.

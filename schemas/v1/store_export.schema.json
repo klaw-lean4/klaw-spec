@@ -310,6 +310,7 @@
           "type": "integer"
         },
         "ext_sentinels_count": {
+          "description": "Distinct unresolved external citation targets (display names) in the store graph. Not bounded by `edges_count`: a sentinel is recorded when an external reference is seen, and it can remain in the graph even if the only edge naming it is later dropped or de-duplicated, so `ext_sentinels_count > edges_count` is a legal shape.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
