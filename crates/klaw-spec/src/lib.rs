@@ -6,6 +6,7 @@ pub mod sem_cache;
 pub mod sentence_ir;
 pub mod snapshot;
 pub mod store_abi;
+pub mod store_export;
 pub mod verification;
 
 pub use api_worker::InputPin;
@@ -19,6 +20,11 @@ pub use sem_cache::{MerkleManifestFooter, SemArticleTuple, SemCacheContractRecor
 pub use sentence_ir::{ClauseParseResult, ClauseReading};
 pub use snapshot::{CorpusKind, SnapshotManifest};
 pub use store_abi::{SectionDigest, StoreManifestHeader};
+pub use store_export::{
+    ExportFileDigest, LeanArtInput, LeanEdgeInput, LeanExportManifest, LeanLawInput,
+    ReportBundleManifest, StoreExportContractRecord, StoreReportMetrics, EMPTYABLE_EXPORT_FILES,
+    EMPTY_FILE_SHA256,
+};
 pub use verification::{
     AmbiguityKind, CitationEdge, ConflictCertificate, DelegationEdge, DelegationTargetKind,
     FindingGrade, FindingRecord, NormRecord, RecordId,
@@ -554,6 +560,10 @@ mod tests {
                 serde_json::to_value(schema_for!(InputPin)).unwrap(),
             ),
             (
+                "store_export.schema.json",
+                serde_json::to_value(schema_for!(StoreExportContractRecord)).unwrap(),
+            ),
+            (
                 "sem_cache.schema.json",
                 serde_json::to_value(schema_for!(SemCacheContractRecord)).unwrap(),
             ),
@@ -625,6 +635,7 @@ mod tests {
         roundtrip_jsonl::<StoreManifestHeader>("store_abi.jsonl");
         roundtrip_jsonl::<InputPin>("api_worker.jsonl");
         roundtrip_jsonl::<SemCacheContractRecord>("sem_cache.jsonl");
+        roundtrip_jsonl::<StoreExportContractRecord>("store_export.jsonl");
     }
 
     #[test]
