@@ -178,12 +178,15 @@ impl SemMetaHeader {
                     if !is_valid_seal_token(seal) {
                         return Err(format!("invalid art_used_rules_hash seal token: {seal:?}"));
                     }
-                    // Seal/flag consistency: `none` is exactly Class-A, a sealed
-                    // hash implies a fallback hit, `unsealed` implies non-Class-A.
+                    // Seal/flag consistency (pair contract): `none` is exactly
+                    // Class-A, a sealed hash is exactly a fallback hit with no
+                    // failed row (`flags == ART_DEP_FALLBACK_HIT`; a mixed
+                    // `!ok` article, flags 3, must be `unsealed`), and
+                    // `unsealed` implies non-Class-A.
                     let consistent = match seal.as_str() {
                         ART_USED_RULES_NONE => *flags == ART_DEP_CLASS_A,
                         ART_USED_RULES_UNSEALED => *flags != ART_DEP_CLASS_A,
-                        _ => *flags & ART_DEP_FALLBACK_HIT != 0,
+                        _ => *flags == ART_DEP_FALLBACK_HIT,
                     };
                     if !consistent {
                         return Err(format!(
@@ -274,11 +277,21 @@ pub fn classify_producer_rows_dep_flags(rows: &[Value]) -> u8 {
 /// Computes the canonical `art_used_rules_hash` seal for an article's rows.
 /// Mirrors the producer preimage (see `ART_USED_RULES_SEAL_DOMAIN`): sorted
 /// de-duplicated `norm:`/`kb_term:` array labels plus `kb_rule:` label.
-/// Dependence the label preimage cannot capture injectively (control-character
-/// or non-string labels, non-array markers, truthy non-string `kb_rule`, or
-/// label-less `via_fallback`/`rescued` markers) demotes to `unsealed`, forcing
-/// a conservative re-parse instead of sealing a possible collision.
+///
+/// Pair contract: `dep_flags` must equal
+/// `classify_producer_rows_dep_flags(rows)`. The flags are re-derived here and
+/// any mismatch (including unknown bits) demotes to `unsealed`, so a caller
+/// cannot obtain a seal/`none` token for an inconsistent `(rows, dep_flags)`
+/// pair. Likewise any row without `ok: true` demotes to `unsealed`: a sealed
+/// hash is exactly `ART_DEP_FALLBACK_HIT` with no failed row. Dependence the
+/// label preimage cannot capture injectively (control-character or non-string
+/// labels, non-array markers, truthy non-string `kb_rule`, or label-less
+/// `via_fallback`/`rescued` markers) also demotes to `unsealed`, forcing a
+/// conservative re-parse instead of sealing a possible collision.
 pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
+    if dep_flags != classify_producer_rows_dep_flags(rows) || dep_flags & ART_DEP_HAS_FAIL != 0 {
+        return ART_USED_RULES_UNSEALED.into();
+    }
     let mut used: Vec<String> = Vec::new();
     // Labels containing control characters (incl. newline) or non-string items
     // would make the newline-separated preimage non-injective; demote to
@@ -335,9 +348,7 @@ pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
         return ART_USED_RULES_UNSEALED.into();
     }
     if used.is_empty() {
-        return if dep_flags == ART_DEP_CLASS_A
-            && classify_producer_rows_dep_flags(rows) == ART_DEP_CLASS_A
-        {
+        return if dep_flags == ART_DEP_CLASS_A {
             ART_USED_RULES_NONE.into()
         } else {
             ART_USED_RULES_UNSEALED.into()
@@ -446,6 +457,7 @@ impl RulesSnapshot {
             return Err(format!("rules snapshot schema must be {RULES_SNAPSHOT_SCHEMA}"));
         }
         if has_forbidden_token_chars(&self.rules_ver)
+            || self.rules_ver == "."
             || self.rules_ver.contains('/')
             || self.rules_ver.contains('\\')
             || self.rules_ver.contains("..")
@@ -881,6 +893,96 @@ mod tests {
     }
 
     #[test]
+    fn inv10_seal_pair_contract_and_failed_row_controls() {
+        // Positive: consistent fallback-hit pair seals; Class-A pair is `none`.
+        let labelled = [json!({"ok": true, "norm": ["a"]})];
+        let seal = compute_art_used_rules_hash(&labelled, ART_DEP_FALLBACK_HIT);
+        assert!(seal.starts_with("sha256:"));
+        assert_eq!(
+            compute_art_used_rules_hash(&[json!({"ok": true})], 0),
+            "none"
+        );
+        // Negative: dep_flags is not ignored once labels exist; every
+        // inconsistent pair demotes to `unsealed` instead of sealing.
+        for flags in [
+            ART_DEP_CLASS_A,
+            ART_DEP_HAS_FAIL,
+            ART_DEP_FALLBACK_HIT | ART_DEP_HAS_FAIL,
+            4,
+        ] {
+            assert_eq!(
+                compute_art_used_rules_hash(&labelled, flags),
+                ART_USED_RULES_UNSEALED,
+                "labelled rows with dep_flags={flags} must not seal"
+            );
+        }
+        // Negative: a mixed article (failed row + labelled ok row, flags 3)
+        // demotes to `unsealed`, never a seal.
+        let mixed = [json!({"ok": false}), json!({"ok": true, "norm": ["N1"]})];
+        assert_eq!(
+            classify_producer_rows_dep_flags(&mixed),
+            ART_DEP_FALLBACK_HIT | ART_DEP_HAS_FAIL
+        );
+        assert_eq!(
+            compute_art_used_rules_hash(&mixed, ART_DEP_FALLBACK_HIT | ART_DEP_HAS_FAIL),
+            ART_USED_RULES_UNSEALED
+        );
+        // Header pair contract: flags 3 with a seal is rejected, flags 3 with
+        // `unsealed` and flags 1 with a seal pass.
+        let header = |flags: u8, seal: &str| SemMetaHeader {
+            is_meta: true,
+            sha256: "1".repeat(64),
+            version: "0123456789abcdef::fedcba9876543210".into(),
+            code_ver: Some("0123456789abcdef".into()),
+            rules_ver: Some("fedcba9876543210".into()),
+            ast: "a".into(),
+            rows: 1,
+            has_future: None,
+            arts: vec![SemArticleTuple::TwoAxisEight(
+                0,
+                1,
+                "c".into(),
+                "s".into(),
+                false,
+                1,
+                flags,
+                seal.into(),
+            )],
+        };
+        header(ART_DEP_FALLBACK_HIT, "sha256:0123456789abcdef")
+            .validate()
+            .unwrap();
+        header(
+            ART_DEP_FALLBACK_HIT | ART_DEP_HAS_FAIL,
+            ART_USED_RULES_UNSEALED,
+        )
+        .validate()
+        .unwrap();
+        assert!(
+            header(
+                ART_DEP_FALLBACK_HIT | ART_DEP_HAS_FAIL,
+                "sha256:0123456789abcdef"
+            )
+            .validate()
+            .is_err(),
+            "seal with failed-row flag must be rejected"
+        );
+        // RulesSnapshot rules_ver "." alone is rejected like other path tokens.
+        let mut snap = RulesSnapshot {
+            schema: RULES_SNAPSHOT_SCHEMA,
+            rules_ver: "legacy-token".into(),
+            content_sha256: String::new(),
+            norm_json: Some("{}".into()),
+            kb_json: None,
+        };
+        snap.content_sha256 = snap.computed_content_sha256();
+        snap.validate().unwrap();
+        snap.rules_ver = ".".into();
+        snap.content_sha256 = snap.computed_content_sha256();
+        assert!(snap.validate().is_err(), "rules_ver '.' rejected");
+    }
+
+    #[test]
     fn inv10_golden_vector_validates_and_merkle_roots_recompute() {
         let content = include_str!("../../../vectors/v1/sem_cache.jsonl");
         let mut sem_rows = Vec::new();
@@ -897,7 +999,8 @@ mod tests {
                 SemCacheContractRecord::ShardManifestFooter { footer } => {
                     shard_footer = Some(footer)
                 }
-                SemCacheContractRecord::SemMeta { .. } | SemCacheContractRecord::RulesSnapshot { .. } => {}
+                SemCacheContractRecord::SemMeta { .. }
+                | SemCacheContractRecord::RulesSnapshot { .. } => {}
             }
         }
         assert_eq!(
@@ -920,13 +1023,21 @@ mod tests {
         let h: SemMetaHeader = serde_json::from_value(base.clone()).unwrap();
         assert!(h.validate().is_err(), "future art without has_future");
         let mut ok = base.clone();
-        ok.as_object_mut().unwrap().insert("has_future".into(), json!(true));
-        serde_json::from_value::<SemMetaHeader>(ok.clone()).unwrap().validate().unwrap();
+        ok.as_object_mut()
+            .unwrap()
+            .insert("has_future".into(), json!(true));
+        serde_json::from_value::<SemMetaHeader>(ok.clone())
+            .unwrap()
+            .validate()
+            .unwrap();
         // Reverse direction: has_future=true but no future art.
         let mut bad = ok.clone();
         bad["arts"] = json!([[0, 1, "c", "s", false, 1, 0, "none"]]);
         assert!(
-            serde_json::from_value::<SemMetaHeader>(bad).unwrap().validate().is_err(),
+            serde_json::from_value::<SemMetaHeader>(bad)
+                .unwrap()
+                .validate()
+                .is_err(),
             "has_future without future art"
         );
         // Legacy 6-tuple future art is cross-checked the same way.
@@ -936,25 +1047,55 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("rules_ver");
         legacy["arts"] = json!([[0, 1, "c", "s", true, 1]]);
         assert!(
-            serde_json::from_value::<SemMetaHeader>(legacy.clone()).unwrap().validate().is_err(),
+            serde_json::from_value::<SemMetaHeader>(legacy.clone())
+                .unwrap()
+                .validate()
+                .is_err(),
             "legacy future art without has_future"
         );
-        legacy.as_object_mut().unwrap().insert("has_future".into(), json!(true));
-        serde_json::from_value::<SemMetaHeader>(legacy).unwrap().validate().unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .insert("has_future".into(), json!(true));
+        serde_json::from_value::<SemMetaHeader>(legacy)
+            .unwrap()
+            .validate()
+            .unwrap();
         // Shape: zero-row art, zero header rows, 8-tuple on single-axis version.
         let mut bad = ok.clone();
-        bad["arts"] = json!([[0, 1, "c", "s", true, 0, 0, "none"], [1, 2, "c", "s", false, 1, 0, "none"]]);
-        assert!(serde_json::from_value::<SemMetaHeader>(bad).unwrap().validate().is_err(), "zero-row art");
+        bad["arts"] = json!([
+            [0, 1, "c", "s", true, 0, 0, "none"],
+            [1, 2, "c", "s", false, 1, 0, "none"]
+        ]);
+        assert!(
+            serde_json::from_value::<SemMetaHeader>(bad)
+                .unwrap()
+                .validate()
+                .is_err(),
+            "zero-row art"
+        );
         let mut bad = ok.clone();
         bad["rows"] = json!(0);
         bad["arts"] = json!([]);
         bad.as_object_mut().unwrap().remove("has_future");
-        assert!(serde_json::from_value::<SemMetaHeader>(bad).unwrap().validate().is_err(), "rows=0");
+        assert!(
+            serde_json::from_value::<SemMetaHeader>(bad)
+                .unwrap()
+                .validate()
+                .is_err(),
+            "rows=0"
+        );
         let mut bad = ok;
         bad["version"] = json!("0123456789abcdef");
         bad.as_object_mut().unwrap().remove("code_ver");
         bad.as_object_mut().unwrap().remove("rules_ver");
-        assert!(serde_json::from_value::<SemMetaHeader>(bad).unwrap().validate().is_err(), "8-tuple single-axis");
+        assert!(
+            serde_json::from_value::<SemMetaHeader>(bad)
+                .unwrap()
+                .validate()
+                .is_err(),
+            "8-tuple single-axis"
+        );
 
         // Seal preimage injection demotes to unsealed, no collision.
         let a = compute_art_used_rules_hash(&[json!({"ok":true,"norm":["a\nnorm:b"]})], 1);
@@ -1027,14 +1168,20 @@ mod tests {
         assert!(bad.validate().is_err());
         // Isolate the kb-hash binding: recompute content hash after tampering.
         bad.content_sha256 = bad.computed_content_sha256();
-        assert!(bad.validate().is_err(), "kb_json must hash back to rules_ver");
+        assert!(
+            bad.validate().is_err(),
+            "kb_json must hash back to rules_ver"
+        );
         let mut bad = snap.clone();
         bad.schema = 1;
         assert!(bad.validate().is_err(), "schema must be 2");
         let mut bad = snap.clone();
         bad.norm_json = Some("{}".into());
         bad.content_sha256 = bad.computed_content_sha256();
-        assert!(bad.validate().is_err(), "16-hex rules_ver prohibits norm_json");
+        assert!(
+            bad.validate().is_err(),
+            "16-hex rules_ver prohibits norm_json"
+        );
         let mut bad = snap.clone();
         bad.kb_json = None;
         bad.content_sha256 = bad.computed_content_sha256();

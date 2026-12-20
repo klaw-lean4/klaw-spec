@@ -17,7 +17,7 @@
 ### 2.1 `ksem-front` 생산자 폴백 표식 계약
 - 1차 파싱 직접 성공 행: `"ok": true` 이며 `"norm"`, `"kb_term"` 키가 없거나 빈 배열(`[]`).
 - 폴백 구제 성공 행(부류 C): `"ok": true` 이며 비어 있지 않은 `"norm": [...]` 또는 `"kb_term": [...]` 배열, 또는 truthy 보조 표식 `"via_fallback"`/`"kb_rule"`/`"rescued"`를 포함(비배열 비-null 값은 보수적으로 폴백 의존으로 간주). 부류 A 행에는 어느 표식도 나타나면 안 된다.
-- 봉인 해시 프리이미지: `"klaw-art-used-rules-v1\n"` 뒤에 정렬·중복 제거한 `"norm:<label>\n"`/`"kb_term:<label>\n"`/`"kb_rule:<label>\n"` 줄을 이어 해시하고 `sha256:<앞 16 hex>`로 표기한다. `"none"`은 부류 A와 동치, `"unsealed"`는 비-A 미봉인, 봉인 해시는 폴백 적중을 함의한다. 프리이미지에 단사적으로 포착할 수 없는 의존(제어문자·비문자열 라벨, 비배열 마커, truthy 비문자열 `kb_rule`, 라벨 없는 `via_fallback`/`rescued`)은 충돌 봉인 대신 `unsealed`로 강등해 보수적 재파싱을 강제한다.
+- 봉인 해시 프리이미지: `"klaw-art-used-rules-v1\n"` 뒤에 정렬·중복 제거한 `"norm:<label>\n"`/`"kb_term:<label>\n"`/`"kb_rule:<label>\n"` 줄을 이어 해시하고 `sha256:<앞 16 hex>`로 표기한다. `"none"`은 부류 A(`art_dep_flags == 0`)와 동치, `"unsealed"`는 비-A 미봉인, 봉인 해시는 실패 행 없는 폴백 적중(`art_dep_flags == 1`)과 정확히 동치이며, `!ok` 행이 섞인 조문(플래그 3)은 `unsealed`여야 하고 `validate()`가 그 외 플래그와 짝지은 봉인을 거부한다. `compute_art_used_rules_hash(rows, dep_flags)`는 행에서 플래그를 재도출해 불일치 쌍을 `unsealed`로 강등한다. 프리이미지에 단사적으로 포착할 수 없는 의존(제어문자·비문자열 라벨, 비배열 마커, truthy 비문자열 `kb_rule`, 라벨 없는 `via_fallback`/`rescued`)은 충돌 봉인 대신 `unsealed`로 강등해 보수적 재파싱을 강제한다.
 - 미해결 실패 행(부류 B): `"ok": false` 또는 명시적 `"ok": true` 누락.
 
 ### 2.2 `sem/<law_id>.jsonl` 1행 `_meta` 헤더 확장 (가산·하위 호환)

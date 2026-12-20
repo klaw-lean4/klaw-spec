@@ -21,8 +21,13 @@ by non-empty `norm`/`kb_term` arrays or truthy auxiliary markers
 `via_fallback`/`kb_rule`/`rescued`; none of these may appear on Class-A rows.
 The `art_used_rules_hash` seal preimage is `klaw-art-used-rules-v1\n` followed
 by sorted de-duplicated `norm:`/`kb_term:`/`kb_rule:` label lines; `none` is
-exactly Class-A, `unsealed` is non-Class-A without a seal, and a sealed hash
-implies a fallback hit. Dependence the label preimage cannot capture
+exactly Class-A (`art_dep_flags == 0`), `unsealed` is non-Class-A without a
+seal, and a sealed hash is exactly a fallback hit with no failed row
+(`art_dep_flags == 1`); a mixed article containing a `!ok` row
+(`art_dep_flags == 3`) must be `unsealed`, and `validate()` rejects a seal
+paired with any other flags. `compute_art_used_rules_hash(rows, dep_flags)`
+re-derives the flags from `rows` and demotes any inconsistent
+`(rows, dep_flags)` pair to `unsealed`. Dependence the label preimage cannot capture
 injectively (control-character or non-string labels, non-array markers,
 truthy non-string `kb_rule`, label-less `via_fallback`/`rescued` markers)
 demotes the seal to `unsealed` (conservative re-parse), never a colliding seal.
