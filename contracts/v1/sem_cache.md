@@ -30,7 +30,11 @@ re-derives the flags from `rows` and demotes any inconsistent
 `(rows, dep_flags)` pair to `unsealed`. Dependence the label preimage cannot capture
 injectively (control-character or non-string labels, non-array markers,
 truthy non-string `kb_rule`, label-less `via_fallback`/`rescued` markers)
-demotes the seal to `unsealed` (conservative re-parse), never a colliding seal.
+demotes the seal to `unsealed` (conservative re-parse), never a colliding seal. Producers must not emit subnormal-underflow numeric auxiliary markers
+(e.g. `via_fallback: 1e-999`, which parses to `0.0` and would classify
+Class-A); auxiliary markers are bool/string in practice, and a numeric
+marker that underflows to zero is a producer prohibition, not a Class-A
+signal.
 
 **Release classification: breaking, not additive.** `sem_cache` shipped in
 spec tag `v0.1.1` with a single `manifest_footer` record kind. This revision

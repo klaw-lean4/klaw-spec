@@ -18,7 +18,9 @@ pub const PRODUCER_FALLBACK_FIELDS: &[&str] = &["norm", "kb_term"];
 /// Auxiliary producer fallback markers also classified as fallback-dependent by `klaw-sem`.
 /// Any truthy value (non-empty string other than `"false"`, `true`, non-zero number,
 /// non-empty array/object) marks the article non-Class-A; producers must not emit
-/// these on Class-A rows.
+/// these on Class-A rows. Producers must not emit subnormal-underflow
+/// numeric markers (e.g. `1e-999`, which parses to `0.0`): after parsing
+/// they are indistinguishable from an absent marker.
 pub const PRODUCER_FALLBACK_AUX_FIELDS: &[&str] = &["via_fallback", "kb_rule", "rescued"];
 /// Domain separator for the `art_used_rules_hash` seal preimage. The preimage is this
 /// header followed by sorted, de-duplicated `"<tag>:<label>\n"` lines where tag is
