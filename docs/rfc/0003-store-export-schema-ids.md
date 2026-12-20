@@ -1,0 +1,56 @@
+# RFC-0003: `klaw-store` export `schema_id` 3종 v1 계약 등록
+
+- **상태**: Draft (Human Exclusive Gate 승인 대기)
+- **연결 이슈**: `klaw-lean4/klaw-spec#4`
+- **미션 트랙**: `M0` (불변 명세·신뢰성)
+- **적용 분류**: `v1.x` 가산(Additive) 계약 모듈 (`store_export`)
+
+## 1. 동기
+
+`klaw-store` `export-report`/`export-lean`이 방출하는
+`klaw.store.v1.{report_metrics,report_bundle,lean_export}` 식별자가 spec
+계약에 없어 소비자가 동결 스키마로 취급할 수 없었다(`INV-01`). 현행
+식별자를 그대로 정규 채택한다(네임스페이스 변경 없음).
+
+## 2. 계약
+
+- 정규 타입·검증: `crates/klaw-spec/src/store_export.rs`, JSON Schema
+  `schemas/v1/store_export.schema.json`, 골든 벡터
+  `vectors/v1/store_export.jsonl`. `deny_unknown_fields`로 미지 필드를
+  거부하고, 미등록·구버전 `schema_id`는 명시적 버전 오류로 거부한다.
+- 카운트 필드는 플랫폼 의존 `usize`가 아닌 `u64`로 고정한다.
+- **세대 지문 귀속**: 세 산출물 모두 `source_manifest_sha256`(출처 스토어
+  `manifest.v{N}.json`의 64-hex SHA-256, 선택 `ingest_fingerprint`)를
+  필수로 포함한다. `(store_version, snap_date)`만으로는 동일 날짜 재적재
+  세대를 구분할 수 없어 stale 번들 재사용 위험이 있기 때문이다.
+- 동반 파일 계약: 보고서 번들은 `metrics.json`·`findings.jsonl`·`report.md`,
+  Lean 번들은 `laws.jsonl`·`edges.jsonl`·`norms.jsonl`·`conflicts.jsonl`·
+  `KLawStoreExport.lean`을 필수로 포함하고 각 `(bytes, sha256)`를 기록한다.
+  동반 JSONL 레코드 타입(`LeanLawInput`·`LeanArtInput`·`LeanEdgeInput` 등)도
+  본 계약에 포함한다. 소비자는 사용 전 전 파일 해시를 대조한다(`INV-07`).
+- 마커 분리: `bundle_manifest.json`과 `lean_export_manifest.json`은 서로
+  교차 덮어쓰기를 허용하지 않는다. 교체는 스테이징 후 원자 전환한다.
+- 카운트 불변식: `laws_count`는 그래프 법령 수이며
+  `active + superseded`와 같을 필요가 없다. `laws_by_kind` 합 =
+  `active_laws_count`, 등급·종류별 충돌 합 = `conflicts_count`,
+  `inline_lean_conflicts_count = min(conflicts_count, 512)`.
+  빈 스토어·빈 `files`는 거부한다(`INV-03`). `snap_date`는 달력 유효
+  `YYYY-MM-DD`만 허용한다.
+
+## 3. 호환성·마이그레이션
+
+- 가산 변경이다. 생산자(`klaw-store`)는 `source_manifest_sha256` 필드를
+  추가 방출하도록 동기화하고, 그 전까지 기존 산출물은 본 계약
+  미준수로 취급한다(침묵 오독 금지).
+- 동기화 순서: spec SemVer 태그 반영 후 `ingest → parser → verify →
+  store → web`. 롤백은 본 모듈·스키마·벡터 제거로 가능하다.
+
+## 4. 검증
+
+- `INV-10` 양성·음성 대조 테스트와 골든 벡터 `validate()` 왕복,
+  `bash scripts/check.sh` 전 게이트.
+- 불변식 매핑: `INV-01,02,03,04,06,07,08,10`.
+
+- JSON 객체 중복 키는 last-wins로 접지 말고 파싱 단계에서 거부한다.
+
+- edges/norms/conflicts/cases 0건은 빈 슬라이스에서 정당하다. laws/arts는 양수 강제.
