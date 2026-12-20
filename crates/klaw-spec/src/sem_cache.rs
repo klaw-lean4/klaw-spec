@@ -460,8 +460,17 @@ impl RulesSnapshot {
             return Err("rules snapshot must carry at least one rules body".into());
         }
         for body in [&self.norm_json, &self.kb_json].into_iter().flatten() {
-            serde_json::from_str::<Value>(body)
+            let v: Value = serde_json::from_str(body)
                 .map_err(|_| "rules snapshot body must be valid JSON".to_string())?;
+            if v.is_null() {
+                return Err("rules snapshot body must not be JSON null".into());
+            }
+        }
+        if self.rules_ver.len() == 16
+            && self.rules_ver.bytes().all(|b| b.is_ascii_hexdigit())
+            && !is_lower_hex(&self.rules_ver, 16)
+        {
+            return Err("rules snapshot rules_ver hex must be lowercase".into());
         }
         if self.content_sha256 != self.computed_content_sha256() {
             return Err("rules snapshot content_sha256 mismatch".into());
