@@ -32,6 +32,41 @@
       ],
       "type": "object"
     },
+    "RulesSnapshot": {
+      "additionalProperties": false,
+      "description": "Wire record of `sem/_rules_snap_<rules_ver>.json` (schema 2).",
+      "properties": {
+        "content_sha256": {
+          "type": "string"
+        },
+        "kb_json": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "norm_json": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rules_ver": {
+          "type": "string"
+        },
+        "schema": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "content_sha256",
+        "rules_ver",
+        "schema"
+      ],
+      "type": "object"
+    },
     "SemArticleTuple": {
       "anyOf": [
         {
@@ -316,6 +351,25 @@
       "required": [
         "footer",
         "record_kind"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "record_kind": {
+          "enum": [
+            "rules_snapshot"
+          ],
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/definitions/RulesSnapshot"
+        }
+      },
+      "required": [
+        "record_kind",
+        "snapshot"
       ],
       "type": "object"
     }

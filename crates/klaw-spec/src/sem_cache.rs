@@ -201,6 +201,26 @@ impl SemMetaHeader {
             }
             prev_pos = Some(pos);
         }
+        let any_future = self.arts.iter().any(|e| match e {
+            SemArticleTuple::TwoAxisEight(_, _, _, _, f, _, _, _) => *f,
+            SemArticleTuple::LegacySix(_, _, _, _, f, _) => *f,
+        });
+        if any_future != (self.has_future == Some(true)) {
+            return Err(
+                "sem header `has_future` must be present-true iff an art has future=true".into(),
+            );
+        }
+        if self.rows == 0 {
+            return Err("sem header rows must be > 0 (INV-03)".into());
+        }
+        if !two_axis
+            && self
+                .arts
+                .iter()
+                .any(|e| matches!(e, SemArticleTuple::TwoAxisEight(..)))
+        {
+            return Err("8-tuple arts require two-axis version".into());
+        }
         if sum_rows != self.rows {
             return Err(format!(
                 "sem header row conservation mismatch (INV-02): rows={} != sum(arts)={sum_rows}",
@@ -253,22 +273,35 @@ pub fn classify_producer_rows_dep_flags(rows: &[Value]) -> u8 {
 /// sorted de-duplicated `norm:`/`kb_term:` array labels plus `kb_rule:` label.
 pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
     let mut used: Vec<String> = Vec::new();
+    // Labels containing control characters (incl. newline) or non-string items
+    // would make the newline-separated preimage non-injective; demote to
+    // `unsealed` (conservative re-parse) instead of sealing a collision.
+    let mut unsealable = false;
     for row in rows {
         for field in PRODUCER_FALLBACK_FIELDS {
             if let Some(Value::Array(arr)) = row.get(*field) {
                 for item in arr {
                     match item.as_str() {
-                        Some(s) => used.push(format!("{field}:{s}")),
-                        None => used.push(format!("{field}:{item}")),
+                        Some(s) if !s.chars().any(|c| c.is_control()) => {
+                            used.push(format!("{field}:{s}"))
+                        }
+                        _ => unsealable = true,
                     }
                 }
             }
         }
         if let Some(s) = row.get("kb_rule").and_then(|v| v.as_str()) {
             if !s.is_empty() && s != "false" {
-                used.push(format!("kb_rule:{s}"));
+                if s.chars().any(|c| c.is_control()) {
+                    unsealable = true;
+                } else {
+                    used.push(format!("kb_rule:{s}"));
+                }
             }
         }
+    }
+    if unsealable {
+        return ART_USED_RULES_UNSEALED.into();
     }
     if used.is_empty() {
         return if dep_flags == ART_DEP_CLASS_A {
@@ -340,6 +373,68 @@ pub enum SemCacheContractRecord {
     ShardManifestFooter {
         footer: MerkleManifestFooter,
     },
+    RulesSnapshot {
+        snapshot: RulesSnapshot,
+    },
+}
+
+/// Wire record of `sem/_rules_snap_<rules_ver>.json` (schema 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RulesSnapshot {
+    pub schema: u64,
+    pub rules_ver: String,
+    pub content_sha256: String,
+    pub norm_json: Option<String>,
+    pub kb_json: Option<String>,
+}
+
+impl RulesSnapshot {
+    pub fn computed_content_sha256(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"klaw-rules-snap-v2\0");
+        h.update((self.rules_ver.len() as u32).to_le_bytes());
+        h.update(self.rules_ver.as_bytes());
+        for part in [&self.norm_json, &self.kb_json] {
+            match part {
+                Some(v) => {
+                    h.update([1u8]);
+                    h.update((v.len() as u64).to_le_bytes());
+                    h.update(v.as_bytes());
+                }
+                None => h.update([0u8]),
+            }
+        }
+        hex_lower(&h.finalize())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema != RULES_SNAPSHOT_SCHEMA {
+            return Err(format!("rules snapshot schema must be {RULES_SNAPSHOT_SCHEMA}"));
+        }
+        if has_forbidden_token_chars(&self.rules_ver) {
+            return Err("rules snapshot rules_ver must be a non-empty token".into());
+        }
+        if self.content_sha256 != self.computed_content_sha256() {
+            return Err("rules snapshot content_sha256 mismatch".into());
+        }
+        if is_lower_hex(&self.rules_ver, 16) {
+            if self.norm_json.is_some() {
+                return Err("16-hex rules_ver prohibits non-null norm_json".into());
+            }
+            let kb = self
+                .kb_json
+                .as_deref()
+                .ok_or("16-hex rules_ver requires non-null kb_json")?;
+            let mut h = Sha256::new();
+            h.update(b":kb-term:");
+            h.update(kb.as_bytes());
+            if &hex_lower(&h.finalize())[..16] != self.rules_ver {
+                return Err("rules snapshot kb_json hash mismatch rules_ver".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SemCacheContractRecord {
@@ -355,6 +450,7 @@ impl SemCacheContractRecord {
             Self::SemManifestFooter { footer } | Self::ShardManifestFooter { footer } => {
                 footer.validate()
             }
+            Self::RulesSnapshot { snapshot } => snapshot.validate(),
         }
     }
 }
@@ -364,7 +460,7 @@ impl MerkleManifestFooter {
         if !is_lower_hex64(&self.merkle_root) {
             return Err("manifest footer `_merkle_root` must be 64 lowercase hex".into());
         }
-        if self.count == 0 || self.total_bytes == 0 {
+        if self.count == 0 || self.total_bytes == 0 || self.total_rows == 0 {
             return Err("manifest footer count/total_bytes must be > 0 (INV-03)".into());
         }
         Ok(())
@@ -395,6 +491,8 @@ pub fn compute_sem_merkle_footer(
         if e.law_id.starts_with('_')
             || has_forbidden_token_chars(&e.law_id)
             || e.law_id.contains('/')
+            || e.law_id.contains('\\')
+            || e.law_id == "."
             || e.law_id.contains("..")
             || e.byte_len == 0
         {
@@ -454,6 +552,7 @@ pub fn compute_shards_merkle_footer(
             || e.shard_file.starts_with('_')
             || has_forbidden_token_chars(&e.shard_file)
             || e.shard_file.contains('/')
+            || e.shard_file.contains('\\')
             || e.shard_file.contains("..")
             || e.byte_len == 0
             || !ALLOWED_SHARD_PREFIXES
@@ -752,7 +851,7 @@ mod tests {
                 SemCacheContractRecord::ShardManifestFooter { footer } => {
                     shard_footer = Some(footer)
                 }
-                SemCacheContractRecord::SemMeta { .. } => {}
+                SemCacheContractRecord::SemMeta { .. } | SemCacheContractRecord::RulesSnapshot { .. } => {}
             }
         }
         assert_eq!(
@@ -763,5 +862,48 @@ mod tests {
             compute_shards_merkle_footer(&shard_rows).unwrap(),
             shard_footer.unwrap()
         );
+    }
+
+    #[test]
+    fn inv10_round1_review_controls() {
+        // has_future iff arts future, both directions.
+        let base = json!({"_meta":true,"sha256":"1".repeat(64),
+            "version":"0123456789abcdef::fedcba9876543210",
+            "code_ver":"0123456789abcdef","rules_ver":"fedcba9876543210",
+            "ast":"a","rows":1,"arts":[[0,1,"c","s",true,1,0,"none"]]});
+        let h: SemMetaHeader = serde_json::from_value(base.clone()).unwrap();
+        assert!(h.validate().is_err(), "future art without has_future");
+        let mut ok = base.clone();
+        ok.as_object_mut().unwrap().insert("has_future".into(), json!(true));
+        serde_json::from_value::<SemMetaHeader>(ok).unwrap().validate().unwrap();
+
+        // Seal preimage injection demotes to unsealed, no collision.
+        let a = compute_art_used_rules_hash(&[json!({"ok":true,"norm":["a\nnorm:b"]})], 1);
+        let b = compute_art_used_rules_hash(&[json!({"ok":true,"norm":["a","b"]})], 1);
+        assert_eq!(a, "unsealed");
+        assert_ne!(a, b);
+        assert_eq!(
+            compute_art_used_rules_hash(&[json!({"ok":true,"norm":[1]})], 1),
+            "unsealed"
+        );
+
+        // Rules snapshot canonical type validates content binding.
+        let kb = "{\"rules\":[]}";
+        let mut h = Sha256::new();
+        h.update(b":kb-term:");
+        h.update(kb.as_bytes());
+        let rv = hex_lower(&h.finalize())[..16].to_string();
+        let mut snap = RulesSnapshot {
+            schema: RULES_SNAPSHOT_SCHEMA,
+            rules_ver: rv,
+            content_sha256: String::new(),
+            norm_json: None,
+            kb_json: Some(kb.into()),
+        };
+        snap.content_sha256 = snap.computed_content_sha256();
+        snap.validate().unwrap();
+        let mut bad = snap.clone();
+        bad.kb_json = Some("{}".into());
+        assert!(bad.validate().is_err());
     }
 }
