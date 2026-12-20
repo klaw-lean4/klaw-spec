@@ -32,6 +32,41 @@
       ],
       "type": "object"
     },
+    "RulesSnapshot": {
+      "additionalProperties": false,
+      "description": "Wire record of `sem/_rules_snap_<rules_ver>.json` (schema 2).",
+      "properties": {
+        "content_sha256": {
+          "type": "string"
+        },
+        "kb_json": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "norm_json": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rules_ver": {
+          "type": "string"
+        },
+        "schema": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "content_sha256",
+        "rules_ver",
+        "schema"
+      ],
+      "type": "object"
+    },
     "SemArticleTuple": {
       "anyOf": [
         {
@@ -156,6 +191,13 @@
             "null"
           ]
         },
+        "has_future": {
+          "description": "Present (and `true`) iff the law contains future-effective articles. The legacy spelling `volatile` is not part of the contract and is rejected by `deny_unknown_fields`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "rows": {
           "format": "uint64",
           "minimum": 0.0,
@@ -274,13 +316,14 @@
     },
     {
       "additionalProperties": false,
+      "description": "Footer of `sem/_manifest.jsonl` (domain `SEM_MANIFEST_DOMAIN`).",
       "properties": {
         "footer": {
           "$ref": "#/definitions/MerkleManifestFooter"
         },
         "record_kind": {
           "enum": [
-            "manifest_footer"
+            "sem_manifest_footer"
           ],
           "type": "string"
         }
@@ -288,6 +331,45 @@
       "required": [
         "footer",
         "record_kind"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Footer of `shards/_manifest.jsonl` (domain `SHARDS_MANIFEST_DOMAIN`).",
+      "properties": {
+        "footer": {
+          "$ref": "#/definitions/MerkleManifestFooter"
+        },
+        "record_kind": {
+          "enum": [
+            "shard_manifest_footer"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "footer",
+        "record_kind"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "record_kind": {
+          "enum": [
+            "rules_snapshot"
+          ],
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/definitions/RulesSnapshot"
+        }
+      },
+      "required": [
+        "record_kind",
+        "snapshot"
       ],
       "type": "object"
     }
