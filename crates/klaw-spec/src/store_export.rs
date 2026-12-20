@@ -35,6 +35,11 @@ fn validate_snap_date(s: &str) -> Result<(), String> {
     if y.len() != 4 || m.len() != 2 || d.len() != 2 {
         return Err(bad());
     }
+    // Canonical digits only: `u32::from_str` would otherwise accept a leading
+    // `+` (e.g. `2026-+1-01`), which is not the wire format (INV-06).
+    if ![y, m, d].iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(bad());
+    }
     let (y, m, d): (u32, u32, u32) = (
         y.parse().map_err(|_| bad())?,
         m.parse().map_err(|_| bad())?,
@@ -191,12 +196,11 @@ impl StoreReportMetrics {
         if self.active_laws_count > self.laws_count {
             return Err("active_laws_count exceeds laws_count".into());
         }
-        if self.unique_units_count > self.total_units_count
-            || self.arts_count == 0
-            || self.superseded_laws_count > self.laws_count + self.superseded_laws_count
-        {
+        if self.unique_units_count > self.total_units_count || self.arts_count == 0 {
             return Err("metrics count relations impossible".into());
         }
+        // `superseded_laws_count` is a manifest-axis count (see above): it is
+        // not bounded by the graph `laws_count`, so no relation is enforced.
         if map_sum(&self.laws_by_kind)? != self.active_laws_count {
             return Err("laws_by_kind sum must equal active_laws_count".into());
         }
@@ -271,19 +275,25 @@ pub struct LeanLawInput {
 
 impl LeanLawInput {
     pub fn validate(&self) -> Result<(), String> {
+        // Identifier fields are path/preimage tokens; display fields (`name`,
+        // `mst`) only need to be non-empty and control-free, since law names
+        // may legitimately contain `/` or spaces.
         for (field, value) in [
             ("law_id", &self.law_id),
             ("bare_id", &self.bare_id),
             ("kind", &self.kind),
-            ("name", &self.name),
-            ("mst", &self.mst),
         ] {
             if value.trim().is_empty()
                 || value.contains('/')
                 || value.contains('\\')
-                || value.chars().any(|c| c.is_control())
+                || value.chars().any(|c| c.is_control() || c.is_whitespace())
             {
                 return Err(format!("lean law {field} must be a non-empty token"));
+            }
+        }
+        for (field, value) in [("name", &self.name), ("mst", &self.mst)] {
+            if value.trim().is_empty() || value.chars().any(|c| c.is_control()) {
+                return Err(format!("lean law {field} must be non-empty"));
             }
         }
         for (field, value) in [
@@ -294,7 +304,9 @@ impl LeanLawInput {
             if value.is_empty() && field == "promulgated" {
                 continue;
             }
-            let dashed = if value.len() == 8 {
+            // Digit check before slicing: an 8-byte non-ASCII value would
+            // otherwise panic on a non-char-boundary slice.
+            let dashed = if value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit()) {
                 format!("{}-{}-{}", &value[..4], &value[4..6], &value[6..8])
             } else {
                 return Err(format!("lean law {field} must be YYYYMMDD"));
@@ -383,8 +395,14 @@ impl StoreExportContractRecord {
             Self::LeanExport { manifest } => manifest.validate(),
             Self::LeanLaw { law } => law.validate(),
             Self::LeanEdge { edge } => {
-                if edge.src_law.is_empty() || edge.dst_law.is_empty() || edge.kind.is_empty() {
-                    Err("lean edge src_law/dst_law/kind must not be empty".into())
+                let bad_token = |v: &str| {
+                    v.trim().is_empty()
+                        || v.contains('/')
+                        || v.contains('\\')
+                        || v.chars().any(|c| c.is_control() || c.is_whitespace())
+                };
+                if bad_token(&edge.src_law) || bad_token(&edge.dst_law) || bad_token(&edge.kind) {
+                    Err("lean edge src_law/dst_law/kind must be non-empty tokens".into())
                 } else {
                     Ok(())
                 }
@@ -497,5 +515,91 @@ mod tests {
         bundle.files.remove("bundle_manifest.json");
         bundle.files.get_mut("metrics.json").unwrap().bytes = 0;
         assert!(bundle.validate().is_err(), "zero-byte required file rejected");
+
+        // Positive control, then each uniform-envelope rejection in isolation.
+        bundle.files.get_mut("metrics.json").unwrap().bytes = 10;
+        bundle.validate().unwrap();
+        let mut bad = bundle.clone();
+        bad.ingest_fingerprint = Some("xyz".into());
+        assert!(bad.validate().is_err(), "bundle fingerprint 64-hex enforced");
+        let mut bad = bundle.clone();
+        bad.snap_date = "2026-+1-01".into();
+        assert!(bad.validate().is_err(), "non-canonical snap_date rejected");
+        let mut bad = bundle.clone();
+        bad.files.insert(
+            "evil.sh".into(),
+            ExportFileDigest { bytes: 1, sha256: "a".repeat(64) },
+        );
+        assert!(bad.validate().is_err(), "extra companion file rejected");
+
+        // Lean manifest fingerprint is enforced uniformly (blocking item).
+        let mut lean = LeanExportManifest {
+            schema_id: LEAN_EXPORT_SCHEMA_ID.into(),
+            store_version: 1,
+            snap_date: "2026-12-18".into(),
+            source_manifest_sha256: "b".repeat(64),
+            ingest_fingerprint: Some("x".into()),
+            laws_count: 2,
+            arts_count: 3,
+            edges_count: 1,
+            norms_count: 1,
+            conflicts_count: 1,
+            inline_lean_conflicts_count: 1,
+            files: files(LEAN_EXPORT_FILES),
+        };
+        assert!(lean.validate().is_err(), "lean fingerprint 64-hex enforced");
+        lean.ingest_fingerprint = Some("c".repeat(64));
+        lean.validate().unwrap();
+        lean.arts_count = 0;
+        assert!(lean.validate().is_err(), "lean arts_count=0 rejected");
+
+        // Metrics count relations: unique <= total, arts > 0.
+        let metrics: StoreReportMetrics = serde_json::from_value(json!({
+            "schema_id": REPORT_METRICS_SCHEMA_ID, "store_version": 1,
+            "snap_date": "2026-12-18", "source_manifest_sha256": "b".repeat(64),
+            "laws_count": 2, "active_laws_count": 2, "superseded_laws_count": 999,
+            "arts_count": 3, "edges_count": 1, "ext_sentinels_count": 0,
+            "total_units_count": 5, "unique_units_count": 5, "norms_count": 1,
+            "conflicts_count": 1, "cases_count": 1,
+            "laws_by_kind": {"law": 2}, "edges_by_kind": {"cite": 1},
+            "norms_by_modality": {"obligation": 1},
+            "conflicts_by_grade": {"A": 1}, "conflicts_by_kind": {"dangling": 1},
+            "cases_by_court": {"court": 1}}))
+        .unwrap();
+        // superseded is a separate manifest axis: 999 > laws_count is legal.
+        metrics.validate().unwrap();
+        let mut bad = metrics.clone();
+        bad.unique_units_count = 999;
+        assert!(bad.validate().is_err(), "unique > total rejected");
+        let mut bad = metrics;
+        bad.ingest_fingerprint = Some("not-hex".into());
+        assert!(bad.validate().is_err(), "metrics fingerprint 64-hex enforced");
+
+        // LeanLawInput envelope tightening (INV-03/06).
+        let law = LeanLawInput {
+            law_id: "000001".into(),
+            bare_id: "1".into(),
+            kind: "law".into(),
+            name: "sample / law".into(),
+            mst: "1".into(),
+            effective: "20260101".into(),
+            promulgated: String::new(),
+            sha256: "c".repeat(64),
+            articles: vec![LeanArtInput { jo: 1, jo_br: 0, ord: 0 }],
+        };
+        law.validate().unwrap();
+        for mutate in [
+            |l: &mut LeanLawInput| l.law_id = "../x\n".into(),
+            |l: &mut LeanLawInput| l.name = String::new(),
+            |l: &mut LeanLawInput| l.mst = " ".into(),
+            |l: &mut LeanLawInput| l.effective = "99999999".into(),
+            |l: &mut LeanLawInput| l.effective = "abc\u{e9}def".into(),
+            |l: &mut LeanLawInput| l.promulgated = "20251301".into(),
+            |l: &mut LeanLawInput| l.articles = vec![],
+        ] {
+            let mut bad = law.clone();
+            mutate(&mut bad);
+            assert!(bad.validate().is_err(), "lean law negative control");
+        }
     }
 }
