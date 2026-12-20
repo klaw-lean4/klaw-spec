@@ -335,7 +335,9 @@ pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
         return ART_USED_RULES_UNSEALED.into();
     }
     if used.is_empty() {
-        return if dep_flags == ART_DEP_CLASS_A {
+        return if dep_flags == ART_DEP_CLASS_A
+            && classify_producer_rows_dep_flags(rows) == ART_DEP_CLASS_A
+        {
             ART_USED_RULES_NONE.into()
         } else {
             ART_USED_RULES_UNSEALED.into()
@@ -443,8 +445,19 @@ impl RulesSnapshot {
         if self.schema != RULES_SNAPSHOT_SCHEMA {
             return Err(format!("rules snapshot schema must be {RULES_SNAPSHOT_SCHEMA}"));
         }
-        if has_forbidden_token_chars(&self.rules_ver) {
-            return Err("rules snapshot rules_ver must be a non-empty token".into());
+        if has_forbidden_token_chars(&self.rules_ver)
+            || self.rules_ver.contains('/')
+            || self.rules_ver.contains('\\')
+            || self.rules_ver.contains("..")
+        {
+            return Err("rules snapshot rules_ver must be a safe file-name token".into());
+        }
+        if self.norm_json.is_none() && self.kb_json.is_none() {
+            return Err("rules snapshot must carry at least one rules body".into());
+        }
+        for body in [&self.norm_json, &self.kb_json].into_iter().flatten() {
+            serde_json::from_str::<Value>(body)
+                .map_err(|_| "rules snapshot body must be valid JSON".to_string())?;
         }
         if self.content_sha256 != self.computed_content_sha256() {
             return Err("rules snapshot content_sha256 mismatch".into());
@@ -526,6 +539,7 @@ pub fn compute_sem_merkle_footer(
             || e.law_id == "."
             || e.law_id.contains("..")
             || e.byte_len == 0
+            || e.rows == 0
         {
             return Err(format!("invalid sem manifest law_id: {:?}", e.law_id));
         }
@@ -586,6 +600,7 @@ pub fn compute_shards_merkle_footer(
             || e.shard_file.contains('\\')
             || e.shard_file.contains("..")
             || e.byte_len == 0
+            || e.rows == 0
             || !ALLOWED_SHARD_PREFIXES
                 .iter()
                 .any(|pfx| e.shard_file.starts_with(pfx))
@@ -1010,5 +1025,23 @@ mod tests {
         let mut bad = snap.clone();
         bad.kb_json = Some("{}".into());
         assert!(bad.validate().is_err());
+        // Isolate the kb-hash binding: recompute content hash after tampering.
+        bad.content_sha256 = bad.computed_content_sha256();
+        assert!(bad.validate().is_err(), "kb_json must hash back to rules_ver");
+        let mut bad = snap.clone();
+        bad.schema = 1;
+        assert!(bad.validate().is_err(), "schema must be 2");
+        let mut bad = snap.clone();
+        bad.norm_json = Some("{}".into());
+        bad.content_sha256 = bad.computed_content_sha256();
+        assert!(bad.validate().is_err(), "16-hex rules_ver prohibits norm_json");
+        let mut bad = snap.clone();
+        bad.kb_json = None;
+        bad.content_sha256 = bad.computed_content_sha256();
+        assert!(bad.validate().is_err(), "empty snapshot rejected");
+        let mut bad = snap;
+        bad.rules_ver = "../x".into();
+        bad.content_sha256 = bad.computed_content_sha256();
+        assert!(bad.validate().is_err(), "rules_ver filename token");
     }
 }

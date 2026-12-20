@@ -47,3 +47,17 @@ canonical `RulesSnapshot` record (`rules_snapshot` record kind)
 (0x00 | 0x01 ‖ u64le(len(kb_json)) ‖ kb_json), where 0x00 marks a null part.
 For 16-hex `rules_ver`, `norm_json` must be null and `kb_json` must hash back
 to `rules_ver` (`sha256(":kb-term:" ‖ kb_json)` first 16 hex).
+
+Semantic validation is normative in the Rust `validate()` methods; the
+generated JSON Schema is a structural projection and may be looser (e.g. it
+admits `has_future: false`, which `validate()` rejects). Schema-only
+consumers must not treat schema acceptance as contract conformance.
+A first `_meta` line exceeding `MAX_META_FIRST_LINE_BYTES` (64 KiB) is a
+producer prohibition: consumers reject the header and fall back to full
+re-parse with a diagnostic, never truncate-and-reuse. Manifest ids containing
+the substring `..` are rejected wholesale (traversal class); producer ids are
+numeric/file tokens that never contain it, so this is not a shape restriction
+on legitimate ids. A non-16-hex `rules_ver` snapshot is the legacy token
+form: it must still carry at least one valid-JSON rules body bound by
+`content_sha256`; the 16-hex form additionally requires `norm_json: null`
+and the `kb_json` hash binding above.
