@@ -63,6 +63,7 @@ re-parse with a diagnostic, never truncate-and-reuse. Manifest ids containing
 the substring `..` are rejected wholesale (traversal class); producer ids are
 numeric/file tokens that never contain it, so this is not a shape restriction
 on legitimate ids. A non-16-hex `rules_ver` snapshot is the legacy token
-form: it must still carry at least one valid-JSON rules body bound by
-`content_sha256`; the 16-hex form additionally requires `norm_json: null`
+form: it must still carry at least one non-empty JSON-object rules body bound by
+`content_sha256` (null/scalar/empty bodies are rejected, INV-03; a 16-char hex
+`rules_ver` must be lowercase, uppercase/mixed-case is rejected); the 16-hex form additionally requires `norm_json: null`
 and the `kb_json` hash binding above.

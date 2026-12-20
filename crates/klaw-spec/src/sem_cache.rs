@@ -474,8 +474,8 @@ impl RulesSnapshot {
         for body in [&self.norm_json, &self.kb_json].into_iter().flatten() {
             let v: Value = serde_json::from_str(body)
                 .map_err(|_| "rules snapshot body must be valid JSON".to_string())?;
-            if v.is_null() {
-                return Err("rules snapshot body must not be JSON null".into());
+            if !matches!(&v, Value::Object(o) if !o.is_empty()) {
+                return Err("rules snapshot body must be a non-empty JSON object".into());
             }
         }
         if self.rules_ver.len() == 16
@@ -985,7 +985,7 @@ mod tests {
             schema: RULES_SNAPSHOT_SCHEMA,
             rules_ver: "legacy-token".into(),
             content_sha256: String::new(),
-            norm_json: Some("{}".into()),
+            norm_json: Some("{\"k\":1}".into()),
             kb_json: None,
         };
         snap.content_sha256 = snap.computed_content_sha256();
@@ -993,6 +993,22 @@ mod tests {
         snap.rules_ver = ".".into();
         snap.content_sha256 = snap.computed_content_sha256();
         assert!(snap.validate().is_err(), "rules_ver '.' rejected");
+        // Uppercase/mixed-case 16-hex rules_ver must not evade the binding.
+        for ver in ["FE6ED648C598F094", "fe6ed648C598f094"] {
+            snap.rules_ver = ver.into();
+            snap.content_sha256 = snap.computed_content_sha256();
+            assert!(snap.validate().is_err(), "rules_ver {ver} rejected");
+        }
+        // Vacuous bodies (null/scalar/empty object/array) are not rules bodies.
+        snap.rules_ver = "legacy-token".into();
+        for body in ["null", "123", "\"x\"", "true", "[]", "{}"] {
+            snap.norm_json = Some(body.into());
+            snap.content_sha256 = snap.computed_content_sha256();
+            assert!(snap.validate().is_err(), "vacuous body {body} rejected");
+        }
+        snap.norm_json = Some("{\"k\":1}".into());
+        snap.content_sha256 = snap.computed_content_sha256();
+        snap.validate().unwrap();
     }
 
     #[test]
