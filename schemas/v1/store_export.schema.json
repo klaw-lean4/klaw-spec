@@ -368,11 +368,13 @@
           "type": "integer"
         },
         "total_units_count": {
+          "description": "Sentence-IR text units submitted to the store's de-duplicating unit pack, counted with duplicates (`total_units_submitted` in the producer). Zero is a legal shape even with positive laws/arts: a generation built without a unit pack submits no units, recorded as `total_units_count == unique_units_count == 0`.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
         },
         "unique_units_count": {
+          "description": "Distinct units actually stored after de-duplication. Bounded by `total_units_count`, and zero exactly when `total_units_count` is zero: any submitted unit stores at least one distinct unit.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"

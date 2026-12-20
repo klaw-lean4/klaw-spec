@@ -208,7 +208,15 @@ pub struct StoreReportMetrics {
     /// even if the only edge naming it is later dropped or de-duplicated,
     /// so `ext_sentinels_count > edges_count` is a legal shape.
     pub ext_sentinels_count: u64,
+    /// Sentence-IR text units submitted to the store's de-duplicating unit
+    /// pack, counted with duplicates (`total_units_submitted` in the
+    /// producer). Zero is a legal shape even with positive laws/arts: a
+    /// generation built without a unit pack submits no units, recorded as
+    /// `total_units_count == unique_units_count == 0`.
     pub total_units_count: u64,
+    /// Distinct units actually stored after de-duplication. Bounded by
+    /// `total_units_count`, and zero exactly when `total_units_count` is
+    /// zero: any submitted unit stores at least one distinct unit.
     pub unique_units_count: u64,
     pub norms_count: u64,
     pub conflicts_count: u64,
@@ -241,7 +249,11 @@ impl StoreReportMetrics {
         }
         // superseded is a manifest axis independent of graph laws_count;
         // only overflow safety is enforced here (see RFC-0003).
+        // Units axis (see field docs): unique <= total, and the zero
+        // shape is all-or-nothing — no pack means both counts are 0,
+        // while any submitted unit stores >= 1 distinct unit (INV-02/03).
         if self.unique_units_count > self.total_units_count
+            || (self.total_units_count == 0) != (self.unique_units_count == 0)
             || self.arts_count == 0
             || self
                 .active_laws_count
@@ -486,8 +498,17 @@ impl LeanEdgeInput {
         // contains spaces and `/`; it follows the `LeanLawInput.name`
         // display rule instead.
         if self.is_external {
-            if self.dst_law.trim().is_empty() || self.dst_law.chars().any(|c| c.is_control()) {
-                return Err("lean edge external dst_law must be a non-empty display name".into());
+            // Trim-stable like `cases_by_court` keys: the display name is
+            // a sentinel identity (`ext_sentinels_count` counts distinct
+            // names), so `" X "` beside `"X"` would double-count one
+            // unresolved target and fail to join (INV-02).
+            if self.dst_law.is_empty()
+                || self.dst_law != self.dst_law.trim()
+                || self.dst_law.chars().any(|c| c.is_control())
+            {
+                return Err(
+                    "lean edge external dst_law must be a trimmed non-empty display name".into(),
+                );
             }
         } else if !is_identifier_token(&self.dst_law) {
             return Err("lean edge dst_law must be a non-empty token".into());
@@ -526,6 +547,9 @@ impl LeanExportManifest {
     /// (`laws.jsonl` records, the sum of their `articles`, and the
     /// `edges`/`norms`/`conflicts` JSONL records) and require equality
     /// before trusting counts for reuse or inline decisions (INV-02/04).
+    /// Counts alone do not bind identity: `law_id` uniqueness across
+    /// `laws.jsonl` records is a separate obligation discharged by
+    /// `validate_companion_law_records`.
     pub fn validate_companion_counts(
         &self,
         laws: u64,
@@ -542,6 +566,38 @@ impl LeanExportManifest {
             || conflicts != self.conflicts_count
         {
             return Err("lean export counts must equal recounted companion records".into());
+        }
+        Ok(())
+    }
+
+    /// Binds the manifest to the actual `laws.jsonl` records: every record
+    /// validates, `law_id` is unique across the collection, the record
+    /// count equals `laws_count`, and the article sum equals `arts_count`.
+    /// Recount equality alone (`validate_companion_counts`) cannot see a
+    /// duplicated `law_id` record standing in for a missing law, so
+    /// consumers must discharge this uniqueness obligation (or an
+    /// equivalent collection check) before trusting the counts (INV-02).
+    pub fn validate_companion_law_records(&self, laws: &[LeanLawInput]) -> Result<(), String> {
+        self.validate()?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut arts = 0u64;
+        for law in laws {
+            law.validate()?;
+            if !seen.insert(law.law_id.as_str()) {
+                return Err(format!(
+                    "laws.jsonl law_id must be unique across records: {:?}",
+                    law.law_id
+                ));
+            }
+            arts = arts
+                .checked_add(law.articles.len() as u64)
+                .ok_or("laws.jsonl article sum overflow")?;
+        }
+        if laws.len() as u64 != self.laws_count || arts != self.arts_count {
+            return Err(
+                "lean export laws_count/arts_count must equal laws.jsonl records/article sum"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -1076,7 +1132,102 @@ mod tests {
             assert!(bad.validate().is_err(), "mst {mst:?} rejected");
         }
         let mut bad = law;
-        bad.articles.push(LeanArtInput { jo: 1, jo_br: 0, ord: 0 });
+        bad.articles.push(LeanArtInput {
+            jo: 1,
+            jo_br: 0,
+            ord: 0,
+        });
         assert!(bad.validate().is_err(), "duplicate article rejected");
+    }
+
+    #[test]
+    fn inv10_postmerge_residual_controls() {
+        // Units axis: total/unique zero shape is legal (no unit pack),
+        // but all-or-nothing; submitted units store >= 1 distinct unit.
+        let metrics: StoreReportMetrics = serde_json::from_value(json!({
+            "schema_id": REPORT_METRICS_SCHEMA_ID, "store_version": 1,
+            "snap_date": "2026-12-18", "source_manifest_sha256": "b".repeat(64),
+            "laws_count": 2, "active_laws_count": 2, "superseded_laws_count": 0,
+            "arts_count": 3, "edges_count": 0, "ext_sentinels_count": 0,
+            "total_units_count": 0, "unique_units_count": 0, "norms_count": 0,
+            "conflicts_count": 0, "cases_count": 0,
+            "laws_by_kind": {"law": 2}, "edges_by_kind": {},
+            "norms_by_modality": {}, "conflicts_by_grade": {},
+            "conflicts_by_kind": {}, "cases_by_court": {}}))
+        .unwrap();
+        metrics.validate().unwrap();
+        let mut bad = metrics.clone();
+        bad.total_units_count = 5;
+        assert!(bad.validate().is_err(), "total>0 with unique=0 rejected");
+        let mut ok = metrics;
+        ok.total_units_count = 5;
+        ok.unique_units_count = 3;
+        ok.validate().unwrap();
+
+        // External dst_law must be trim-stable (sentinel identity).
+        let ext = LeanEdgeInput {
+            src_law: "000001".into(),
+            src_art_jo: 0,
+            dst_law: "sample law".into(),
+            dst_art_jo: 0,
+            kind: "cite".into(),
+            is_external: true,
+        };
+        ext.validate().unwrap();
+        for name in [" sample law", "sample law ", " sample law "] {
+            let mut bad = ext.clone();
+            bad.dst_law = name.into();
+            assert!(
+                bad.validate().is_err(),
+                "untrimmed dst_law {name:?} rejected"
+            );
+        }
+
+        // law_id uniqueness across laws.jsonl records: a duplicated
+        // record standing in for a missing law passes recount equality
+        // but must fail the collection check.
+        let law = |id: &str, arts: u16| LeanLawInput {
+            law_id: id.into(),
+            bare_id: id.into(),
+            kind: "law".into(),
+            name: "sample law".into(),
+            mst: "law:1001".into(),
+            effective: "20260101".into(),
+            promulgated: String::new(),
+            sha256: "c".repeat(64),
+            articles: (0..arts)
+                .map(|ord| LeanArtInput {
+                    jo: 1,
+                    jo_br: 0,
+                    ord,
+                })
+                .collect(),
+        };
+        let lean = LeanExportManifest {
+            schema_id: LEAN_EXPORT_SCHEMA_ID.into(),
+            store_version: 1,
+            snap_date: "2026-12-18".into(),
+            source_manifest_sha256: "b".repeat(64),
+            ingest_fingerprint: None,
+            laws_count: 2,
+            arts_count: 3,
+            edges_count: 1,
+            norms_count: 1,
+            conflicts_count: 1,
+            inline_lean_conflicts_count: 1,
+            files: files(LEAN_EXPORT_FILES),
+        };
+        let laws = vec![law("000001", 2), law("000002", 1)];
+        lean.validate_companion_law_records(&laws).unwrap();
+        let dup = vec![law("000001", 2), law("000001", 1)];
+        lean.validate_companion_counts(2, 3, 1, 1, 1).unwrap();
+        assert!(
+            lean.validate_companion_law_records(&dup).is_err(),
+            "duplicate law_id rejected despite recount equality"
+        );
+        assert!(
+            lean.validate_companion_law_records(&laws[..1]).is_err(),
+            "missing law record rejected"
+        );
     }
 }

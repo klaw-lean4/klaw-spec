@@ -48,7 +48,11 @@
   `ext_sentinels_count`는 스토어 그래프의 서로 다른 미해결 외부 인용 대상
   (표시명) 수이며 `edges_count`로 bound하지 않는다: 센티넬은 외부 참조를 본
   시점에 기록돼, 그 이름을 담은 유일한 간선이 이후 탈락·중복 제거돼도 남을
-  수 있다.
+  수 있다. 단위는 중복 제거 유닛 팩에 제출되는 문장 IR 텍스트 유닛이며
+  `total_units_count`는 중복 포함 제출 수, `unique_units_count`는 저장된
+  서로 다른 유닛 수다. 유닛 팩 없이 만든 세대는 laws/arts가 양수여도 둘 다
+  `0`인 형상이 정당하고, 제출된 유닛이 있으면 서로 다른 유닛이 최소 1개
+  저장되므로 `(total == 0) == (unique == 0)`과 `unique <= total`을 강제한다.
   빈 스토어·빈 `files`는 거부한다(`INV-03`). `snap_date`는 달력 유효
   `YYYY-MM-DD`만 허용한다.
 
@@ -74,7 +78,7 @@
   `A|B|C|M|Abstained`만 허용한다(단 `cases_by_court`는 위 표시명 예외).
 
 - edges/norms/conflicts/cases 0건은 빈 슬라이스에서 정당하다(계약 문서와
-  동일 열거). laws/arts는 양수 강제. 가변 JSONL 동반 파일
+  동일 열거, 유닛 쌍의 all-or-nothing 0 포함). laws/arts는 양수 강제. 가변 JSONL 동반 파일
   (findings/edges/norms/conflicts)은 빈 슬라이스에서 0바이트 +
   빈 파일 SHA-256(`EMPTY_FILE_SHA256`)으로 기록하며, `(bytes == 0) ==
   (sha256 == EMPTY_FILE_SHA256)` 동치는 양방향이고 Lean export에서는
@@ -83,7 +87,12 @@
   `bytes > 0` 필수다. 내부 엣지 엔드포인트 식별자는 법령 식별자와 같은 토큰
   형상(단독 `.`·`..` 차단)을 쓰지만, `is_external` 간선의 `dst_law`는 미해결
   피인용 법령의 표시명이라 공백·`/`를 허용하는 표시명 규칙(비어 있지 않음 +
-  제어문자 없음)을 따른다. `src_art_jo`/`dst_art_jo`는 조문 번호이거나
+  제어문자 없음)을 따르되, 센티넬 정체성이므로 `cases_by_court` 키처럼
+  앞뒤 공백 없는 trim 안정 형상이어야 한다(`" X "`와 `"X"`의 이중 계수
+  방지). `law_id`는 `laws.jsonl` 레코드 전체에서 유일해야 한다: 재계수
+  동치만으로는 누락 법령을 대신한 중복 레코드를 볼 수 없으므로 소비자는
+  `validate_companion_law_records`(레코드별 검증·`law_id` 유일성·레코드
+  수/조문 합 귀속)로 컬렉션 의무를 이행한 뒤에만 카운트를 신뢰한다. `src_art_jo`/`dst_art_jo`는 조문 번호이거나
   비조문 엔드포인트(법령 전체 인용, 부칙·별표·전문 출처)를 뜻하는 `0`이며
   `0`은 정당한 생산자 값이다. `LeanLawInput.mst`는 일련번호 기반 식별자라
   표시 필드가 아닌 토큰 검사를 받고, `articles`의 `(jo, jo_br, ord)` 중복은

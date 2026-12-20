@@ -126,18 +126,43 @@ fn has_forbidden_token_chars(s: &str) -> bool {
     s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// Maximum byte length of a safe file-name token. Path components are
+/// capped at 255 bytes on the consumer filesystems; the longest derived
+/// name is `sem/_rules_snap_<rules_ver>.json` (17 bytes of affixes), so a
+/// 238-byte token keeps every derived name within the component limit.
+pub const MAX_SAFE_FILE_NAME_TOKEN_BYTES: usize = 238;
+
 /// Safe file-name token: usable verbatim as one path component on every
-/// consumer platform. Rejects empty, `.`, any `..`, whitespace/control, and
-/// the path/reserved characters `/ \ : * ? " < > |`.
+/// consumer platform. Rejects empty, `.`, any `..`, a leading or trailing
+/// `.` (hidden-file / Windows trailing-dot stripping), whitespace/control,
+/// the path/reserved characters `/ \ : * ? " < > |`, Windows reserved
+/// device stems (`CON`/`PRN`/`AUX`/`NUL`/`COM1`-`COM9`/`LPT1`-`LPT9`/
+/// `CONIN$`/`CONOUT$`, case-insensitive, with or without an extension),
+/// and tokens longer than `MAX_SAFE_FILE_NAME_TOKEN_BYTES`.
 fn is_safe_file_name_token(s: &str) -> bool {
-    !s.is_empty()
-        && s != "."
-        && !s.contains("..")
-        && !s.chars().any(|c| {
+    if s.is_empty()
+        || s.len() > MAX_SAFE_FILE_NAME_TOKEN_BYTES
+        || s.starts_with('.')
+        || s.ends_with('.')
+        || s.contains("..")
+        || s.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
                 || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
+    {
+        return false;
+    }
+    // Windows reserves the stem (up to the first `.`) regardless of any
+    // extension, so `CON` and `con.jsonl` are both device names there.
+    let stem = s.split('.').next().unwrap_or(s);
+    let upper = stem.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !(upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && matches!(upper.as_bytes()[3], b'1'..=b'9'))
 }
 
 impl SemMetaHeader {
@@ -461,6 +486,94 @@ pub struct RulesSnapshot {
     pub kb_json: Option<String>,
 }
 
+/// Parses a rules-snapshot body rejecting duplicate JSON object keys at
+/// every object level (INV-01/05). Plain `serde_json::from_str::<Value>`
+/// is last-wins, so `{"k":1,"k":2}` would pass validation while consumers
+/// with first-wins parsers derive different rules from the same snapshot;
+/// the raw body string is available here, so `validate()` discharges the
+/// duplicate-key obligation itself instead of delegating it.
+fn parse_rules_body_strict(body: &str) -> Result<Value, String> {
+    struct StrictValue(Value);
+
+    impl<'de> serde::Deserialize<'de> for StrictValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = StrictValue;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::Bool(v)))
+                }
+                fn visit_i64<E>(self, v: i64) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::Number(v.into())))
+                }
+                fn visit_u64<E>(self, v: u64) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::Number(v.into())))
+                }
+                fn visit_f64<E>(self, v: f64) -> Result<StrictValue, E>
+                where
+                    E: serde::de::Error,
+                {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| StrictValue(Value::Number(n)))
+                        .ok_or_else(|| E::custom("non-finite JSON number"))
+                }
+                fn visit_str<E>(self, v: &str) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::String(v.to_owned())))
+                }
+                fn visit_string<E>(self, v: String) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::String(v)))
+                }
+                fn visit_none<E>(self) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::Null))
+                }
+                fn visit_unit<E>(self) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::Null))
+                }
+                fn visit_seq<A>(self, mut seq: A) -> Result<StrictValue, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                    while let Some(StrictValue(item)) = seq.next_element::<StrictValue>()? {
+                        items.push(item);
+                    }
+                    Ok(StrictValue(Value::Array(items)))
+                }
+                fn visit_map<A>(self, mut map: A) -> Result<StrictValue, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut object = serde_json::Map::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if object.contains_key(&key) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON object key: {key:?}"
+                            )));
+                        }
+                        let StrictValue(value) = map.next_value::<StrictValue>()?;
+                        object.insert(key, value);
+                    }
+                    Ok(StrictValue(Value::Object(object)))
+                }
+            }
+            deserializer.deserialize_any(Visitor)
+        }
+    }
+
+    let StrictValue(value) = serde_json::from_str::<StrictValue>(body).map_err(|e| {
+        format!("rules snapshot body must be valid JSON without duplicate keys: {e}")
+    })?;
+    Ok(value)
+}
+
 impl RulesSnapshot {
     pub fn computed_content_sha256(&self) -> String {
         let mut h = Sha256::new();
@@ -482,7 +595,9 @@ impl RulesSnapshot {
 
     pub fn validate(&self) -> Result<(), String> {
         if self.schema != RULES_SNAPSHOT_SCHEMA {
-            return Err(format!("rules snapshot schema must be {RULES_SNAPSHOT_SCHEMA}"));
+            return Err(format!(
+                "rules snapshot schema must be {RULES_SNAPSHOT_SCHEMA}"
+            ));
         }
         if !is_safe_file_name_token(&self.rules_ver) {
             return Err("rules snapshot rules_ver must be a safe file-name token".into());
@@ -491,8 +606,9 @@ impl RulesSnapshot {
             return Err("rules snapshot must carry at least one rules body".into());
         }
         for body in [&self.norm_json, &self.kb_json].into_iter().flatten() {
-            let v: Value = serde_json::from_str(body)
-                .map_err(|_| "rules snapshot body must be valid JSON".to_string())?;
+            // Strict parse: duplicate keys at any object level are
+            // rejected here, never collapsed last-wins (INV-01/05).
+            let v = parse_rules_body_strict(body)?;
             if !matches!(&v, Value::Object(o) if !o.is_empty()) {
                 return Err("rules snapshot body must be a non-empty JSON object".into());
             }
@@ -1090,6 +1206,100 @@ mod tests {
             byte_len: 1,
         }];
         compute_shards_merkle_footer(&e).unwrap();
+    }
+
+    #[test]
+    fn inv10_postmerge_residual_controls() {
+        // Duplicate keys in a snapshot body are rejected by validate()
+        // itself (top level, nested, in arrays, and escape-aliased), even
+        // with content_sha256 recomputed; the non-duplicate body passes.
+        let mut snap = RulesSnapshot {
+            schema: RULES_SNAPSHOT_SCHEMA,
+            rules_ver: "legacy-token".into(),
+            content_sha256: String::new(),
+            norm_json: Some("{\"k\":1,\"a\":{\"x\":1,\"y\":2}}".into()),
+            kb_json: None,
+        };
+        snap.content_sha256 = snap.computed_content_sha256();
+        snap.validate().unwrap();
+        for body in [
+            "{\"k\":1,\"k\":2}",
+            "{\"a\":{\"x\":1,\"x\":2}}",
+            "{\"a\":[{\"x\":1,\"x\":2}]}",
+            "{\"k\":1,\"\\u006b\":2}",
+        ] {
+            snap.norm_json = Some(body.into());
+            snap.content_sha256 = snap.computed_content_sha256();
+            assert!(
+                snap.validate().is_err(),
+                "duplicate-key body {body} rejected"
+            );
+        }
+        // Deeply nested bodies error out, never stack-overflow.
+        snap.norm_json = Some(format!(
+            "{{\"a\":{}}}",
+            "[".repeat(500) + &"]".repeat(500)
+        ));
+        snap.content_sha256 = snap.computed_content_sha256();
+        assert!(snap.validate().is_err(), "deep nesting rejected");
+        // kb_json is held to the same strict parse.
+        snap.norm_json = None;
+        snap.kb_json = Some("{\"k\":1,\"k\":2}".into());
+        snap.content_sha256 = snap.computed_content_sha256();
+        assert!(snap.validate().is_err(), "duplicate-key kb_json rejected");
+
+        // Safe file-name tokens: Windows reserved stems (any case, with
+        // extension), leading/trailing dots, and over-length tokens are
+        // rejected; ordinary ids and the length boundary pass.
+        let entry = |id: String| {
+            vec![SemManifestEntry {
+                law_id: id,
+                sem_sha256: "a".repeat(64),
+                rows: 1,
+                byte_len: 1,
+            }]
+        };
+        for id in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "lpt9",
+            "con.jsonl",
+            "COM1.txt",
+            "a.",
+            ".hidden",
+            ".a",
+        ] {
+            assert!(
+                compute_sem_merkle_footer(&entry(id.into())).is_err(),
+                "law_id {id:?} rejected"
+            );
+        }
+        assert!(compute_sem_merkle_footer(&entry("a".repeat(300))).is_err());
+        assert!(
+            compute_sem_merkle_footer(&entry("a".repeat(MAX_SAFE_FILE_NAME_TOKEN_BYTES + 1)))
+                .is_err()
+        );
+        compute_sem_merkle_footer(&entry("a".repeat(MAX_SAFE_FILE_NAME_TOKEN_BYTES))).unwrap();
+        compute_sem_merkle_footer(&entry("console".into())).unwrap();
+        compute_sem_merkle_footer(&entry("com10".into())).unwrap();
+        // rules_ver and shard_file share the same token rule.
+        snap.kb_json = None;
+        snap.norm_json = Some("{\"k\":1}".into());
+        snap.rules_ver = "CON".into();
+        snap.content_sha256 = snap.computed_content_sha256();
+        assert!(snap.validate().is_err(), "reserved rules_ver rejected");
+        let shard = vec![ShardManifestEntry {
+            shard_file: "norm-CON.jsonl".into(),
+            sha256: "a".repeat(64),
+            rows: 1,
+            byte_len: 1,
+        }];
+        // Stem is `norm-CON`, not a reserved device name: still legal.
+        compute_shards_merkle_footer(&shard).unwrap();
     }
 
     #[test]
