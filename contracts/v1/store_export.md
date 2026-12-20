@@ -17,9 +17,19 @@ bundles from a re-ingested generation with the same
 canonical calendar `YYYY-MM-DD` (digits only, year > 0).
 
 Bundle manifests must list **exactly** the required companion file set with
-`(bytes, sha256)` digests, `bytes > 0`; extra entries, marker self-references
+`(bytes, sha256)` digests; extra entries, marker self-references
 (`bundle_manifest.json` / `lean_export_manifest.json` inside `files`), and
-path-like names are rejected. Consumers verify every file digest before use.
+path-like names are rejected. The always-nonempty companions
+(`metrics.json`, `report.md`, `laws.jsonl`, `KLawStoreExport.lean`) require
+`bytes > 0`. The variable JSONL companions (`findings.jsonl`, `edges.jsonl`,
+`norms.jsonl`, `conflicts.jsonl`) may be legitimately zero bytes for an empty
+slice, recorded as `bytes == 0` with the empty-file SHA-256
+(`EMPTY_FILE_SHA256`); the equivalence `(bytes == 0) == (sha256 ==
+EMPTY_FILE_SHA256)` is bidirectional for every companion, and for the Lean
+export `(bytes == 0) == (count == 0)` also holds per file against
+`edges_count`/`norms_count`/`conflicts_count` (`findings.jsonl` has no count
+field, so only the digest equivalence applies). Consumers verify every file
+digest before use.
 Report and Lean bundles use distinct markers and must not overwrite each other.
 
 Count relations enforced where they hold by construction:
@@ -28,13 +38,17 @@ Count relations enforced where they hold by construction:
 `inline_lean_conflicts_count == min(conflicts_count, 512)`.
 `superseded_laws_count` is a manifest-axis count separate from the graph
 `laws_count` and is deliberately not bounded by it; zero
-`edges_count`/`norms_count`/`conflicts_count` are legal shapes (a store may
-have none), so they are not rejected.
+`edges_count`/`norms_count`/`conflicts_count`/`cases_count` are legal shapes
+(a store may have none), so they are not rejected — the same enumeration as
+RFC-0003.
 
-`LeanLawInput` identifier fields (`law_id`/`bare_id`/`kind`, edge endpoints)
-are non-empty tokens without `/`, `\`, whitespace, or control characters;
-display fields (`name`/`mst`) are non-empty and control-free. `effective` is a
+`LeanLawInput` identifier fields (`law_id`/`bare_id`/`kind`) and
+`LeanEdgeInput` endpoints/`kind` share one identifier-token shape: non-empty,
+no `/`, `\`, whitespace, control characters, `.` alone, or `..` anywhere.
+Display fields (`name`/`mst`) are non-empty and control-free. `effective` is a
 calendar `YYYYMMDD` date, `promulgated` is empty or a calendar `YYYYMMDD`
-date, and `articles` must not be empty with every `jo > 0`.
+date, `articles` must not be empty with every `jo > 0`, and edge
+`src_art_jo`/`dst_art_jo` must likewise be `> 0` (0 is not an external
+sentinel in this contract).
 
 Consumers must reject duplicate JSON object keys when parsing these artifacts (no last-wins).

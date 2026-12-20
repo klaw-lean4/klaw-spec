@@ -22,7 +22,8 @@ pub use snapshot::{CorpusKind, SnapshotManifest};
 pub use store_abi::{SectionDigest, StoreManifestHeader};
 pub use store_export::{
     ExportFileDigest, LeanArtInput, LeanEdgeInput, LeanExportManifest, LeanLawInput,
-    ReportBundleManifest, StoreExportContractRecord, StoreReportMetrics,
+    ReportBundleManifest, StoreExportContractRecord, StoreReportMetrics, EMPTYABLE_EXPORT_FILES,
+    EMPTY_FILE_SHA256,
 };
 pub use verification::{
     AmbiguityKind, CitationEdge, ConflictCertificate, DelegationEdge, DelegationTargetKind,

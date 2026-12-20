@@ -13,6 +13,22 @@ pub const LEAN_EXPORT_SCHEMA_ID: &str = "klaw.store.v1.lean_export";
 /// Maximum conflicts inlined into the Lean export module.
 pub const MAX_INLINE_LEAN_CONFLICTS: u64 = 512;
 
+/// SHA-256 of a zero-byte file. A legitimately empty variable JSONL companion
+/// (`findings`/`edges`/`norms`/`conflicts`) is recorded as `bytes == 0` with
+/// exactly this digest; the equivalence is bidirectional.
+pub const EMPTY_FILE_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Companion files that may legitimately be zero bytes (empty slice). Every
+/// other required companion (`metrics.json`, `report.md`, `laws.jsonl`,
+/// `KLawStoreExport.lean`) is always non-empty.
+pub const EMPTYABLE_EXPORT_FILES: &[&str] = &[
+    "findings.jsonl",
+    "edges.jsonl",
+    "norms.jsonl",
+    "conflicts.jsonl",
+];
+
 /// Required companion files of a report bundle (besides `bundle_manifest.json`).
 pub const REPORT_BUNDLE_FILES: &[&str] = &["metrics.json", "findings.jsonl", "report.md"];
 /// Required companion files of a Lean export (besides `lean_export_manifest.json`).
@@ -89,9 +105,14 @@ fn validate_envelope(
     Ok(())
 }
 
+/// Validates the exact companion set. `emptyable_counts` binds each
+/// emptyable JSONL file to its record count when the manifest carries one
+/// (`(bytes == 0) == (count == 0)`); `findings.jsonl` has no count field, so
+/// only the `bytes == 0` <=> empty-digest equivalence applies there.
 fn validate_files(
     files: &BTreeMap<String, ExportFileDigest>,
     required: &[&str],
+    emptyable_counts: &[(&str, u64)],
 ) -> Result<(), String> {
     if files.is_empty() {
         return Err("export files must not be empty (INV-03)".into());
@@ -121,11 +142,28 @@ fn validate_files(
         {
             return Err(format!("invalid export file name: {name:?}"));
         }
-        if digest.bytes == 0 {
+        if !is_lower_hex64(&digest.sha256) {
+            return Err(format!(
+                "export file {name} sha256 must be 64 lowercase hex"
+            ));
+        }
+        // Zero-byte equivalence (INV-02/03): an empty file must carry the
+        // empty digest and vice versa, and only emptyable JSONL companions
+        // may be empty at all.
+        if (digest.bytes == 0) != (digest.sha256 == EMPTY_FILE_SHA256) {
+            return Err(format!(
+                "export file {name} bytes/sha256 empty-file mismatch"
+            ));
+        }
+        if digest.bytes == 0 && !EMPTYABLE_EXPORT_FILES.contains(&name.as_str()) {
             return Err(format!("export file {name} bytes must be > 0"));
         }
-        if !is_lower_hex64(&digest.sha256) {
-            return Err(format!("export file {name} sha256 must be 64 lowercase hex"));
+        if let Some((_, count)) = emptyable_counts.iter().find(|(n, _)| n == name) {
+            if (digest.bytes == 0) != (*count == 0) {
+                return Err(format!(
+                    "export file {name} emptiness must match its count {count}"
+                ));
+            }
         }
     }
     Ok(())
@@ -251,7 +289,7 @@ impl ReportBundleManifest {
             &self.source_manifest_sha256,
             &self.ingest_fingerprint,
         )?;
-        validate_files(&self.files, REPORT_BUNDLE_FILES)
+        validate_files(&self.files, REPORT_BUNDLE_FILES, &[])
     }
 }
 
@@ -279,6 +317,17 @@ pub struct LeanLawInput {
     pub articles: Vec<LeanArtInput>,
 }
 
+/// Identifier-token shape shared by law and edge endpoints: non-empty, no
+/// `/`, `\`, whitespace, control characters, `.` alone, or `..` anywhere.
+fn is_identifier_token(v: &str) -> bool {
+    !v.trim().is_empty()
+        && v != "."
+        && !v.contains("..")
+        && !v.contains('/')
+        && !v.contains('\\')
+        && !v.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 impl LeanLawInput {
     pub fn validate(&self) -> Result<(), String> {
         // Identifier fields are path/preimage tokens; display fields (`name`,
@@ -289,12 +338,7 @@ impl LeanLawInput {
             ("bare_id", &self.bare_id),
             ("kind", &self.kind),
         ] {
-            if value.trim().is_empty()
-                || value.contains("..")
-                || value.contains('/')
-                || value.contains('\\')
-                || value.chars().any(|c| c.is_control() || c.is_whitespace())
-            {
+            if !is_identifier_token(value) {
                 return Err(format!("lean law {field} must be a non-empty token"));
             }
         }
@@ -343,6 +387,23 @@ pub struct LeanEdgeInput {
     pub is_external: bool,
 }
 
+impl LeanEdgeInput {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_identifier_token(&self.src_law)
+            || !is_identifier_token(&self.dst_law)
+            || !is_identifier_token(&self.kind)
+        {
+            return Err("lean edge src_law/dst_law/kind must be non-empty tokens".into());
+        }
+        // Article numbers start at 1 (same shape as `LeanLawInput` articles);
+        // 0 is not an external sentinel in this contract.
+        if self.src_art_jo == 0 || self.dst_art_jo == 0 {
+            return Err("lean edge src_art_jo/dst_art_jo must be > 0 (INV-02)".into());
+        }
+        Ok(())
+    }
+}
+
 /// `lean_export_manifest.json` (`klaw.store.v1.lean_export`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -378,7 +439,15 @@ impl LeanExportManifest {
         if self.inline_lean_conflicts_count != self.conflicts_count.min(MAX_INLINE_LEAN_CONFLICTS) {
             return Err("inline_lean_conflicts_count must equal min(conflicts_count, 512)".into());
         }
-        validate_files(&self.files, LEAN_EXPORT_FILES)
+        validate_files(
+            &self.files,
+            LEAN_EXPORT_FILES,
+            &[
+                ("edges.jsonl", self.edges_count),
+                ("norms.jsonl", self.norms_count),
+                ("conflicts.jsonl", self.conflicts_count),
+            ],
+        )
     }
 }
 
@@ -401,19 +470,7 @@ impl StoreExportContractRecord {
             Self::ReportBundle { manifest } => manifest.validate(),
             Self::LeanExport { manifest } => manifest.validate(),
             Self::LeanLaw { law } => law.validate(),
-            Self::LeanEdge { edge } => {
-                let bad_token = |v: &str| {
-                    v.trim().is_empty()
-                        || v.contains('/')
-                        || v.contains('\\')
-                        || v.chars().any(|c| c.is_control() || c.is_whitespace())
-                };
-                if bad_token(&edge.src_law) || bad_token(&edge.dst_law) || bad_token(&edge.kind) {
-                    Err("lean edge src_law/dst_law/kind must be non-empty tokens".into())
-                } else {
-                    Ok(())
-                }
-            }
+            Self::LeanEdge { edge } => edge.validate(),
         }
     }
 }
@@ -429,10 +486,7 @@ mod tests {
             .map(|n| {
                 (
                     n.to_string(),
-                    ExportFileDigest {
-                        bytes: 10,
-                        sha256: "a".repeat(64),
-                    },
+                    ExportFileDigest { bytes: 10, sha256: "a".repeat(64) },
                 )
             })
             .collect()
@@ -521,14 +575,20 @@ mod tests {
         assert!(bundle.validate().is_err(), "marker self-reference rejected");
         bundle.files.remove("bundle_manifest.json");
         bundle.files.get_mut("metrics.json").unwrap().bytes = 0;
-        assert!(bundle.validate().is_err(), "zero-byte required file rejected");
+        assert!(
+            bundle.validate().is_err(),
+            "zero-byte required file rejected"
+        );
 
         // Positive control, then each uniform-envelope rejection in isolation.
         bundle.files.get_mut("metrics.json").unwrap().bytes = 10;
         bundle.validate().unwrap();
         let mut bad = bundle.clone();
         bad.ingest_fingerprint = Some("xyz".into());
-        assert!(bad.validate().is_err(), "bundle fingerprint 64-hex enforced");
+        assert!(
+            bad.validate().is_err(),
+            "bundle fingerprint 64-hex enforced"
+        );
         let mut bad = bundle.clone();
         bad.snap_date = "2026-+1-01".into();
         assert!(bad.validate().is_err(), "non-canonical snap_date rejected");
@@ -580,7 +640,10 @@ mod tests {
         assert!(bad.validate().is_err(), "unique > total rejected");
         let mut bad = metrics;
         bad.ingest_fingerprint = Some("not-hex".into());
-        assert!(bad.validate().is_err(), "metrics fingerprint 64-hex enforced");
+        assert!(
+            bad.validate().is_err(),
+            "metrics fingerprint 64-hex enforced"
+        );
 
         // LeanLawInput envelope tightening (INV-03/06).
         let law = LeanLawInput {
@@ -592,7 +655,11 @@ mod tests {
             effective: "20260101".into(),
             promulgated: String::new(),
             sha256: "c".repeat(64),
-            articles: vec![LeanArtInput { jo: 1, jo_br: 0, ord: 0 }],
+            articles: vec![LeanArtInput {
+                jo: 1,
+                jo_br: 0,
+                ord: 0,
+            }],
         };
         law.validate().unwrap();
         for mutate in [
@@ -611,6 +678,128 @@ mod tests {
             let mut bad = law.clone();
             mutate(&mut bad);
             assert!(bad.validate().is_err(), "lean law negative control");
+        }
+    }
+
+    #[test]
+    fn inv10_empty_jsonl_and_edge_shape_controls() {
+        let empty = || ExportFileDigest {
+            bytes: 0,
+            sha256: EMPTY_FILE_SHA256.into(),
+        };
+        // Positive: zero edges/norms/conflicts with 0-byte JSONL companions.
+        let mut lean_files = files(LEAN_EXPORT_FILES);
+        for n in ["edges.jsonl", "norms.jsonl", "conflicts.jsonl"] {
+            lean_files.insert(n.into(), empty());
+        }
+        let lean = LeanExportManifest {
+            schema_id: LEAN_EXPORT_SCHEMA_ID.into(),
+            store_version: 1,
+            snap_date: "2026-12-18".into(),
+            source_manifest_sha256: "b".repeat(64),
+            ingest_fingerprint: None,
+            laws_count: 2,
+            arts_count: 3,
+            edges_count: 0,
+            norms_count: 0,
+            conflicts_count: 0,
+            inline_lean_conflicts_count: 0,
+            files: lean_files,
+        };
+        lean.validate().unwrap();
+        // Negative: count/emptiness disagreement in both directions.
+        let mut bad = lean.clone();
+        bad.edges_count = 1;
+        assert!(
+            bad.validate().is_err(),
+            "count>0 with 0-byte edges rejected"
+        );
+        let mut bad = lean.clone();
+        bad.files.insert(
+            "edges.jsonl".into(),
+            ExportFileDigest {
+                bytes: 10,
+                sha256: "a".repeat(64),
+            },
+        );
+        assert!(
+            bad.validate().is_err(),
+            "count=0 with non-empty edges rejected"
+        );
+        // Negative: bytes/digest empty equivalence broken either way, and
+        // always-nonempty companions may not be 0 bytes.
+        let mut bad = lean.clone();
+        bad.files.insert(
+            "edges.jsonl".into(),
+            ExportFileDigest {
+                bytes: 0,
+                sha256: "a".repeat(64),
+            },
+        );
+        assert!(
+            bad.validate().is_err(),
+            "0 bytes with non-empty digest rejected"
+        );
+        let mut bad = lean.clone();
+        bad.files.insert(
+            "laws.jsonl".into(),
+            ExportFileDigest {
+                bytes: 10,
+                sha256: EMPTY_FILE_SHA256.into(),
+            },
+        );
+        assert!(
+            bad.validate().is_err(),
+            "non-zero bytes with empty digest rejected"
+        );
+        let mut bad = lean.clone();
+        bad.files.insert("laws.jsonl".into(), empty());
+        assert!(bad.validate().is_err(), "0-byte laws.jsonl rejected");
+        let mut bad = lean;
+        bad.files.insert("KLawStoreExport.lean".into(), empty());
+        assert!(bad.validate().is_err(), "0-byte Lean module rejected");
+
+        // Report bundle: 0-byte findings is legal, 0-byte metrics/report not.
+        let mut bundle_files = files(REPORT_BUNDLE_FILES);
+        bundle_files.insert("findings.jsonl".into(), empty());
+        let bundle = ReportBundleManifest {
+            schema_id: REPORT_BUNDLE_SCHEMA_ID.into(),
+            store_version: 1,
+            snap_date: "2026-12-18".into(),
+            source_manifest_sha256: "b".repeat(64),
+            ingest_fingerprint: None,
+            files: bundle_files,
+        };
+        bundle.validate().unwrap();
+        for n in ["metrics.json", "report.md"] {
+            let mut bad = bundle.clone();
+            bad.files.insert(n.into(), empty());
+            assert!(bad.validate().is_err(), "0-byte {n} rejected");
+        }
+
+        // Edge shape: positive control, then jo=0 / dot-token negatives.
+        let edge = LeanEdgeInput {
+            src_law: "000001".into(),
+            src_art_jo: 1,
+            dst_law: "000002".into(),
+            dst_art_jo: 2,
+            kind: "cite".into(),
+            is_external: false,
+        };
+        edge.validate().unwrap();
+        StoreExportContractRecord::LeanEdge { edge: edge.clone() }
+            .validate()
+            .unwrap();
+        for mutate in [
+            |e: &mut LeanEdgeInput| e.src_art_jo = 0,
+            |e: &mut LeanEdgeInput| e.dst_art_jo = 0,
+            |e: &mut LeanEdgeInput| e.src_law = "..".into(),
+            |e: &mut LeanEdgeInput| e.dst_law = ".".into(),
+            |e: &mut LeanEdgeInput| e.kind = "a/b".into(),
+        ] {
+            let mut bad = edge.clone();
+            mutate(&mut bad);
+            assert!(bad.validate().is_err(), "lean edge negative control");
         }
     }
 }

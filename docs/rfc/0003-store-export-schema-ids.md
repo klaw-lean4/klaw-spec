@@ -53,4 +53,12 @@
 
 - JSON 객체 중복 키는 last-wins로 접지 말고 파싱 단계에서 거부한다.
 
-- edges/norms/conflicts/cases 0건은 빈 슬라이스에서 정당하다. laws/arts는 양수 강제.
+- edges/norms/conflicts/cases 0건은 빈 슬라이스에서 정당하다(계약 문서와
+  동일 열거). laws/arts는 양수 강제. 가변 JSONL 동반 파일
+  (findings/edges/norms/conflicts)은 빈 슬라이스에서 0바이트 +
+  빈 파일 SHA-256(`EMPTY_FILE_SHA256`)으로 기록하며, `(bytes == 0) ==
+  (sha256 == EMPTY_FILE_SHA256)` 동치는 양방향이고 Lean export에서는
+  파일별 `(bytes == 0) == (count == 0)`도 강제한다. 항상 비어 있지 않은
+  동반 파일(metrics.json·report.md·laws.jsonl·KLawStoreExport.lean)은
+  `bytes > 0` 필수다. 엣지 엔드포인트 식별자는 법령 식별자와 같은 토큰
+  형상(단독 `.`·`..` 차단)을 쓰고 `src_art_jo`/`dst_art_jo > 0`이다.
