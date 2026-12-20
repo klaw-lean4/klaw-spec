@@ -1,0 +1,429 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Canonical `schema_id` constants for `klaw-store` export artifacts (RFC-0003).
+/// The existing `klaw.store.v1.*` identifiers are adopted as-is; unregistered or
+/// older identifiers must be rejected with an explicit version error, never
+/// silently misread.
+pub const REPORT_METRICS_SCHEMA_ID: &str = "klaw.store.v1.report_metrics";
+pub const REPORT_BUNDLE_SCHEMA_ID: &str = "klaw.store.v1.report_bundle";
+pub const LEAN_EXPORT_SCHEMA_ID: &str = "klaw.store.v1.lean_export";
+
+/// Maximum conflicts inlined into the Lean export module.
+pub const MAX_INLINE_LEAN_CONFLICTS: u64 = 512;
+
+/// Required companion files of a report bundle (besides `bundle_manifest.json`).
+pub const REPORT_BUNDLE_FILES: &[&str] = &["metrics.json", "findings.jsonl", "report.md"];
+/// Required companion files of a Lean export (besides `lean_export_manifest.json`).
+pub const LEAN_EXPORT_FILES: &[&str] = &[
+    "laws.jsonl",
+    "edges.jsonl",
+    "norms.jsonl",
+    "conflicts.jsonl",
+    "KLawStoreExport.lean",
+];
+
+fn is_lower_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_snap_date(s: &str) -> Result<(), String> {
+    let bad = || format!("invalid snap_date (want YYYY-MM-DD): {s:?}");
+    let (y, rest) = s.split_once('-').ok_or_else(bad)?;
+    let (m, d) = rest.split_once('-').ok_or_else(bad)?;
+    if y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return Err(bad());
+    }
+    let (y, m, d): (u32, u32, u32) = (
+        y.parse().map_err(|_| bad())?,
+        m.parse().map_err(|_| bad())?,
+        d.parse().map_err(|_| bad())?,
+    );
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(bad()),
+    };
+    if d == 0 || d > dim {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn validate_envelope(
+    schema_id: &str,
+    want: &str,
+    store_version: u64,
+    snap_date: &str,
+    source_manifest_sha256: &str,
+) -> Result<(), String> {
+    if schema_id != want {
+        return Err(format!(
+            "unregistered or stale schema_id {schema_id:?} (want {want:?})"
+        ));
+    }
+    if store_version == 0 {
+        return Err("store_version must be > 0".into());
+    }
+    validate_snap_date(snap_date)?;
+    if !is_lower_hex64(source_manifest_sha256) {
+        return Err(
+            "source_manifest_sha256 must be 64 lowercase hex (source store binding)".into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_files(
+    files: &BTreeMap<String, ExportFileDigest>,
+    required: &[&str],
+) -> Result<(), String> {
+    if files.is_empty() {
+        return Err("export files must not be empty (INV-03)".into());
+    }
+    for name in required {
+        let digest = files
+            .get(*name)
+            .ok_or_else(|| format!("export files missing required {name}"))?;
+        if !is_lower_hex64(&digest.sha256) {
+            return Err(format!(
+                "export file {name} sha256 must be 64 lowercase hex"
+            ));
+        }
+    }
+    for (name, digest) in files {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains("..")
+            || name.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!("invalid export file name: {name:?}"));
+        }
+        if !is_lower_hex64(&digest.sha256) {
+            return Err(format!(
+                "export file {name} sha256 must be 64 lowercase hex"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn map_sum(map: &BTreeMap<String, u64>) -> Result<u64, String> {
+    map.values()
+        .try_fold(0u64, |acc, v| acc.checked_add(*v))
+        .ok_or_else(|| "count map sum overflow".to_string())
+}
+
+/// Per-file digest recorded in export bundle manifests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportFileDigest {
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// `metrics.json` (`klaw.store.v1.report_metrics`). All counts are `u64`
+/// (never platform-dependent `usize`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoreReportMetrics {
+    pub schema_id: String,
+    pub store_version: u64,
+    pub snap_date: String,
+    /// SHA-256 of the source store generation manifest (`manifest.v{N}.json`).
+    /// Binds the bundle to one store instance; `(store_version, snap_date)`
+    /// alone does not distinguish re-ingested generations.
+    pub source_manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_fingerprint: Option<String>,
+    pub laws_count: u64,
+    pub active_laws_count: u64,
+    pub superseded_laws_count: u64,
+    pub arts_count: u64,
+    pub edges_count: u64,
+    pub ext_sentinels_count: u64,
+    pub total_units_count: u64,
+    pub unique_units_count: u64,
+    pub norms_count: u64,
+    pub conflicts_count: u64,
+    pub cases_count: u64,
+    pub laws_by_kind: BTreeMap<String, u64>,
+    pub edges_by_kind: BTreeMap<String, u64>,
+    pub norms_by_modality: BTreeMap<String, u64>,
+    pub conflicts_by_grade: BTreeMap<String, u64>,
+    pub conflicts_by_kind: BTreeMap<String, u64>,
+    pub cases_by_court: BTreeMap<String, u64>,
+}
+
+impl StoreReportMetrics {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_envelope(
+            &self.schema_id,
+            REPORT_METRICS_SCHEMA_ID,
+            self.store_version,
+            &self.snap_date,
+            &self.source_manifest_sha256,
+        )?;
+        if let Some(fp) = &self.ingest_fingerprint {
+            if !is_lower_hex64(fp) {
+                return Err("ingest_fingerprint must be 64 lowercase hex".into());
+            }
+        }
+        if self.laws_count == 0 || self.active_laws_count == 0 {
+            return Err("metrics laws_count/active_laws_count must be > 0 (INV-03)".into());
+        }
+        // `laws_count` is the graph law count; manifest active+superseded is a
+        // separate axis and need not equal it.
+        if self.active_laws_count > self.laws_count {
+            return Err("active_laws_count exceeds laws_count".into());
+        }
+        if map_sum(&self.laws_by_kind)? != self.active_laws_count {
+            return Err("laws_by_kind sum must equal active_laws_count".into());
+        }
+        if map_sum(&self.edges_by_kind)? != self.edges_count {
+            return Err("edges_by_kind sum must equal edges_count".into());
+        }
+        if map_sum(&self.norms_by_modality)? != self.norms_count {
+            return Err("norms_by_modality sum must equal norms_count".into());
+        }
+        if map_sum(&self.conflicts_by_grade)? != self.conflicts_count
+            || map_sum(&self.conflicts_by_kind)? != self.conflicts_count
+        {
+            return Err("conflicts_by_grade/kind sums must equal conflicts_count".into());
+        }
+        if map_sum(&self.cases_by_court)? != self.cases_count {
+            return Err("cases_by_court sum must equal cases_count".into());
+        }
+        Ok(())
+    }
+}
+
+/// `bundle_manifest.json` (`klaw.store.v1.report_bundle`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReportBundleManifest {
+    pub schema_id: String,
+    pub store_version: u64,
+    pub snap_date: String,
+    pub source_manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_fingerprint: Option<String>,
+    pub files: BTreeMap<String, ExportFileDigest>,
+}
+
+impl ReportBundleManifest {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_envelope(
+            &self.schema_id,
+            REPORT_BUNDLE_SCHEMA_ID,
+            self.store_version,
+            &self.snap_date,
+            &self.source_manifest_sha256,
+        )?;
+        validate_files(&self.files, REPORT_BUNDLE_FILES)
+    }
+}
+
+/// One `laws.jsonl` record of a Lean export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeanArtInput {
+    pub jo: u32,
+    pub jo_br: u16,
+    pub ord: u16,
+}
+
+/// One `laws.jsonl` record of a Lean export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeanLawInput {
+    pub law_id: String,
+    pub bare_id: String,
+    pub kind: String,
+    pub name: String,
+    pub mst: String,
+    pub effective: String,
+    pub promulgated: String,
+    pub sha256: String,
+    pub articles: Vec<LeanArtInput>,
+}
+
+impl LeanLawInput {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.law_id.is_empty() || self.bare_id.is_empty() || self.kind.is_empty() {
+            return Err("lean law law_id/bare_id/kind must not be empty".into());
+        }
+        if !is_lower_hex64(&self.sha256) {
+            return Err("lean law sha256 must be 64 lowercase hex".into());
+        }
+        Ok(())
+    }
+}
+
+/// One `edges.jsonl` record of a Lean export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeanEdgeInput {
+    pub src_law: String,
+    pub src_art_jo: u32,
+    pub dst_law: String,
+    pub dst_art_jo: u32,
+    pub kind: String,
+    pub is_external: bool,
+}
+
+/// `lean_export_manifest.json` (`klaw.store.v1.lean_export`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeanExportManifest {
+    pub schema_id: String,
+    pub store_version: u64,
+    pub snap_date: String,
+    pub source_manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_fingerprint: Option<String>,
+    pub laws_count: u64,
+    pub arts_count: u64,
+    pub edges_count: u64,
+    pub norms_count: u64,
+    pub conflicts_count: u64,
+    pub inline_lean_conflicts_count: u64,
+    pub files: BTreeMap<String, ExportFileDigest>,
+}
+
+impl LeanExportManifest {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_envelope(
+            &self.schema_id,
+            LEAN_EXPORT_SCHEMA_ID,
+            self.store_version,
+            &self.snap_date,
+            &self.source_manifest_sha256,
+        )?;
+        if self.laws_count == 0 {
+            return Err("lean export laws_count must be > 0 (INV-03)".into());
+        }
+        if self.inline_lean_conflicts_count != self.conflicts_count.min(MAX_INLINE_LEAN_CONFLICTS) {
+            return Err("inline_lean_conflicts_count must equal min(conflicts_count, 512)".into());
+        }
+        validate_files(&self.files, LEAN_EXPORT_FILES)
+    }
+}
+
+/// Tagged envelope uniting all `store_export` v1.x records for JSON Schema &
+/// golden vector verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "record_kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StoreExportContractRecord {
+    ReportMetrics { metrics: StoreReportMetrics },
+    ReportBundle { manifest: ReportBundleManifest },
+    LeanExport { manifest: LeanExportManifest },
+    LeanLaw { law: LeanLawInput },
+    LeanEdge { edge: LeanEdgeInput },
+}
+
+impl StoreExportContractRecord {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::ReportMetrics { metrics } => metrics.validate(),
+            Self::ReportBundle { manifest } => manifest.validate(),
+            Self::LeanExport { manifest } => manifest.validate(),
+            Self::LeanLaw { law } => law.validate(),
+            Self::LeanEdge { edge } => {
+                if edge.src_law.is_empty() || edge.dst_law.is_empty() || edge.kind.is_empty() {
+                    Err("lean edge src_law/dst_law/kind must not be empty".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn files(names: &[&str]) -> BTreeMap<String, ExportFileDigest> {
+        names
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    ExportFileDigest {
+                        bytes: 10,
+                        sha256: "a".repeat(64),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inv10_store_export_controls() {
+        let bundle = ReportBundleManifest {
+            schema_id: REPORT_BUNDLE_SCHEMA_ID.into(),
+            store_version: 1,
+            snap_date: "2026-12-18".into(),
+            source_manifest_sha256: "b".repeat(64),
+            ingest_fingerprint: None,
+            files: files(REPORT_BUNDLE_FILES),
+        };
+        bundle.validate().unwrap();
+
+        let mut bad = bundle.clone();
+        bad.schema_id = "klaw.store.v0.report_bundle".into();
+        assert!(bad.validate().is_err(), "stale schema_id rejected");
+        let mut bad = bundle.clone();
+        bad.source_manifest_sha256 = String::new();
+        assert!(bad.validate().is_err(), "missing source binding rejected");
+        let mut bad = bundle.clone();
+        bad.snap_date = "2026-02-30".into();
+        assert!(bad.validate().is_err(), "invalid calendar date rejected");
+        let mut bad = bundle.clone();
+        bad.files.remove("findings.jsonl");
+        assert!(bad.validate().is_err(), "missing companion file rejected");
+
+        let lean = LeanExportManifest {
+            schema_id: LEAN_EXPORT_SCHEMA_ID.into(),
+            store_version: 1,
+            snap_date: "2026-12-18".into(),
+            source_manifest_sha256: "b".repeat(64),
+            ingest_fingerprint: None,
+            laws_count: 2,
+            arts_count: 3,
+            edges_count: 1,
+            norms_count: 1,
+            conflicts_count: 600,
+            inline_lean_conflicts_count: 512,
+            files: files(LEAN_EXPORT_FILES),
+        };
+        lean.validate().unwrap();
+        let mut bad = lean.clone();
+        bad.inline_lean_conflicts_count = 600;
+        assert!(bad.validate().is_err());
+
+        // Unknown fields are rejected, never silently misread.
+        let raw = json!({"schema_id": REPORT_BUNDLE_SCHEMA_ID, "store_version": 1,
+            "snap_date": "2026-12-18", "source_manifest_sha256": "b".repeat(64),
+            "files": {}, "extra": 1});
+        assert!(serde_json::from_value::<ReportBundleManifest>(raw).is_err());
+    }
+
+    #[test]
+    fn inv10_golden_vector_validates() {
+        let content = include_str!("../../../vectors/v1/store_export.jsonl");
+        let mut count = 0;
+        for line in content.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+            let rec: StoreExportContractRecord = serde_json::from_str(line).unwrap();
+            rec.validate().unwrap();
+            count += 1;
+        }
+        assert_eq!(count, 5);
+    }
+}
