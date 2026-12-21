@@ -44,6 +44,19 @@ fn is_lower_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// True for Unicode Cf (format) code points: zero-width/BOM and friends
+/// (U+200B..=U+200F, U+2028..=U+202E, U+2060..=U+2064, U+2066..=U+206F,
+/// U+FEFF, ...). A sentinel display name must be free of them: they are
+/// invisible, so `"X\u{200B}"` beside `"X"` would double-count one
+/// unresolved target in `ext_sentinels_count` and fail to join, exactly
+/// like the untrimmed forms the trim-stable rule already rejects.
+/// `char::is_control` does not cover Cf (it is Cc only), so this check is
+/// additive and fail-closed (INV-10).
+fn has_format_char(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}'))
+}
+
 fn validate_snap_date(s: &str) -> Result<(), String> {
     let bad = || format!("invalid snap_date (want YYYY-MM-DD): {s:?}");
     let (y, rest) = s.split_once('-').ok_or_else(bad)?;
@@ -505,9 +518,10 @@ impl LeanEdgeInput {
             if self.dst_law.is_empty()
                 || self.dst_law != self.dst_law.trim()
                 || self.dst_law.chars().any(|c| c.is_control())
+                || has_format_char(&self.dst_law)
             {
                 return Err(
-                    "lean edge external dst_law must be a trimmed non-empty display name".into(),
+                    "lean edge external dst_law must be a trimmed non-empty display name free of format characters".into(),
                 );
             }
         } else if !is_identifier_token(&self.dst_law) {
@@ -1181,6 +1195,46 @@ mod tests {
                 bad.validate().is_err(),
                 "untrimmed dst_law {name:?} rejected"
             );
+        }
+
+        // Zero-width/format-character bypass (INV-10): Cf code points are
+        // invisible and `is_control` (Cc only) does not catch them, so a
+        // zero-width-suffixed name would silently double-count one sentinel.
+        // POS: every Cf variant at front/middle/back is rejected.
+        for name in [
+            "\u{200B}sample law",   // ZWSP prefix
+            "sample\u{200B}law",    // ZWSP inside
+            "sample law\u{200B}",   // ZWSP suffix
+            "\u{200C}sample law",   // ZWNJ prefix
+            "sample\u{200D}law",    // ZWJ inside
+            "sample law\u{200D}",   // ZWJ suffix
+            "\u{2060}sample law",   // word joiner prefix
+            "sample law\u{2060}",   // word joiner suffix
+            "\u{FEFF}sample law",   // BOM prefix
+            "sample law\u{FEFF}",   // BOM suffix
+            "sample\u{202E}law",    // RTL override inside
+            "sample\u{2066}law",    // LRI inside
+        ] {
+            let mut bad = ext.clone();
+            bad.dst_law = name.into();
+            assert!(
+                bad.validate().is_err(),
+                "zero-width/format dst_law {name:?} rejected"
+            );
+        }
+        // NEG: ordinary display names with spaces and `/` stay accepted,
+        // including CJK and Hangul (no regression on the sentinel rule).
+        for name in [
+            "sample law",
+            "sample / law name",
+            "서울특별시 조례",
+            "대한민국 형법",
+            "court branch 2",
+        ] {
+            let mut ok = ext.clone();
+            ok.dst_law = name.into();
+            ok.validate()
+                .unwrap_or_else(|e| panic!("normal dst_law {name:?} accepted: {e}"));
         }
 
         // law_id uniqueness across laws.jsonl records: a duplicated
