@@ -2,9 +2,12 @@
 name = "klaw-gov"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.100"
+publish = false
 license.workspace = true
 repository.workspace = true
 description = "Governance, commit/PR validation, sensitive-data scanning, and doc/dependency checks for klaw repositories"
+autobins = false
 
 [[bin]]
 name = "klaw-gov"

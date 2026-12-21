@@ -4,12 +4,13 @@ mod doc_path_check;
 mod mention_audit;
 mod pr_check;
 mod sensitive_scan;
+mod supply_chain;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "klaw-gov subcommands: commit-check | pr-check | sensitive-scan | doc-path-check | deps-check | mention-audit | sensitive-guard"
+            "klaw-gov subcommands: commit-check | pr-check | sensitive-scan | doc-path-check | deps-check | supply-chain-check | mention-audit | sensitive-guard"
         );
         std::process::exit(2);
     }
@@ -20,6 +21,7 @@ fn main() {
         "sensitive-scan" => sensitive_scan::run_scan(&args[1..]),
         "doc-path-check" => doc_path_check::run(),
         "deps-check" => deps_check::run(),
+        "supply-chain-check" => supply_chain::run(&args[1..]),
         "mention-audit" => mention_audit::run(&args[1..]),
         "sensitive-guard" => sensitive_scan::run_guard(),
         other => {
