@@ -49,6 +49,7 @@ struct TomlDoc {
 struct DepSpec {
     workspace: bool,
     default_features: bool,
+    default_features_explicit: Option<bool>,
     features: BTreeSet<String>,
     package: Option<String>,
     git: Option<String>,
@@ -65,6 +66,7 @@ impl Default for DepSpec {
         Self {
             workspace: false,
             default_features: true,
+            default_features_explicit: None,
             features: BTreeSet::new(),
             package: None,
             git: None,
@@ -524,7 +526,10 @@ fn dep_spec_from_table(table: &BTreeMap<String, TomlVal>) -> Result<DepSpec, Str
                 _ => return Err("`workspace` must be boolean".to_string()),
             },
             "default-features" => match val {
-                TomlVal::Bool(b) => spec.default_features = *b,
+                TomlVal::Bool(b) => {
+                    spec.default_features = *b;
+                    spec.default_features_explicit = Some(*b);
+                }
                 _ => return Err("`default-features` must be boolean".to_string()),
             },
             "features" => match val {
@@ -566,44 +571,90 @@ fn dep_spec_from_table(table: &BTreeMap<String, TomlVal>) -> Result<DepSpec, Str
     Ok(spec)
 }
 
-fn collect_deps_classified<F>(
-    doc: &TomlDoc,
-    classify: F,
-) -> Result<BTreeMap<String, DepSpec>, String>
-where
-    F: Fn(&[String]) -> Option<Option<String>>,
-{
-    let mut raw: BTreeMap<String, BTreeMap<String, TomlVal>> = BTreeMap::new();
+/// `prefix` 뒤에 점 표기 키(`a.b = v`)와 중첩 인라인 테이블(`a = { b = v }`)을
+/// 재귀적으로 펼쳐 `(전체 세그먼트 경로, 단말 값)` 목록을 모은다.
+fn flatten_toml_val(
+    prefix: Vec<String>,
+    val: &TomlVal,
+    out: &mut Vec<(Vec<String>, TomlVal)>,
+) {
+    match val {
+        TomlVal::Table(map) if !map.is_empty() => {
+            for (k, v) in map {
+                let mut next = prefix.clone();
+                next.extend(split_toml_key_segments(k));
+                flatten_toml_val(next, v, out);
+            }
+        }
+        _ => out.push((prefix, val.clone())),
+    }
+}
+
+fn flatten_doc_prefix(doc: &TomlDoc, first_seg: &str) -> Vec<(Vec<String>, TomlVal)> {
+    let mut out = Vec::new();
     for (sec, entries) in &doc.sections {
         let segs = split_toml_key_segments(sec);
-        let Some(rest) = classify(&segs) else {
+        if segs.first().map(String::as_str) != Some(first_seg) {
             continue;
-        };
-        match rest {
-            None => {
-                for (key, val) in entries {
-                    if let Some((name, field)) = key.split_once('.') {
-                        raw.entry(name.trim().to_string())
-                            .or_default()
-                            .insert(field.trim().to_string(), val.clone());
-                        continue;
-                    }
-                    match val {
-                        TomlVal::Str(_) => {
-                            raw.entry(key.clone()).or_default();
-                        }
-                        TomlVal::Table(t) => {
-                            raw.entry(key.clone()).or_default().extend(t.clone());
-                        }
-                        _ => return Err(format!("{sec}.{key} must be string or table")),
-                    }
-                }
+        }
+        if entries.is_empty() {
+            out.push((segs, TomlVal::Table(BTreeMap::new())));
+            continue;
+        }
+        for (k, v) in entries {
+            let mut full = segs.clone();
+            full.extend(split_toml_key_segments(k));
+            flatten_toml_val(full, v, &mut out);
+        }
+    }
+    out
+}
+
+fn insert_dep_leaf(
+    base_label: &str,
+    tail: &[String],
+    val: &TomlVal,
+    deps: &mut BTreeMap<String, BTreeMap<String, TomlVal>>,
+) -> Result<(), String> {
+    match tail {
+        [] => match val {
+            TomlVal::Table(t) if t.is_empty() => Ok(()),
+            _ => Err(format!("{base_label} must be a table")),
+        },
+        [dep] => match val {
+            TomlVal::Str(_) => {
+                deps.entry(dep.clone()).or_default();
+                Ok(())
             }
-            Some(dep) => {
-                raw.entry(dep)
-                    .or_default()
-                    .extend(entries.iter().map(|(k, v)| (k.clone(), v.clone())));
+            TomlVal::Table(t) if t.is_empty() => {
+                deps.entry(dep.clone()).or_default();
+                Ok(())
             }
+            _ => Err(format!("{base_label}.{dep} must be string or table")),
+        },
+        [dep, field] => {
+            deps.entry(dep.clone())
+                .or_default()
+                .insert(field.clone(), val.clone());
+            Ok(())
+        }
+        _ => Err(format!(
+            "{base_label}.{}: nested table `{}` is not supported in dependency spec",
+            tail[0],
+            tail[1..].join(".")
+        )),
+    }
+}
+
+fn collect_deps(doc: &TomlDoc, section: &str) -> Result<BTreeMap<String, DepSpec>, String> {
+    let root = split_toml_key_segments(section);
+    let Some(first) = root.first() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut raw: BTreeMap<String, BTreeMap<String, TomlVal>> = BTreeMap::new();
+    for (full, val) in flatten_doc_prefix(doc, first) {
+        if full.len() >= root.len() && full[..root.len()] == root[..] {
+            insert_dep_leaf(section, &full[root.len()..], &val, &mut raw)?;
         }
     }
     let mut out = BTreeMap::new();
@@ -613,65 +664,17 @@ where
     Ok(out)
 }
 
-fn collect_deps(doc: &TomlDoc, section: &str) -> Result<BTreeMap<String, DepSpec>, String> {
-    let root = split_toml_key_segments(section);
-    collect_deps_classified(doc, |segs| {
-        if segs == root.as_slice() {
-            Some(None)
-        } else if segs.len() > root.len() && segs[..root.len()] == root[..] {
-            Some(Some(segs[root.len()..].join(".")))
-        } else {
-            None
-        }
-    })
-}
-
 fn collect_member_deps(doc: &TomlDoc, kind: &str) -> Result<Vec<(String, DepSpec)>, String> {
     let mut roots: BTreeMap<String, BTreeMap<String, BTreeMap<String, TomlVal>>> = BTreeMap::new();
-    for (sec, entries) in &doc.sections {
-        let segs = split_toml_key_segments(sec);
-        let (root_key, sub) = if segs.first().map(String::as_str) == Some(kind) {
-            if segs.len() == 1 {
-                (sec.clone(), None)
-            } else {
-                (kind.to_string(), Some(segs[1..].join(".")))
-            }
-        } else if segs.len() >= 3 && segs[0] == "target" && segs[2] == kind {
-            let root_key = segs[..3].join(".");
-            if segs.len() == 3 {
-                (root_key, None)
-            } else {
-                (root_key, Some(segs[3..].join(".")))
-            }
-        } else {
-            continue;
-        };
-        let deps = roots.entry(root_key).or_default();
-        match sub {
-            None => {
-                for (key, val) in entries {
-                    if let Some((name, field)) = key.split_once('.') {
-                        deps.entry(name.trim().to_string())
-                            .or_default()
-                            .insert(field.trim().to_string(), val.clone());
-                        continue;
-                    }
-                    match val {
-                        TomlVal::Str(_) => {
-                            deps.entry(key.clone()).or_default();
-                        }
-                        TomlVal::Table(t) => {
-                            deps.entry(key.clone()).or_default().extend(t.clone());
-                        }
-                        _ => return Err(format!("{sec}.{key} must be string or table")),
-                    }
-                }
-            }
-            Some(dep) => {
-                deps.entry(dep)
-                    .or_default()
-                    .extend(entries.iter().map(|(k, v)| (k.clone(), v.clone())));
-            }
+    for (full, val) in flatten_doc_prefix(doc, kind) {
+        let deps = roots.entry(kind.to_string()).or_default();
+        insert_dep_leaf(kind, &full[1..], &val, deps)?;
+    }
+    for (full, val) in flatten_doc_prefix(doc, "target") {
+        if full.len() >= 3 && full[0] == "target" && full[2] == kind {
+            let root_key = full[..3].join(".");
+            let deps = roots.entry(root_key.clone()).or_default();
+            insert_dep_leaf(&root_key, &full[3..], &val, deps)?;
         }
     }
     let mut out = Vec::new();
@@ -686,43 +689,23 @@ fn collect_member_deps(doc: &TomlDoc, kind: &str) -> Result<Vec<(String, DepSpec
 fn collect_patch_deps(
     doc: &TomlDoc,
 ) -> Result<BTreeMap<String, BTreeMap<String, DepSpec>>, String> {
-    let mut raw: BTreeMap<String, BTreeMap<String, BTreeMap<String, TomlVal>>> = BTreeMap::new();
-    let mut seen_sources: BTreeSet<String> = BTreeSet::new();
-    for (sec, entries) in &doc.sections {
+    for sec in doc.sections.keys() {
         let segs = split_toml_key_segments(sec);
-        if segs.first().map(String::as_str) != Some("patch") {
-            continue;
-        }
-        if segs.len() == 1 {
+        if segs.first().map(String::as_str) == Some("patch") && segs.len() == 1 {
             return Err("루트 Cargo.toml `[patch]` 단독 테이블은 지원하지 않음".to_string());
         }
-        let source = segs[1].clone();
-        seen_sources.insert(source.clone());
-        let deps = raw.entry(source.clone()).or_default();
-        if segs.len() == 2 {
-            for (key, val) in entries {
-                if let Some((name, field)) = key.split_once('.') {
-                    deps.entry(name.trim().to_string())
-                        .or_default()
-                        .insert(field.trim().to_string(), val.clone());
-                    continue;
-                }
-                match val {
-                    TomlVal::Str(_) => {
-                        deps.entry(key.clone()).or_default();
-                    }
-                    TomlVal::Table(t) => {
-                        deps.entry(key.clone()).or_default().extend(t.clone());
-                    }
-                    _ => return Err(format!("{sec}.{key} must be string or table")),
-                }
-            }
-        } else {
-            let dep = segs[2..].join(".");
-            deps.entry(dep)
-                .or_default()
-                .extend(entries.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    let mut raw: BTreeMap<String, BTreeMap<String, BTreeMap<String, TomlVal>>> = BTreeMap::new();
+    let mut seen_sources: BTreeSet<String> = BTreeSet::new();
+    for (full, val) in flatten_doc_prefix(doc, "patch") {
+        if full.len() < 2 {
+            return Err("루트 Cargo.toml `[patch]` 단독 테이블은 지원하지 않음".to_string());
         }
+        let source = full[1].clone();
+        seen_sources.insert(source.clone());
+        let base_label = format!("patch.{source}");
+        let deps = raw.entry(source).or_default();
+        insert_dep_leaf(&base_label, &full[2..], &val, deps)?;
     }
     let mut out = BTreeMap::new();
     for source in seen_sources {
@@ -2486,6 +2469,26 @@ fn collect_cargo_config_paths(
         let is_cargo_dir_name = name.eq_ignore_ascii_case(".cargo");
         let is_cargo_config_name =
             name.eq_ignore_ascii_case("config.toml") || name.eq_ignore_ascii_case("config");
+        if name.eq_ignore_ascii_case("rust-toolchain") {
+            errs.push(format!(
+                "{}: 레거시 `rust-toolchain` 파일은 허용되지 않음(루트 `rust-toolchain.toml` 만 허용; rustup 우선순위 우회 금지)",
+                rel_path(root, &p)
+            ));
+        } else if name.eq_ignore_ascii_case("rust-toolchain.toml") {
+            if dir != root {
+                errs.push(format!(
+                    "{}: 하위 디렉터리 `rust-toolchain.toml` 오버라이드는 허용되지 않음(루트 `rust-toolchain.toml` 만 허용)",
+                    rel_path(root, &p)
+                ));
+            } else if ft.is_symlink() {
+                errs.push("rust-toolchain.toml: 심볼릭 링크는 허용되지 않음".to_string());
+            } else if name.as_ref() != "rust-toolchain.toml" {
+                errs.push(format!(
+                    "{}: 대소문자 변형 툴체인 파일명은 허용되지 않음(정확한 `rust-toolchain.toml` 만 허용)",
+                    rel_path(root, &p)
+                ));
+            }
+        }
         if ft.is_symlink() && (is_cargo_dir_name || p.is_dir()) {
             let kind = if is_cargo_dir_name {
                 "`.cargo` 경로"
@@ -2656,25 +2659,46 @@ pub fn check_root(root: &Path) -> Vec<String> {
             Ok(deps) => ws_deps = deps,
             Err(e) => errs.push(format!("[workspace.dependencies] 파싱 실패: {e}")),
         }
+        for sec in doc.sections.keys() {
+            let segs = split_toml_key_segments(sec);
+            if matches!(
+                segs.first().map(String::as_str),
+                Some("dependencies" | "dev-dependencies" | "build-dependencies" | "target")
+            ) {
+                errs.push(format!(
+                    "루트 Cargo.toml 은 가상 워크스페이스이므로 `[{sec}]` 를 직접 선언할 수 없음"
+                ));
+            }
+        }
+        let prof_leaves = flatten_doc_prefix(doc, "profile");
         for key in ROOT_RELEASE_CHECKS {
-            if bool_field(doc, "profile.release", key) != Some(true) {
+            let has_release_true = prof_leaves.iter().any(|(p, v)| {
+                p.len() == 3
+                    && p[0] == "profile"
+                    && p[1] == "release"
+                    && p[2] == *key
+                    && *v == TomlVal::Bool(true)
+            });
+            if !has_release_true {
                 errs.push(format!(
                     "루트 Cargo.toml [profile.release] 에 `{key} = true` 가 없음"
                 ));
             }
         }
-        for (sec, entries) in &doc.sections {
-            let segs = split_toml_key_segments(sec);
-            if segs.first().map(String::as_str) != Some("profile") {
+        for (p, val) in &prof_leaves {
+            if p.len() < 3 {
+                errs.push(format!(
+                    "루트 Cargo.toml `[{}]` 단독 또는 비정준 프로필 항목은 허용되지 않음(구체 프로필 테이블을 지정해야 함)",
+                    p.join(".")
+                ));
                 continue;
             }
-            for key in ROOT_RELEASE_CHECKS {
-                if let Some(val) = entries.get(*key) {
-                    if *val != TomlVal::Bool(true) {
-                        errs.push(format!(
-                            "루트 Cargo.toml `[{sec}]` 프로필의 `{key}` 가 true 가 아님(산술·단언 약화 금지)"
-                        ));
-                    }
+            if let Some(last) = p.last() {
+                if ROOT_RELEASE_CHECKS.contains(&last.as_str()) && *val != TomlVal::Bool(true) {
+                    let sec_name = p[..p.len() - 1].join(".");
+                    errs.push(format!(
+                        "루트 Cargo.toml `[{sec_name}]` 프로필의 `{last}` 가 true 가 아님(산술·단언 약화 금지)"
+                    ));
                 }
             }
         }
@@ -2732,6 +2756,15 @@ pub fn check_root(root: &Path) -> Vec<String> {
     match fs::read_to_string(root.join("rust-toolchain.toml")) {
         Ok(text) => match parse_manifest(&text) {
             Ok(doc) => {
+                if flatten_doc_prefix(&doc, "toolchain")
+                    .iter()
+                    .any(|(p, _)| p.len() >= 2 && p[1] == "path")
+                {
+                    errs.push(
+                        "rust-toolchain.toml 의 `[toolchain] path` 로컬 경로 오버라이드는 허용되지 않음"
+                            .to_string(),
+                    );
+                }
                 let channel = str_field(&doc, "toolchain", "channel").unwrap_or("").trim();
                 match parse_semver_3(channel) {
                     Some(v) => toolchain_ver = Some(v),
@@ -2901,6 +2934,20 @@ pub fn check_root(root: &Path) -> Vec<String> {
             }
         }
 
+        for (p, _) in flatten_doc_prefix(&doc, "target") {
+            let valid = p.len() >= 3
+                && matches!(
+                    p[2].as_str(),
+                    "dependencies" | "dev-dependencies" | "build-dependencies"
+                );
+            if !valid {
+                errs.push(format!(
+                    "{rel}: `[target]` 하위 경로 `{}` 는 허용되지 않음(`target.<cfg>.(dev-|build-)?dependencies` 만 허용)",
+                    p.join(".")
+                ));
+            }
+        }
+
         for dep_sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
             let deps = match collect_member_deps(&doc, dep_sec) {
                 Ok(d) => d,
@@ -2911,9 +2958,17 @@ pub fn check_root(root: &Path) -> Vec<String> {
             };
             for (dep, spec) in deps {
                 let effective = if spec.workspace {
+                    if spec.default_features_explicit == Some(false) {
+                        errs.push(format!(
+                            "{rel}: 의존성 {dep} 의 `workspace = true` 선언에 `default-features = false` 를 함께 지정할 수 없음([workspace.dependencies] 에서 설정해야 함)"
+                        ));
+                    }
                     match ws_deps.get(&dep) {
                         Some(base) => {
                             let mut merged = base.clone();
+                            if spec.default_features_explicit == Some(true) {
+                                merged.default_features = true;
+                            }
                             merged.features.extend(spec.features.iter().cloned());
                             if spec.package.is_some() {
                                 if merged.package.is_some() && merged.package != spec.package {
@@ -4700,6 +4755,199 @@ mod tests {
         );
 
         write_file(&repo.root, ".github/workflows/ci.yml", &valid_ci_yml());
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_negative_dotted_target_profile_legacy_toolchain_and_ws_default_features() {
+        let repo = valid_fixture("dotted_toolchain_ws_df");
+
+        // 1. BLK-1(a) 음성: 멤버 [target.'cfg(...)'] / [target] 점 표기·인라인 테이블 의존성 우회 차단
+        let dotted_target_cases: Vec<(String, &[&str])> = vec![
+            (
+                format!(
+                    "{}\n[target.'cfg(unix)']\ndependencies.evil = {{ path = \"../../outside\" }}\n",
+                    valid_bin_member("a")
+                ),
+                &["crates/a", "evil", "path"],
+            ),
+            (
+                format!(
+                    "{}\n[target.'cfg(unix)']\ndependencies.evil = {{ git = \"https://github.com/example/evil\", branch = \"main\" }}\n",
+                    valid_bin_member("a")
+                ),
+                &["crates/a", "evil", "branch"],
+            ),
+            (
+                format!(
+                    "{}\n[target.'cfg(unix)']\ndependencies = {{ evil = {{ version = \"1\", registry = \"custom\" }} }}\n",
+                    valid_bin_member("a")
+                ),
+                &["crates/a", "evil", "registry ="],
+            ),
+            (
+                format!(
+                    "{}\n[target]\n'cfg(unix)'.dependencies.evil = {{ path = \"../../outside\" }}\n",
+                    valid_bin_member("a")
+                ),
+                &["crates/a", "evil", "path"],
+            ),
+            (
+                format!(
+                    "{}\n[target.'cfg(unix)']\ndev-dependencies.serde = {{ version = \"1\", default-features = false }}\n",
+                    valid_bin_member("a")
+                ),
+                &["serde", "피처 선언이"],
+            ),
+            (
+                format!(
+                    "{}\n[target.'cfg(unix)']\nrustflags = [\"-C\", \"overflow-checks=off\"]\n",
+                    valid_bin_member("a")
+                ),
+                &["crates/a", "[target]", "허용되지 않음"],
+            ),
+        ];
+        for (manifest, needles) in dotted_target_cases {
+            write_file(&repo.root, "crates/a/Cargo.toml", &manifest);
+            let errs = check_root(&repo.root);
+            assert!(has_err(&errs, needles), "expected {needles:?}: {errs:?}");
+        }
+        // BLK-1(a) 양성: 점 표기 target 의존성이라도 워크스페이스 고정·피처 정책을 준수하면 통과
+        let valid_dotted_target = format!(
+            "{}\n[target.'cfg(unix)']\ndependencies.sha2 = {{ workspace = true }}\n",
+            valid_bin_member("a")
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &valid_dotted_target);
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+        write_file(&repo.root, "crates/a/Cargo.toml", &valid_bin_member("a"));
+
+        // 2. BLK-1(b) 음성: 루트 [profile] 점 표기·중첩 인라인 테이블 산술·단언 약화 차단
+        let base = valid_root_cargo();
+        let dotted_profile_cases: Vec<(String, &[&str])> = vec![
+            (
+                format!("{base}\n[profile]\ndev.overflow-checks = false\n"),
+                &["profile.dev", "overflow-checks"],
+            ),
+            (
+                format!("{base}\n[profile]\ntest = {{ debug-assertions = false }}\n"),
+                &["profile.test", "debug-assertions"],
+            ),
+            (
+                format!("{base}\n[profile.dev.package]\n\"*\".overflow-checks = false\n"),
+                &["profile.dev.package.*", "overflow-checks"],
+            ),
+            (
+                format!("{base}\n[profile]\noverflow-checks = false\n"),
+                &["profile.overflow-checks", "허용되지 않음"],
+            ),
+            (
+                format!("{base}\n[target.'cfg(unix)'.dependencies]\nsha2.workspace = true\n"),
+                &["가상 워크스페이스", "target.cfg(unix).dependencies"],
+            ),
+        ];
+        for (manifest, needles) in dotted_profile_cases {
+            write_file(&repo.root, "Cargo.toml", &manifest);
+            let errs = check_root(&repo.root);
+            assert!(has_err(&errs, needles), "expected {needles:?}: {errs:?}");
+        }
+        // BLK-1(b) 양성: [profile] 점 표기로도 true 유지 및 비약화 옵션은 통과
+        write_file(
+            &repo.root,
+            "Cargo.toml",
+            &format!("{base}\n[profile]\ndev.overflow-checks = true\ndev.opt-level = 1\n"),
+        );
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+        write_file(&repo.root, "Cargo.toml", valid_root_cargo());
+
+        // 3. NB-1 음성: 레거시 `rust-toolchain`(루트·하위) 공존, 비루트 `rust-toolchain.toml`, `toolchain.path` 거부
+        write_file(&repo.root, "rust-toolchain", "nightly\n");
+        let errs = check_root(&repo.root);
+        assert!(has_err(&errs, &["rust-toolchain", "레거시"]), "{errs:?}");
+        fs::remove_file(repo.root.join("rust-toolchain")).unwrap();
+
+        write_file(&repo.root, "crates/a/rust-toolchain", "nightly\n");
+        let errs = check_root(&repo.root);
+        assert!(has_err(&errs, &["crates/a/rust-toolchain", "레거시"]), "{errs:?}");
+        fs::remove_file(repo.root.join("crates/a/rust-toolchain")).unwrap();
+
+        write_file(
+            &repo.root,
+            "crates/a/rust-toolchain.toml",
+            "[toolchain]\nchannel = \"nightly\"\n",
+        );
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["crates/a/rust-toolchain.toml", "하위 디렉터리"]),
+            "{errs:?}"
+        );
+        fs::remove_file(repo.root.join("crates/a/rust-toolchain.toml")).unwrap();
+
+        write_file(
+            &repo.root,
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.100.1\"\npath = \"./custom-tc\"\n",
+        );
+        let errs = check_root(&repo.root);
+        assert!(has_err(&errs, &["rust-toolchain.toml", "path"]), "{errs:?}");
+        // NB-1 양성: 루트 고정 rust-toolchain.toml 단독 사용 복원 시 통과
+        write_file(
+            &repo.root,
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.100.1\"\n",
+        );
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+
+        // 4. NB-2 음성: [workspace.dependencies] default-features = false 상속 시 멤버 간 default-features = true 재정의 불일치 및 무효 default-features = false 병기 차단
+        let root_df_false = valid_root_cargo().replace(
+            "serde = { version = \"1\", features = [\"derive\"] }",
+            "serde = { version = \"1\", default-features = false, features = [\"derive\"] }",
+        );
+        write_file(&repo.root, "Cargo.toml", &root_df_false);
+        let member_b_override_true = valid_lib_member("b").replace(
+            "serde.workspace = true",
+            "serde = { workspace = true, default-features = true }",
+        );
+        write_file(&repo.root, "crates/b/Cargo.toml", &member_b_override_true);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &[
+                    "의존성 serde 의 피처 선언이 크레이트마다 다름",
+                    "default-features=false",
+                    "default-features=true"
+                ]
+            ),
+            "{errs:?}"
+        );
+
+        // NB-2 양성 1: 두 멤버 모두 동일하게 `workspace = true, default-features = true` 재정의 시 통과
+        let member_a_override_true = valid_bin_member("a").replace(
+            "serde.workspace = true",
+            "serde = { workspace = true, default-features = true }",
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &member_a_override_true);
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+
+        // NB-2 양성 2: 두 멤버 모두 재정의 없이 `default-features = false` 그대로 상속 시 통과
+        write_file(&repo.root, "crates/a/Cargo.toml", &valid_bin_member("a"));
+        write_file(&repo.root, "crates/b/Cargo.toml", &valid_lib_member("b"));
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+
+        // NB-2 음성 2: `workspace = true` 에 무효/오류인 `default-features = false` 병기 시 거부
+        write_file(&repo.root, "Cargo.toml", valid_root_cargo());
+        let member_a_invalid_false = valid_bin_member("a").replace(
+            "serde.workspace = true",
+            "serde = { workspace = true, default-features = false }",
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &member_a_invalid_false);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["crates/a", "workspace = true", "default-features = false"]),
+            "{errs:?}"
+        );
+
+        write_file(&repo.root, "crates/a/Cargo.toml", &valid_bin_member("a"));
         assert_eq!(check_root(&repo.root), Vec::<String>::new());
     }
 }
