@@ -1464,7 +1464,15 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
                 rest = after;
             }
         }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut tokens: Vec<&str> = line.split_whitespace().collect();
+        // ONBUILD triggers execute in downstream builds; inspect the inner
+        // instruction with the same rules as a top-level instruction.
+        if tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("onbuild"))
+        {
+            tokens.remove(0);
+        }
         let Some(instr) = tokens.first() else {
             continue;
         };
@@ -1495,7 +1503,8 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
             for tok in &tokens[1..] {
                 if let Some(mount) = tok.strip_prefix("--mount=") {
                     for part in mount.split(',') {
-                        if let Some(src) = part.strip_prefix("from=") {
+                        let part_lower = part.to_ascii_lowercase();
+                        if let Some(src) = part_lower.strip_prefix("from=") {
                             if src.parse::<usize>().is_err()
                                 && !stages.contains(&src.to_ascii_lowercase())
                             {
@@ -3807,13 +3816,36 @@ mod tests {
             let errs = check_root(&repo.root);
             assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
         }
+        for (body, needle) in [
+            (
+                "FROM scratch\nONBUILD COPY --from=alpine:latest /x /x\n",
+                "COPY --from",
+            ),
+            (
+                "FROM scratch\nonbuild ADD https://example.com/x /x\n",
+                "remote `ADD",
+            ),
+            (
+                "FROM scratch\nONBUILD RUN --mount=type=bind,from=alpine:latest true\n",
+                "RUN --mount",
+            ),
+            (
+                "FROM scratch\nRUN --mount=type=bind,FROM=alpine:latest,target=/mnt true\n",
+                "RUN --mount",
+            ),
+        ] {
+            write_file(&repo.root, ".github/actions/local/Dockerfile", body);
+            let errs = check_root(&repo.root);
+            assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
+        }
         write_file(
             &repo.root,
             ".github/actions/local/Dockerfile",
             &format!(
-                "# escape=\\\n# syntax=docker/dockerfile@sha256:{}\nFROM scratch\nADD --checksum=sha256:{} https://example.com/x /x\n",
+                "# escape=\\\n# syntax=docker/dockerfile@sha256:{}\nFROM scratch\nADD --checksum=sha256:{} https://example.com/x /x\nONBUILD COPY --from=alpine@sha256:{} /x /x\n",
                 "c".repeat(64),
-                "d".repeat(64)
+                "d".repeat(64),
+                "e".repeat(64)
             ),
         );
         assert_eq!(check_root(&repo.root), Vec::<String>::new());
