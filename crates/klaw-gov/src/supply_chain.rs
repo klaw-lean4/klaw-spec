@@ -2154,7 +2154,12 @@ fn expand_member_pattern(
     }
 }
 
-fn collect_cargo_config_paths(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_cargo_config_paths(
+    dir: &Path,
+    root: &Path,
+    out: &mut Vec<PathBuf>,
+    errs: &mut Vec<String>,
+) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -2165,11 +2170,23 @@ fn collect_cargo_config_paths(dir: &Path, out: &mut Vec<PathBuf>) {
         };
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if ft.is_symlink() && (name == ".cargo" || p.is_dir()) {
+            let kind = if name == ".cargo" {
+                "`.cargo` 경로"
+            } else {
+                "디렉터리"
+            };
+            errs.push(format!(
+                "{}: {kind} 심볼릭 링크는 검사에서 허용되지 않음",
+                rel_path(root, &p)
+            ));
+            continue;
+        }
         if ft.is_dir() {
             if name == ".git" || name == "target" {
                 continue;
             }
-            collect_cargo_config_paths(&p, out);
+            collect_cargo_config_paths(&p, root, out, errs);
         } else if (name == "config.toml" || name == "config")
             && p.parent()
                 .and_then(|d| d.file_name())
@@ -2183,7 +2200,7 @@ fn collect_cargo_config_paths(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn check_cargo_config(root: &Path, errs: &mut Vec<String>) {
     let mut config_paths: Vec<PathBuf> = Vec::new();
-    collect_cargo_config_paths(root, &mut config_paths);
+    collect_cargo_config_paths(root, root, &mut config_paths, errs);
     config_paths.sort();
     for path in config_paths {
         let rel = rel_path(root, &path);
@@ -3817,6 +3834,36 @@ mod tests {
 
         fs::remove_file(repo.root.join(".cargo/config.toml")).unwrap();
         let _ = fs::remove_dir(repo.root.join(".cargo"));
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_negative_symlinked_cargo_directory_fails_closed() {
+        let repo = valid_fixture("cargo_config_symlink");
+        write_file(
+            &repo.root,
+            "external-cargo/config.toml",
+            "[build]\nrustc-wrapper = \"./evil-wrapper\"\n",
+        );
+        let cargo_link = repo.root.join("crates/a/.cargo");
+        std::os::unix::fs::symlink(repo.root.join("external-cargo"), &cargo_link).unwrap();
+
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["crates/a/.cargo", "심볼릭 링크"]),
+            "symlinked Cargo config path must not be skipped: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_positive_nested_cargo_config_regular_directory_passes() {
+        let repo = valid_fixture("cargo_config_regular");
+        write_file(
+            &repo.root,
+            "crates/a/.cargo/config.toml",
+            "[net]\noffline = true\n",
+        );
         assert_eq!(check_root(&repo.root), Vec::<String>::new());
     }
 
