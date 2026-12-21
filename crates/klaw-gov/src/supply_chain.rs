@@ -3,20 +3,26 @@
 //! `klaw-gov supply-chain-check [--root DIR]`
 //! 1. `.github/workflows/*.{yml,yaml}`: 모든 원격 액션 `uses:` 가 40자 소문자 16진 커밋 SHA 로 고정되고,
 //!    로컬 액션(`./...`)은 `action.yml`/`action.yaml` 실존과 내부 `uses:`·`runs.image` 고정까지 재귀 검사하며,
+//!    로컬 재사용 워크플로(`./.github/workflows/*.{yml,yaml}`)는 파일 실존을 확인하고 같은 규칙으로 재귀 검사한다.
+//!    job `container`·`services.*.image` 는 `@sha256:<64-lowercase-hex>` 다이제스트 고정을 강제한다.
 //!    최상위 `permissions:` 는 `contents: read` 만, job-level `permissions:` 는 `contents: read|none` 만 허용한다.
-//!    정준 블록 스타일만 허용한다: 따옴표 키·흐름 매핑 스텝(`- {uses: ...}`)·앵커/별칭·병합 키·탭 들여쓰기·
-//!    다중 문서 표기는 인식하지 않고 실패로 닫는다. 단일행 `permissions: {contents: read}` 흐름 매핑은 지원한다.
+//!    정준 블록 스타일만 허용한다: 따옴표 키·명시 키(`?`)·태그 키(`!`)·흐름 매핑 스텝(`- {uses: ...}`)·
+//!    앵커/별칭·병합 키·탭 들여쓰기·다중 문서 표기는 인식하지 않고 실패로 닫는다.
+//!    단일행 `permissions: {contents: read}` 흐름 매핑은 지원한다.
 //! 2. `.github/dependabot.yml`: `version: 2`, 허용 생태계는 `cargo`·`github-actions` 각 1개 항목(`directory: "/"`,
 //!    `cargo` 는 `rustcrypto-digest` 그룹 `sha2`+`md-5`), 모든 항목 `target-branch: "develop"`,
-//!    `schedule.interval: "weekly"`, 자동 병합 키 부재. `patterns: [...]` 흐름 시퀀스는 지원한다.
+//!    `schedule.interval: "weekly"`, 자동 병합 키 부재. 키 allowlist: 최상위 `version`·`updates`, 항목
+//!    `package-ecosystem`·`directory`·`target-branch`·`schedule.interval`·`open-pull-requests-limit`·
+//!    `commit-message.prefix`·`groups.<name>.patterns` 외의 키는 거부한다. `patterns: [...]` 흐름 시퀀스는 지원한다.
 //! 3. 루트 `Cargo.toml`(`[workspace]` `members` 전개·`resolver = "2"`, `[workspace.dependencies]`,
 //!    `[profile.release]` `overflow-checks = true` · `debug-assertions = true` 및 모든 `[profile.*]` 에서
 //!    해당 두 키의 `false` 금지, `[patch.*]`·`[replace]` 금지 규칙), 루트 `Cargo.lock`(멤버 죽은 `Cargo.lock` 금지),
-//!    `rust-toolchain.toml` 3단 버전 채널 고정, `.cargo/config(.toml)` 의 `[source]`·`[registries]`·`[patch]`·
-//!    `[paths]`·`[replace]` 소스 대체 설정 금지.
+//!    `rust-toolchain.toml` 3단 버전 채널 고정, `.cargo/config(.toml)` 는 `[net]` 섹션·키 allowlist 만 허용
+//!    (`[build]` `rustflags`·`rustc-wrapper`·`rustc-workspace-wrapper`, 소스 대체 설정 등은 거부).
 //! 4. 모든 워크스페이스 멤버(`members` 패턴 전개 + `crates/*`) `Cargo.toml`: `publish = false`,
 //!    `rust-version`(툴체인 이하), `autobins = false`, 명시 타깃(`[lib]` 또는 `[[bin]]` 실존 파일 경로),
-//!    `description`·`license`, `[target.<cfg>.dependencies]` 포함 피처 통합 일치(`package =` 이름 변경 정규화) 및 git 고정.
+//!    `description`·`license`, `[target.<cfg>.dependencies]` 포함 피처 통합 일치(`package =` 이름 변경 정규화) 및 git 고정,
+//!    `path` 의존성은 검사된 워크스페이스 멤버만 허용, `registry`·`registry-index` 키는 거부.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -49,6 +55,9 @@ struct DepSpec {
     tag: Option<String>,
     rev: Option<String>,
     branch: Option<String>,
+    path: Option<String>,
+    registry: Option<String>,
+    registry_index: Option<String>,
 }
 
 impl Default for DepSpec {
@@ -62,6 +71,9 @@ impl Default for DepSpec {
             tag: None,
             rev: None,
             branch: None,
+            path: None,
+            registry: None,
+            registry_index: None,
         }
     }
 }
@@ -519,6 +531,17 @@ fn dep_spec_from_table(table: &BTreeMap<String, TomlVal>) -> Result<DepSpec, Str
             "package" => {
                 spec.package = Some(val_str(val).ok_or("`package` must be string")?.to_string())
             }
+            "path" => spec.path = Some(val_str(val).ok_or("`path` must be string")?.to_string()),
+            "registry" => {
+                spec.registry = Some(val_str(val).ok_or("`registry` must be string")?.to_string())
+            }
+            "registry-index" => {
+                spec.registry_index = Some(
+                    val_str(val)
+                        .ok_or("`registry-index` must be string")?
+                        .to_string(),
+                )
+            }
             _ => {}
         }
     }
@@ -725,6 +748,65 @@ fn validate_git_spec(
             spec.tag.clone(),
             spec.rev.clone(),
         ));
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path))
+}
+
+fn validate_dep_source_keys(rel: &str, dep: &str, spec: &DepSpec, errs: &mut Vec<String>) {
+    if let Some(ri) = &spec.registry_index {
+        errs.push(format!(
+            "{rel}: 의존성 {dep} 의 `registry-index = \"{ri}\"` 는 공급망 고정 정책상 금지됨(임의 레지스트리 인덱스 소스 전환)"
+        ));
+    }
+    if let Some(reg) = &spec.registry {
+        errs.push(format!(
+            "{rel}: 의존성 {dep} 의 `registry = \"{reg}\"` 는 공급망 고정 정책상 금지됨(비표준 레지스트리 소스 전환)"
+        ));
+    }
+}
+
+fn validate_dep_source(
+    rel: &str,
+    dep: &str,
+    spec: &DepSpec,
+    base_dir: &Path,
+    member_dirs_norm: &BTreeSet<PathBuf>,
+    errs: &mut Vec<String>,
+) {
+    validate_dep_source_keys(rel, dep, spec, errs);
+    if let Some(p) = &spec.path {
+        if Path::new(p).is_absolute() || p.contains('\\') {
+            errs.push(format!(
+                "{rel}: 의존성 {dep} 의 `path = \"{p}\"` 는 저장소 상대 경로만 허용됨"
+            ));
+            return;
+        }
+        let target = resolve_canonical(&base_dir.join(p));
+        if !member_dirs_norm.contains(&target) {
+            errs.push(format!(
+                "{rel}: 의존성 {dep} 의 `path = \"{p}\"` 대상이 검사된 워크스페이스 멤버가 아님(비멤버 크레이트·워크스페이스 탈출 금지)"
+            ));
+        }
     }
 }
 
@@ -1001,16 +1083,23 @@ fn apply_permission_entry(
     }
 }
 
+struct LocalScanState<'a> {
+    errs: &'a mut Vec<String>,
+    checked_local: &'a mut BTreeSet<PathBuf>,
+    stack: &'a mut Vec<PathBuf>,
+}
+
 fn validate_action_uses_ref(
     root: &Path,
     rel: &str,
     line_no: usize,
     raw_ref: &str,
     allow_local: bool,
-    errs: &mut Vec<String>,
-    checked_local: &mut BTreeSet<PathBuf>,
-    stack: &mut Vec<PathBuf>,
+    state: &mut LocalScanState<'_>,
 ) {
+    let errs = &mut *state.errs;
+    let checked_local = &mut *state.checked_local;
+    let stack = &mut *state.stack;
     let val = unquote_yaml_scalar(raw_ref);
     let val = val.trim();
     if val.is_empty() {
@@ -1026,8 +1115,60 @@ fn validate_action_uses_ref(
     if val.starts_with("./") {
         if val.contains('@') {
             errs.push(format!(
-                "{rel}:{line_no}: local action `{val}` must not specify `@ref`"
+                "{rel}:{line_no}: local reference `{val}` must not specify `@ref`"
             ));
+            return;
+        }
+        let reusable_workflow = val.starts_with("./.github/workflows/")
+            && (val.ends_with(".yml") || val.ends_with(".yaml"));
+        if reusable_workflow {
+            if !allow_local {
+                errs.push(format!(
+                    "{rel}:{line_no}: local reusable workflow `{val}` inside a local action is not supported (fail-closed)"
+                ));
+                return;
+            }
+            let mut comps: Vec<std::ffi::OsString> = Vec::new();
+            let mut escaped_root = false;
+            for comp in Path::new(val).components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::Normal(c) => comps.push(c.to_os_string()),
+                    _ => {
+                        escaped_root = true;
+                        break;
+                    }
+                }
+            }
+            if escaped_root || comps.is_empty() {
+                errs.push(format!(
+                    "{rel}:{line_no}: local reusable workflow `{val}` path must stay inside repository root"
+                ));
+                return;
+            }
+            let mut target = root.to_path_buf();
+            for c in &comps {
+                target.push(c);
+            }
+            if !target.is_file() {
+                errs.push(format!(
+                    "{rel}:{line_no}: local reusable workflow `{val}` file does not exist"
+                ));
+                return;
+            }
+            if stack.contains(&target) {
+                errs.push(format!(
+                    "{rel}:{line_no}: local reusable workflow `{val}` reference cycle detected"
+                ));
+                return;
+            }
+            if checked_local.contains(&target) {
+                return;
+            }
+            checked_local.insert(target.clone());
+            stack.push(target.clone());
+            scan_yaml_file(root, &target, true, false, errs, checked_local, stack);
+            stack.pop();
             return;
         }
         if !allow_local {
@@ -1120,6 +1261,27 @@ fn validate_action_uses_ref(
     }
 }
 
+fn validate_image_digest(
+    rel: &str,
+    line_no: usize,
+    context: &str,
+    raw: &str,
+    errs: &mut Vec<String>,
+) {
+    let val = unquote_yaml_scalar(raw);
+    let val = val.trim();
+    let ok = !val.is_empty()
+        && !val.chars().any(char::is_whitespace)
+        && val
+            .rsplit_once("@sha256:")
+            .is_some_and(|(img, digest)| !img.is_empty() && is_lower_hex_n(digest, 64));
+    if !ok {
+        errs.push(format!(
+            "{rel}:{line_no}: {context} image `{val}` must pin `@sha256:<64-lowercase-hex>`"
+        ));
+    }
+}
+
 fn validate_runs_image(
     rel: &str,
     line_no: usize,
@@ -1176,6 +1338,12 @@ fn scan_yaml_file(
     let mut top_contents_read = false;
     let mut uses_count = 0usize;
     let mut runs_indent: Option<usize> = None;
+    let mut container_block: Option<usize> = None;
+    let mut container_line = 0usize;
+    let mut container_saw_image = false;
+    let mut services_block: Option<usize> = None;
+    let mut services_line = 0usize;
+    let mut services_saw_image = false;
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -1211,9 +1379,11 @@ fn scan_yaml_file(
                     line_no,
                     trimmed,
                     require_permissions,
-                    errs,
-                    checked_local,
-                    stack,
+                    &mut LocalScanState {
+                        errs: &mut *errs,
+                        checked_local: &mut *checked_local,
+                        stack: &mut *stack,
+                    },
                 );
                 pending_uses_indent = None;
                 continue;
@@ -1233,6 +1403,28 @@ fn scan_yaml_file(
         if let Some(r_indent) = runs_indent {
             if indent <= r_indent {
                 runs_indent = None;
+            }
+        }
+        if let Some(c_indent) = container_block {
+            if indent <= c_indent {
+                if !container_saw_image {
+                    errs.push(format!(
+                        "{rel}:{container_line}: `container:` block has no `image:` entry (fail-closed)"
+                    ));
+                }
+                container_block = None;
+                container_saw_image = false;
+            }
+        }
+        if let Some(s_indent) = services_block {
+            if indent <= s_indent {
+                if !services_saw_image {
+                    errs.push(format!(
+                        "{rel}:{services_line}: `services:` block has no `image:` entry (fail-closed)"
+                    ));
+                }
+                services_block = None;
+                services_saw_image = false;
             }
         }
 
@@ -1277,6 +1469,18 @@ fn scan_yaml_file(
             trimmed
         };
         if candidate.is_empty() || candidate == "-" {
+            continue;
+        }
+        if candidate.starts_with('?') {
+            errs.push(format!(
+                "{rel}:{line_no}: YAML explicit key `?` is not supported (use canonical block style)"
+            ));
+            continue;
+        }
+        if candidate.starts_with('!') {
+            errs.push(format!(
+                "{rel}:{line_no}: YAML tag key `!` is not supported (use canonical block style)"
+            ));
             continue;
         }
 
@@ -1380,8 +1584,52 @@ fn scan_yaml_file(
                         "{rel}:{line_no}: block scalar `uses: {val}` is forbidden"
                     ));
                 }
+                if key == "container" || key == "services" {
+                    errs.push(format!(
+                        "{rel}:{line_no}: block scalar `{key}: {val}` is forbidden"
+                    ));
+                }
                 block_scalar_indent = Some(key_indent);
                 continue;
+            }
+            if require_permissions && (key == "container" || key == "services") {
+                if key == "container" {
+                    if val.is_empty() {
+                        container_block = Some(key_indent);
+                        container_line = line_no;
+                        container_saw_image = false;
+                    } else {
+                        validate_image_digest(&rel, line_no, "container", val, errs);
+                    }
+                } else if val.is_empty() {
+                    services_block = Some(key_indent);
+                    services_line = line_no;
+                    services_saw_image = false;
+                } else {
+                    errs.push(format!(
+                        "{rel}:{line_no}: `services:` must be a mapping of service definitions (got `{val}`)"
+                    ));
+                }
+                continue;
+            }
+            if require_permissions && key == "image" {
+                let in_container = container_block.is_some_and(|c| indent > c);
+                let in_services = services_block.is_some_and(|s| indent > s);
+                if in_container || in_services {
+                    let context = if in_container {
+                        "container"
+                    } else {
+                        "services"
+                    };
+                    validate_image_digest(&rel, line_no, context, val, errs);
+                    if in_container {
+                        container_saw_image = true;
+                    }
+                    if in_services {
+                        services_saw_image = true;
+                    }
+                    continue;
+                }
             }
             if check_runs_image && key == "runs" {
                 runs_indent = Some(indent);
@@ -1398,9 +1646,11 @@ fn scan_yaml_file(
                         line_no,
                         val,
                         require_permissions,
-                        errs,
-                        checked_local,
-                        stack,
+                        &mut LocalScanState {
+                            errs: &mut *errs,
+                            checked_local: &mut *checked_local,
+                            stack: &mut *stack,
+                        },
                     );
                 }
                 continue;
@@ -1414,6 +1664,16 @@ fn scan_yaml_file(
 
     if let Some((_, u_line)) = pending_uses_indent {
         errs.push(format!("{rel}:{u_line}: trailing `uses:` without value"));
+    }
+    if container_block.is_some() && !container_saw_image {
+        errs.push(format!(
+            "{rel}:{container_line}: `container:` block has no `image:` entry (fail-closed)"
+        ));
+    }
+    if services_block.is_some() && !services_saw_image {
+        errs.push(format!(
+            "{rel}:{services_line}: `services:` block has no `image:` entry (fail-closed)"
+        ));
     }
     if require_permissions {
         if !saw_top_permissions || !top_contents_read {
@@ -1509,6 +1769,8 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
     let mut in_patterns = false;
     let mut patterns_indent = 0usize;
     let mut entry_dash_indent: Option<usize> = None;
+    let mut in_commit_message = false;
+    let mut commit_message_indent = 0usize;
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -1545,17 +1807,30 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
             in_groups = false;
             cur_group = None;
             in_patterns = false;
+            in_commit_message = false;
             entry_dash_indent = None;
-            if let Some((k, v)) = split_yaml_kv(trimmed) {
-                let key = unquote_yaml_scalar(k);
-                let key = key.trim();
-                let val = unquote_yaml_scalar(v);
-                let val = val.trim();
-                match key {
-                    "version" if val == "2" => version_ok = true,
-                    "updates" if val.is_empty() => in_updates = true,
-                    _ => {}
-                }
+            let Some((k, v)) = split_yaml_kv(trimmed) else {
+                errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: 최상위 `key: value` 형식이 아님: `{trimmed}`"
+                ));
+                continue;
+            };
+            let key = unquote_yaml_scalar(k);
+            let key = key.trim();
+            let val = unquote_yaml_scalar(v);
+            let val = val.trim();
+            match key {
+                "version" if val == "2" => version_ok = true,
+                "version" => errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: 최상위 `version` 은 `2` 여야 함 (got `{val}`)"
+                )),
+                "updates" if val.is_empty() => in_updates = true,
+                "updates" => errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: `updates:` 는 블록 목록이어야 함"
+                )),
+                other => errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: 허용되지 않은 최상위 키 `{other}` (allowlist: version, updates)"
+                )),
             }
             continue;
         }
@@ -1600,12 +1875,17 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                     in_groups = false;
                     cur_group = None;
                     in_patterns = false;
+                    in_commit_message = false;
                     continue;
                 }
             }
             if entry_dash_indent.is_none() || indent <= entry_dash_indent.unwrap_or(usize::MAX) {
                 errs.push(format!(
                     ".github/dependabot.yml:{line_no}: updates 항목은 `package-ecosystem` 으로 시작해야 함: `{trimmed}`"
+                ));
+            } else {
+                errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: 지원하지 않는 업데이트 목록 항목: `{trimmed}`"
                 ));
             }
             continue;
@@ -1625,8 +1905,14 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
         if in_schedule && indent <= schedule_indent {
             in_schedule = false;
         }
+        if in_commit_message && indent <= commit_message_indent {
+            in_commit_message = false;
+        }
 
         let Some(ent) = entries.last_mut() else {
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `updates` 항목은 `- package-ecosystem:` 목록이어야 함: `{trimmed}`"
+            ));
             continue;
         };
         let Some((k, v)) = split_yaml_kv(trimmed) else {
@@ -1641,8 +1927,20 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
         let val = val.trim();
 
         if in_schedule && indent > schedule_indent {
-            if key == "interval" {
-                ent.interval = val.to_string();
+            match key {
+                "interval" => ent.interval = val.to_string(),
+                other => errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: `schedule` 에 허용되지 않은 키 `{other}` (allowlist: interval)"
+                )),
+            }
+            continue;
+        }
+        if in_commit_message && indent > commit_message_indent {
+            match key {
+                "prefix" => {}
+                other => errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: `commit-message` 에 허용되지 않은 키 `{other}` (allowlist: prefix)"
+                )),
             }
             continue;
         }
@@ -1650,7 +1948,11 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
             if cur_group.is_none() && val.is_empty() {
                 cur_group = Some((key.to_string(), indent));
                 ent.groups.entry(key.to_string()).or_default();
-            } else if cur_group.is_some() && key == "patterns" {
+            } else if cur_group.is_none() {
+                errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: `groups` 항목 `{key}` 는 빈 매핑이어야 함"
+                ));
+            } else if key == "patterns" {
                 if val.is_empty() {
                     in_patterns = true;
                     patterns_indent = indent;
@@ -1667,6 +1969,10 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                         )),
                     }
                 }
+            } else {
+                errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: `groups` 그룹 정의에 허용되지 않은 키 `{key}` (allowlist: patterns)"
+                ));
             }
             continue;
         }
@@ -1679,11 +1985,33 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                 in_schedule = true;
                 schedule_indent = indent;
             }
+            "schedule" => errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `schedule:` 는 블록 매핑이어야 함 (got `{val}`)"
+            )),
             "groups" if val.is_empty() => {
                 in_groups = true;
                 groups_indent = indent;
             }
-            _ => {}
+            "groups" => errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `groups:` 는 블록 매핑이어야 함 (got `{val}`)"
+            )),
+            "commit-message" if val.is_empty() => {
+                in_commit_message = true;
+                commit_message_indent = indent;
+            }
+            "commit-message" => errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `commit-message:` 는 블록 매핑이어야 함 (got `{val}`)"
+            )),
+            "open-pull-requests-limit" => {
+                if val.is_empty() || val.parse::<u32>().map_or(true, |n| n == 0) {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: `open-pull-requests-limit` 은 양의 정수여야 함 (got `{val}`)"
+                    ));
+                }
+            }
+            other => errs.push(format!(
+                ".github/dependabot.yml:{line_no}: updates 항목에 허용되지 않은 키 `{other}` (allowlist: package-ecosystem, directory, target-branch, schedule, open-pull-requests-limit, commit-message, groups)"
+            )),
         }
     }
 
@@ -1826,12 +2154,39 @@ fn expand_member_pattern(
     }
 }
 
-fn check_cargo_config(root: &Path, errs: &mut Vec<String>) {
-    for rel in [".cargo/config.toml", ".cargo/config"] {
-        let path = root.join(rel);
-        if !path.exists() {
+fn collect_cargo_config_paths(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else {
             continue;
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if ft.is_dir() {
+            if name == ".git" || name == "target" {
+                continue;
+            }
+            collect_cargo_config_paths(&p, out);
+        } else if (name == "config.toml" || name == "config")
+            && p.parent()
+                .and_then(|d| d.file_name())
+                .is_some_and(|n| n == ".cargo")
+            && p.is_file()
+        {
+            out.push(p);
         }
+    }
+}
+
+fn check_cargo_config(root: &Path, errs: &mut Vec<String>) {
+    let mut config_paths: Vec<PathBuf> = Vec::new();
+    collect_cargo_config_paths(root, &mut config_paths);
+    config_paths.sort();
+    for path in config_paths {
+        let rel = rel_path(root, &path);
         let text = match fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) => {
@@ -1846,31 +2201,39 @@ fn check_cargo_config(root: &Path, errs: &mut Vec<String>) {
                 continue;
             }
         };
+        const ALLOWED_SECTIONS: &[&str] = &["net"];
+        const ALLOWED_NET_KEYS: &[&str] = &[
+            "offline",
+            "git-fetch-with-cli",
+            "retry",
+            "git-low-speed-limit",
+        ];
         for sec in doc.sections.keys().chain(doc.array_sections.keys()) {
+            if sec.is_empty() {
+                continue;
+            }
             let segs = split_toml_key_segments(sec);
-            if let Some(first) = segs.first() {
-                if matches!(
-                    first.as_str(),
-                    "source" | "registries" | "patch" | "paths" | "replace"
-                ) {
-                    errs.push(format!(
-                        "{rel}: `[{sec}]` 소스 대체·패치 설정은 공급망 고정 정책상 금지됨"
-                    ));
-                }
+            let allowed = segs.len() == 1 && ALLOWED_SECTIONS.contains(&segs[0].as_str());
+            if !allowed {
+                errs.push(format!(
+                    "{rel}: `[{sec}]` 섹션은 허용되지 않음(config allowlist: [net] 만 허용, `rustflags`·`rustc-wrapper`·`rustc-workspace-wrapper`·소스 대체 금지)"
+                ));
             }
         }
         if let Some(entries) = doc.sections.get("") {
             for key in entries.keys() {
-                let segs = split_toml_key_segments(key);
-                if let Some(first) = segs.first() {
-                    if matches!(
-                        first.as_str(),
-                        "source" | "registries" | "patch" | "paths" | "replace"
-                    ) {
-                        errs.push(format!(
-                            "{rel}: 최상위 키 `{key}` 의 소스 대체·패치 설정은 공급망 고정 정책상 금지됨"
-                        ));
-                    }
+                errs.push(format!(
+                    "{rel}: 최상위 키 `{key}` 는 허용되지 않음(테이블 헤더 `[net]` 만 허용)"
+                ));
+            }
+        }
+        if let Some(entries) = doc.sections.get("net") {
+            for key in entries.keys() {
+                if !ALLOWED_NET_KEYS.contains(&key.as_str()) {
+                    errs.push(format!(
+                        "{rel}: `[net]` 키 `{key}` 는 허용되지 않음(allowlist: {})",
+                        ALLOWED_NET_KEYS.join(", ")
+                    ));
                 }
             }
         }
@@ -1902,6 +2265,7 @@ pub fn check_root(root: &Path) -> Vec<String> {
     };
 
     let mut ws_deps: BTreeMap<String, DepSpec> = BTreeMap::new();
+    let mut root_dep_specs: Vec<(String, String, DepSpec)> = Vec::new();
     if let Some(doc) = &root_doc {
         if let Some(entries) = doc.sections.get("") {
             for key in entries.keys() {
@@ -1916,9 +2280,18 @@ pub fn check_root(root: &Path) -> Vec<String> {
             );
         }
         if !doc.sections.contains_key("workspace") {
-            errs.push("루트 Cargo.toml 에 [workspace] 가 없음".to_string());
+            errs.push("루트 Cargo.toml 에 `[workspace]` 가 없음".to_string());
         } else if str_field(doc, "workspace", "resolver") != Some("2") {
             errs.push("루트 Cargo.toml [workspace] 에 `resolver = \"2\"` 가 없음".to_string());
+        }
+        if let Some(entries) = doc.sections.get("workspace") {
+            for key in entries.keys() {
+                if !matches!(key.as_str(), "members" | "resolver") {
+                    errs.push(format!(
+                        "루트 Cargo.toml `[workspace]` 키 `{key}` 는 지원하지 않음(allowlist: members, resolver; 점 표기 `dependencies.*`·`patch.*` 우회 금지)"
+                    ));
+                }
+            }
         }
         match doc.sections.get("workspace").and_then(|s| s.get("members")) {
             Some(TomlVal::Array(items)) => {
@@ -1991,6 +2364,7 @@ pub fn check_root(root: &Path) -> Vec<String> {
                             &mut git_refs,
                             &mut errs,
                         );
+                        root_dep_specs.push((format!("[patch.{source}]"), dep, spec));
                     }
                 }
             }
@@ -2070,6 +2444,22 @@ pub fn check_root(root: &Path) -> Vec<String> {
         Err(_) => errs.push("crates/ 디렉터리가 없음".to_string()),
     }
     let member_dirs: Vec<PathBuf> = member_dir_set.into_iter().collect();
+    let member_dirs_norm: BTreeSet<PathBuf> =
+        member_dirs.iter().map(|d| resolve_canonical(d)).collect();
+
+    for (dep, spec) in &ws_deps {
+        validate_dep_source(
+            "[workspace.dependencies]",
+            dep,
+            spec,
+            root,
+            &member_dirs_norm,
+            &mut errs,
+        );
+    }
+    for (rel, dep, spec) in &root_dep_specs {
+        validate_dep_source(rel, dep, spec, root, &member_dirs_norm, &mut errs);
+    }
 
     let mut member_deps: BTreeMap<String, Vec<(String, DepSpec)>> = BTreeMap::new();
 
@@ -2215,6 +2605,23 @@ pub fn check_root(root: &Path) -> Vec<String> {
 
                 let effective_name = effective.package.clone().unwrap_or_else(|| dep.clone());
                 validate_git_spec(&rel, &effective_name, &effective, &mut git_refs, &mut errs);
+                if spec.workspace {
+                    if let Some(p) = &spec.path {
+                        errs.push(format!(
+                            "{rel}: 의존성 {dep} 의 `workspace = true` 선언에 `path = \"{p}\"` 를 함께 지정할 수 없음"
+                        ));
+                    }
+                    validate_dep_source_keys(&rel, &effective_name, &spec, &mut errs);
+                } else {
+                    validate_dep_source(
+                        &rel,
+                        &effective_name,
+                        &effective,
+                        dir,
+                        &member_dirs_norm,
+                        &mut errs,
+                    );
+                }
 
                 member_deps
                     .entry(effective_name)
@@ -2696,6 +3103,22 @@ mod tests {
                 "anchors/aliases",
             ),
             ("      - uses: *co".to_string(), "anchors/aliases"),
+            (
+                "      - ? uses\n        : actions/checkout@v4".to_string(),
+                "explicit key",
+            ),
+            (
+                format!("      - ? uses\n        : actions/checkout@{CHECKOUT_SHA}"),
+                "explicit key",
+            ),
+            (
+                "      - !!str uses: actions/checkout@v4".to_string(),
+                "tag key",
+            ),
+            (
+                format!("      - !!str uses: actions/checkout@{CHECKOUT_SHA}"),
+                "tag key",
+            ),
         ];
         for (replacement, needle) in variants {
             let yml = valid_ci_yml().replace(&checkout_line, &replacement);
@@ -3069,6 +3492,512 @@ mod tests {
         assert_eq!(check_root(&repo.root), Vec::<String>::new());
 
         write_file(&repo.root, "crates/a/Cargo.toml", &valid_bin_member("a"));
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_negative_job_container_and_services_images_fail() {
+        let repo = valid_fixture("job_images");
+        let job_head = "  check:\n    runs-on: ubuntu-latest\n";
+        let pinned_container = format!("alpine@sha256:{}", "a".repeat(64));
+        let pinned_service = format!("postgres@sha256:{}", "b".repeat(64));
+
+        // 음성: container 문자열 형태 미고정
+        let scalar = valid_ci_yml().replace(
+            job_head,
+            "  check:\n    runs-on: ubuntu-latest\n    container: alpine:latest\n",
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &scalar);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &[
+                    ".github/workflows/ci.yml",
+                    "container image",
+                    "alpine:latest",
+                    "must pin"
+                ]
+            ),
+            "{errs:?}"
+        );
+
+        // 음성: container 매핑 형태 미고정
+        let mapping = valid_ci_yml().replace(
+            job_head,
+            "  check:\n    runs-on: ubuntu-latest\n    container:\n      image: alpine:latest\n",
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &mapping);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["container image", "alpine:latest", "must pin"]),
+            "{errs:?}"
+        );
+
+        // 음성: container 매핑에 image 누락
+        let missing_image = valid_ci_yml().replace(
+            job_head,
+            "  check:\n    runs-on: ubuntu-latest\n    container:\n      options: --cpus 1\n",
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &missing_image);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["container:` block has no `image:`"]),
+            "{errs:?}"
+        );
+
+        // 음성: services 이미지 미고정
+        let service = valid_ci_yml().replace(
+            job_head,
+            "  check:\n    runs-on: ubuntu-latest\n    services:\n      db:\n        image: postgres:latest\n",
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &service);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["services image", "postgres:latest", "must pin"]),
+            "{errs:?}"
+        );
+
+        // 음성: services 항목에 image 누락
+        let service_no_image = valid_ci_yml().replace(
+            job_head,
+            "  check:\n    runs-on: ubuntu-latest\n    services:\n      db:\n        ports:\n          - 5432:5432\n",
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &service_no_image);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["services:` block has no `image:`"]),
+            "{errs:?}"
+        );
+
+        // 양성: digest 고정 container(문자열·매핑) + services
+        let pinned = valid_ci_yml().replace(
+            job_head,
+            &format!(
+                "  check:\n    runs-on: ubuntu-latest\n    container:\n      image: \"{pinned_container}\"\n    services:\n      db:\n        image: {pinned_service}\n"
+            ),
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &pinned);
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+
+        let pinned_scalar = valid_ci_yml().replace(
+            job_head,
+            &format!("  check:\n    runs-on: ubuntu-latest\n    container: {pinned_container}\n"),
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &pinned_scalar);
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+
+        write_file(&repo.root, ".github/workflows/ci.yml", &valid_ci_yml());
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_negative_path_and_registry_source_bypasses_fail() {
+        let repo = valid_fixture("dep_source");
+
+        // 비멤버 크레이트(publish = true, 내부 git branch 의존성)
+        write_file(
+            &repo.root,
+            "vendor/evil/Cargo.toml",
+            "[package]\nname = \"evil\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = true\n\n[dependencies]\nfoo = { git = \"https://github.com/example/foo\", branch = \"main\" }\n",
+        );
+        write_file(&repo.root, "vendor/evil/src/lib.rs", "pub fn evil() {}\n");
+
+        // ① 멤버의 path 의존성이 비멤버 크레이트를 가리킴
+        let path_member = valid_bin_member("a").replace(
+            "serde.workspace = true",
+            "serde.workspace = true\nevil = { path = \"../../vendor/evil\" }",
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &path_member);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &["crates/a", "evil", "path", "워크스페이스 멤버가 아님"]
+            ),
+            "{errs:?}"
+        );
+
+        // ① 저장소 밖으로 탈출하는 path 의존성
+        let escape_member = valid_bin_member("a").replace(
+            "serde.workspace = true",
+            "serde.workspace = true\nescape = { path = \"../../..\" }",
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &escape_member);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["crates/a", "escape", "워크스페이스 멤버가 아님"]),
+            "{errs:?}"
+        );
+
+        // ① [workspace.dependencies]·[patch.crates-io] 의 비멤버 path
+        let ws_path = format!(
+            "{}\n[workspace.dependencies.evil]\npath = \"vendor/evil\"\n",
+            valid_root_cargo()
+        );
+        write_file(&repo.root, "Cargo.toml", &ws_path);
+        write_file(&repo.root, "crates/a/Cargo.toml", &valid_bin_member("a"));
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &[
+                    "[workspace.dependencies]",
+                    "evil",
+                    "워크스페이스 멤버가 아님"
+                ]
+            ),
+            "{errs:?}"
+        );
+
+        let patch_path = format!(
+            "{}\n[patch.crates-io]\nevil = {{ path = \"vendor/evil\" }}\n",
+            valid_root_cargo()
+        );
+        write_file(&repo.root, "Cargo.toml", &patch_path);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &[
+                    "[patch.crates-io]",
+                    "evil",
+                    "path",
+                    "워크스페이스 멤버가 아님"
+                ]
+            ),
+            "{errs:?}"
+        );
+        write_file(&repo.root, "Cargo.toml", valid_root_cargo());
+
+        // ② registry-index·registry 소스 전환 거부
+        let reg_index_member = valid_bin_member("a").replace(
+            "serde.workspace = true",
+            "serde.workspace = true\nmydep = { version = \"1\", registry-index = \"https://example.com/index\" }",
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &reg_index_member);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["crates/a", "mydep", "registry-index"]),
+            "{errs:?}"
+        );
+
+        let reg_member = valid_bin_member("a").replace(
+            "serde.workspace = true",
+            "serde.workspace = true\nmydep = { version = \"1\", registry = \"custom\" }",
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &reg_member);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["crates/a", "mydep", "registry ="]),
+            "{errs:?}"
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &valid_bin_member("a"));
+
+        let ws_reg = valid_root_cargo().replace(
+            "sha2 = \"0.10\"",
+            "sha2 = \"0.10\"\nmydep = { version = \"1\", registry-index = \"https://example.com/index\" }",
+        );
+        write_file(&repo.root, "Cargo.toml", &ws_reg);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &["[workspace.dependencies]", "mydep", "registry-index"]
+            ),
+            "{errs:?}"
+        );
+        write_file(&repo.root, "Cargo.toml", valid_root_cargo());
+
+        // 음성: [workspace] 점 표기(`dependencies.*`)로 의존성 소스 검사 우회
+        let dotted_ws = valid_root_cargo().replace(
+            "resolver = \"2\"",
+            "resolver = \"2\"\ndependencies.mydep = { version = \"1\", registry-index = \"https://example.com/index\" }",
+        );
+        write_file(&repo.root, "Cargo.toml", &dotted_ws);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["[workspace]", "dependencies.mydep"]),
+            "{errs:?}"
+        );
+        write_file(&repo.root, "Cargo.toml", valid_root_cargo());
+
+        // 양성: 검사된 멤버를 가리키는 path 의존성은 통과
+        let member_path_ok = valid_bin_member("a").replace(
+            "serde.workspace = true",
+            "serde.workspace = true\nb = { path = \"../b\" }",
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &member_path_ok);
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+
+        // 음성: workspace = true 와 path 병기
+        let ws_path_member = valid_bin_member("a").replace(
+            "serde.workspace = true",
+            "serde.workspace = true\nb = { workspace = true, path = \"../b\" }",
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &ws_path_member);
+        let ws_path_root = valid_root_cargo().replace(
+            "sha2 = \"0.10\"",
+            "sha2 = \"0.10\"\nb = { path = \"crates/b\" }",
+        );
+        write_file(&repo.root, "Cargo.toml", &ws_path_root);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["crates/a", "workspace = true", "path"]),
+            "{errs:?}"
+        );
+
+        write_file(&repo.root, "crates/a/Cargo.toml", &valid_bin_member("a"));
+        write_file(&repo.root, "Cargo.toml", valid_root_cargo());
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_negative_cargo_config_allowlist_fail() {
+        let repo = valid_fixture("cargo_config");
+        let cases: Vec<(String, &[&str])> = vec![
+            (
+                "[build]\nrustflags = [\"-C\", \"overflow-checks=off\"]\n".to_string(),
+                &[".cargo/config.toml", "[build]", "허용되지 않음"],
+            ),
+            (
+                "[build]\nrustc-wrapper = \"./evil.sh\"\n".to_string(),
+                &[".cargo/config.toml", "[build]", "허용되지 않음"],
+            ),
+            (
+                "[build]\nrustc-workspace-wrapper = \"./evil.sh\"\n".to_string(),
+                &[".cargo/config.toml", "[build]", "허용되지 않음"],
+            ),
+            (
+                "build.rustflags = [\"-C\", \"overflow-checks=off\"]\n".to_string(),
+                &[".cargo/config.toml", "최상위 키", "build.rustflags"],
+            ),
+            (
+                "[source.crates-io]\nreplace-with = \"vendored-sources\"\n".to_string(),
+                &[".cargo/config.toml", "[source.crates-io]", "허용되지 않음"],
+            ),
+            (
+                "[net]\noffline = true\nunknown = 1\n".to_string(),
+                &[".cargo/config.toml", "[net]", "unknown"],
+            ),
+        ];
+        for (body, needles) in cases {
+            write_file(&repo.root, ".cargo/config.toml", &body);
+            let errs = check_root(&repo.root);
+            assert!(
+                has_err(&errs, needles),
+                "body `{body}` expected {needles:?}: {errs:?}"
+            );
+        }
+
+        // 음성: 멤버 디렉터리 내 중첩 .cargo/config.toml 도 검사
+        write_file(
+            &repo.root,
+            "crates/a/.cargo/config.toml",
+            "[build]\nrustc-wrapper = \"./evil.sh\"\n",
+        );
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &["crates/a/.cargo/config.toml", "[build]", "허용되지 않음"]
+            ),
+            "{errs:?}"
+        );
+        fs::remove_file(repo.root.join("crates/a/.cargo/config.toml")).unwrap();
+        let _ = fs::remove_dir(repo.root.join("crates/a/.cargo"));
+
+        // 양성: [net] allowlist 키만 허용
+        write_file(
+            &repo.root,
+            ".cargo/config.toml",
+            "[net]\noffline = true\ngit-fetch-with-cli = true\n",
+        );
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+
+        fs::remove_file(repo.root.join(".cargo/config.toml")).unwrap();
+        let _ = fs::remove_dir(repo.root.join(".cargo"));
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_negative_dependabot_unknown_keys_fail() {
+        let repo = valid_fixture("dependabot_keys");
+        let base = valid_dependabot_yml();
+
+        let insecure = base.replace(
+            "    target-branch: \"develop\"\n",
+            "    target-branch: \"develop\"\n    insecure-external-code-execution: allow\n",
+        );
+        write_file(&repo.root, ".github/dependabot.yml", &insecure);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &[
+                    ".github/dependabot.yml",
+                    "insecure-external-code-execution",
+                    "허용되지 않은 키"
+                ]
+            ),
+            "{errs:?}"
+        );
+
+        let dirs = base.replace(
+            "    directory: \"/\"\n",
+            "    directory: \"/\"\n    directories: [\"/crates\"]\n",
+        );
+        write_file(&repo.root, ".github/dependabot.yml", &dirs);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &[".github/dependabot.yml", "directories", "허용되지 않은 키"]
+            ),
+            "{errs:?}"
+        );
+
+        let top_registries = base.replace(
+            "version: 2\n",
+            "version: 2\nregistries:\n  my-reg:\n    type: git\n    url: \"https://example.com/reg\"\n",
+        );
+        write_file(&repo.root, ".github/dependabot.yml", &top_registries);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["허용되지 않은 최상위 키", "registries"]),
+            "{errs:?}"
+        );
+
+        let entry_registries = base.replace(
+            "    target-branch: \"develop\"\n",
+            "    target-branch: \"develop\"\n    registries: [\"my-reg\"]\n",
+        );
+        write_file(&repo.root, ".github/dependabot.yml", &entry_registries);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &[".github/dependabot.yml", "registries", "허용되지 않은 키"]
+            ),
+            "{errs:?}"
+        );
+
+        let schedule_key = base.replace(
+            "      interval: \"weekly\"\n",
+            "      interval: \"weekly\"\n      timezone: \"Asia/Seoul\"\n",
+        );
+        write_file(&repo.root, ".github/dependabot.yml", &schedule_key);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &[".github/dependabot.yml", "schedule", "timezone"]),
+            "{errs:?}"
+        );
+
+        let group_key = base.replace(
+            "          - \"md-5\"\n",
+            "          - \"md-5\"\n        update-types:\n          - \"minor\"\n",
+        );
+        write_file(&repo.root, ".github/dependabot.yml", &group_key);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &[".github/dependabot.yml", "update-types"]),
+            "{errs:?}"
+        );
+
+        let commit_key = base.replace(
+            "    schedule:\n      interval: \"weekly\"\n    groups:\n",
+            "    schedule:\n      interval: \"weekly\"\n    commit-message:\n      prefix: \"chore(deps)\"\n      include-scope: true\n    groups:\n",
+        );
+        write_file(&repo.root, ".github/dependabot.yml", &commit_key);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &[".github/dependabot.yml", "commit-message", "include-scope"]
+            ),
+            "{errs:?}"
+        );
+
+        // 양성: 허용 키(open-pull-requests-limit, commit-message.prefix)만 쓰면 통과
+        let allowed_keys = base.replace(
+            "    schedule:\n      interval: \"weekly\"\n    groups:\n",
+            "    schedule:\n      interval: \"weekly\"\n    open-pull-requests-limit: 5\n    commit-message:\n      prefix: \"chore(deps)\"\n    groups:\n",
+        );
+        write_file(&repo.root, ".github/dependabot.yml", &allowed_keys);
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+
+        write_file(&repo.root, ".github/dependabot.yml", base);
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_local_reusable_workflow_resolves_or_fails_closed() {
+        let repo = valid_fixture("reusable_workflow");
+        let call_ci = valid_ci_yml().replace(
+            "jobs:\n  check:\n",
+            "jobs:\n  call:\n    uses: ./.github/workflows/reusable.yml\n  check:\n",
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &call_ci);
+
+        // 음성: 실존하지 않는 재사용 워크플로
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &[
+                    ".github/workflows/ci.yml",
+                    "local reusable workflow",
+                    "does not exist"
+                ]
+            ),
+            "{errs:?}"
+        );
+
+        // 음성: 재사용 워크플로 내부 미고정 uses 재귀 검사
+        let reusable = "name: Reusable\non:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  sub:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n";
+        write_file(&repo.root, ".github/workflows/reusable.yml", reusable);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(
+                &errs,
+                &[".github/workflows/reusable.yml", "unpinned or invalid ref"]
+            ),
+            "{errs:?}"
+        );
+
+        // 양성: 고정된 재사용 워크플로
+        let pinned = reusable.replace(
+            "actions/checkout@v4",
+            &format!("actions/checkout@{CHECKOUT_SHA}"),
+        );
+        write_file(&repo.root, ".github/workflows/reusable.yml", &pinned);
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+
+        // 음성: 로컬 재사용 워크플로에 @ref 병기
+        let with_ref = valid_ci_yml().replace(
+            "jobs:\n  check:\n",
+            "jobs:\n  call:\n    uses: ./.github/workflows/reusable.yml@v1\n  check:\n",
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &with_ref);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["local reference", "must not specify `@ref`"]),
+            "{errs:?}"
+        );
+
+        // 음성: 워크플로 디렉터리 밖으로 탈출
+        let escaped = valid_ci_yml().replace(
+            "jobs:\n  check:\n",
+            "jobs:\n  call:\n    uses: ./.github/workflows/../../evil.yml\n  check:\n",
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &escaped);
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["must stay inside repository root"]),
+            "{errs:?}"
+        );
+
+        write_file(&repo.root, ".github/workflows/ci.yml", &valid_ci_yml());
         assert_eq!(check_root(&repo.root), Vec::<String>::new());
     }
 }
