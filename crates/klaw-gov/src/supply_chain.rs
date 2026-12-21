@@ -2170,8 +2170,11 @@ fn collect_cargo_config_paths(
         };
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if ft.is_symlink() && (name == ".cargo" || p.is_dir()) {
-            let kind = if name == ".cargo" {
+        let is_cargo_dir_name = name.eq_ignore_ascii_case(".cargo");
+        let is_cargo_config_name =
+            name.eq_ignore_ascii_case("config.toml") || name.eq_ignore_ascii_case("config");
+        if ft.is_symlink() && (is_cargo_dir_name || p.is_dir()) {
+            let kind = if is_cargo_dir_name {
                 "`.cargo` 경로"
             } else {
                 "디렉터리"
@@ -2183,14 +2186,14 @@ fn collect_cargo_config_paths(
             continue;
         }
         if ft.is_dir() {
-            if name == ".git" || name == "target" {
+            if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("target") {
                 continue;
             }
             collect_cargo_config_paths(&p, root, out, errs);
-        } else if (name == "config.toml" || name == "config")
+        } else if is_cargo_config_name
             && p.parent()
                 .and_then(|d| d.file_name())
-                .is_some_and(|n| n == ".cargo")
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".cargo"))
             && p.is_file()
         {
             out.push(p);
@@ -3865,6 +3868,59 @@ mod tests {
             "[net]\noffline = true\n",
         );
         assert_eq!(check_root(&repo.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_negative_case_variant_cargo_config_paths_fail_closed() {
+        // 음성 대조(NB-1): 대소문자 비구분 파일시스템(NTFS/APFS)에서 Cargo 가 로드할 수 있는
+        // `.Cargo/config.toml`, `.cargo/CONFIG.TOML`, `.CARGO/Config` 변형 경로에 금지 섹션이 있으면 거부한다.
+        for (rel, body) in [
+            (
+                "crates/a/.Cargo/config.toml",
+                "[build]\nrustc-wrapper = \"./evil-wrapper\"\n",
+            ),
+            (
+                "crates/a/.cargo/CONFIG.TOML",
+                "[build]\nrustc-wrapper = \"./evil-wrapper\"\n",
+            ),
+            (
+                ".CARGO/Config",
+                "[build]\nrustflags = [\"-C\", \"overflow-checks=off\"]\n",
+            ),
+        ] {
+            let repo = valid_fixture("cargo_config_case_neg");
+            write_file(&repo.root, rel, body);
+            let errs = check_root(&repo.root);
+            assert!(
+                has_err(&errs, &[rel, "[build]", "허용되지 않음"]),
+                "case-variant Cargo config `{rel}` must be inspected and rejected: {errs:?}"
+            );
+        }
+
+        // 양성 대조: 대소문자 변형 경로라도 허용된 `[net]` 키만 담고 있으면 통과한다.
+        let repo_ok = valid_fixture("cargo_config_case_pos");
+        write_file(
+            &repo_ok.root,
+            "crates/a/.Cargo/CONFIG.TOML",
+            "[net]\noffline = true\n",
+        );
+        assert_eq!(check_root(&repo_ok.root), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_negative_case_variant_cargo_symlink_fails_closed() {
+        let repo = valid_fixture("cargo_config_case_symlink");
+        std::os::unix::fs::symlink(
+            repo.root.join("missing-external-cargo"),
+            repo.root.join("crates/a/.Cargo"),
+        )
+        .unwrap();
+        let errs = check_root(&repo.root);
+        assert!(
+            has_err(&errs, &["crates/a/.Cargo", "심볼릭 링크"]),
+            "case-variant `.Cargo` symlink must be rejected: {errs:?}"
+        );
     }
 
     #[test]
