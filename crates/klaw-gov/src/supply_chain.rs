@@ -220,28 +220,27 @@ fn split_toml_dotted_raw(s: &str) -> Vec<String> {
     parts
 }
 
-fn normalize_toml_segment(seg: &str) -> String {
+fn normalize_toml_segment(seg: &str) -> Result<String, String> {
     let t = seg.trim();
     let quoted = (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
         || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2);
     if quoted {
-        if let Ok(unquoted) = parse_string(t) {
-            if !unquoted.contains('.') {
-                return unquoted;
-            }
+        let unquoted = parse_string(t)?;
+        if !unquoted.contains('.') {
+            return Ok(unquoted);
         }
-        return t.to_string();
+        return Ok(t.to_string());
     }
-    t.to_string()
+    Ok(t.to_string())
 }
 
 /// TOML 따옴표 키(`"branch" = ...`, `["profile"."release"]`)를 의미상 같은 평문 키로 정규화한다.
-fn normalize_toml_key(raw: &str) -> String {
-    split_toml_dotted_raw(raw)
+fn normalize_toml_key(raw: &str) -> Result<String, String> {
+    let parts: Result<Vec<_>, _> = split_toml_dotted_raw(raw)
         .iter()
         .map(|seg| normalize_toml_segment(seg))
-        .collect::<Vec<_>>()
-        .join(".")
+        .collect();
+    Ok(parts?.join("."))
 }
 
 fn split_toml_key_segments(canonical: &str) -> Vec<String> {
@@ -310,8 +309,12 @@ fn parse_string(s: &str) -> Result<String, String> {
                 Some('e') => out.push('\u{1b}'),
                 Some('"') => out.push('"'),
                 Some('\\') => out.push('\\'),
-                Some(kind @ ('u' | 'U')) => {
-                    let digits = if kind == 'u' { 4 } else { 8 };
+                Some(kind @ ('x' | 'u' | 'U')) => {
+                    let digits = match kind {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
                     let hex: String = chars.by_ref().take(digits).collect();
                     if hex.len() != digits || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
                         return Err(format!("invalid TOML unicode escape: \\{kind}{hex}"));
@@ -364,7 +367,7 @@ fn parse_value(s: &str) -> Result<TomlVal, String> {
             let Some((k, v)) = split_key_val(&part) else {
                 return Err(format!("inline table entry missing `=`: {part}"));
             };
-            table.insert(normalize_toml_key(k.trim()), parse_value(v)?);
+            table.insert(normalize_toml_key(k.trim())?, parse_value(v)?);
         }
         return Ok(TomlVal::Table(table));
     }
@@ -394,7 +397,7 @@ fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
             if !line.ends_with("]]") {
                 return Err(format!("unclosed array-of-tables header: {line}"));
             }
-            let name = normalize_toml_key(line[2..line.len() - 2].trim());
+            let name = normalize_toml_key(line[2..line.len() - 2].trim())?;
             let list = doc.array_sections.entry(name.clone()).or_default();
             list.push(BTreeMap::new());
             current = ActiveSection::ArrayItem(name, list.len() - 1);
@@ -404,7 +407,7 @@ fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
             if !line.ends_with(']') {
                 return Err(format!("unclosed table header: {line}"));
             }
-            current = ActiveSection::Regular(normalize_toml_key(line[1..line.len() - 1].trim()));
+            current = ActiveSection::Regular(normalize_toml_key(line[1..line.len() - 1].trim())?);
             continue;
         }
         let Some((key, val)) = split_key_val(&line) else {
@@ -420,7 +423,7 @@ fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
             i += 1;
         }
         let parsed = parse_value(&val_text)?;
-        let key = normalize_toml_key(key.trim());
+        let key = normalize_toml_key(key.trim())?;
         match &current {
             ActiveSection::Regular(sec) => {
                 doc.sections
@@ -1356,10 +1359,42 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
     if !logical.trim().is_empty() {
         lines.push(logical);
     }
+    let mut heredoc: Option<String> = None;
     for line in &lines {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if let Some(delim) = &heredoc {
+            if line == delim {
+                heredoc = None;
+            }
             continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            // Parser directive: `# syntax=<image>` pulls a frontend image.
+            let directive = line.strip_prefix("#").unwrap_or(line).trim();
+            if let Some(img) = directive
+                .strip_prefix("syntax")
+                .map(str::trim_start)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::trim)
+            {
+                validate_image_digest(rel, 0, "Dockerfile `# syntax=`", img, errs);
+            }
+            continue;
+        }
+        // Heredoc body must not register fake stages/instructions.
+        if let Some(pos) = line.find("<<") {
+            let rest = line[pos + 2..].trim_start_matches('-').trim();
+            let delim: String = rest
+                .trim_matches(|c| c == '"' || c == '\'')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !delim.is_empty() {
+                heredoc = Some(delim);
+            }
         }
         let tokens: Vec<&str> = line.split_whitespace().collect();
         let Some(instr) = tokens.first() else {
@@ -1388,6 +1423,34 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
                     stages.insert(stage.to_ascii_lowercase());
                 }
             }
+        } else if instr.eq_ignore_ascii_case("run") {
+            for tok in &tokens[1..] {
+                if let Some(mount) = tok.strip_prefix("--mount=") {
+                    for part in mount.split(',') {
+                        if let Some(src) = part.strip_prefix("from=") {
+                            if src.parse::<usize>().is_err()
+                                && !stages.contains(&src.to_ascii_lowercase())
+                            {
+                                validate_image_digest(
+                                    rel,
+                                    0,
+                                    "Dockerfile `RUN --mount from=`",
+                                    src,
+                                    errs,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } else if instr.eq_ignore_ascii_case("add") {
+            for tok in &tokens[1..] {
+                if tok.starts_with("http://") || tok.starts_with("https://") {
+                    errs.push(format!(
+                        "{rel}: Dockerfile remote `ADD {tok}` is not allowed (no checksum pinning)"
+                    ));
+                }
+            }
         } else if instr.eq_ignore_ascii_case("copy") {
             for tok in &tokens[1..] {
                 if let Some(src) = tok.strip_prefix("--from=") {
@@ -1398,6 +1461,9 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
                 }
             }
         }
+    }
+    if heredoc.is_some() {
+        errs.push(format!("{rel}: Dockerfile unterminated heredoc"));
     }
     if !saw_from {
         errs.push(format!("{rel}: Dockerfile missing `FROM` instruction"));
@@ -3522,6 +3588,51 @@ mod tests {
         );
         let errs = check_root(&repo.root);
         assert!(has_err(&errs, &["COPY --from", "must pin"]), "{errs:?}");
+        // TOML 1.1 \xHH escaped section header decodes to [dependencies].
+        write_file(&repo.root, ".github/workflows/ci.yml", &valid_ci_yml());
+        let escaped_x = format!(
+            "{}\n[\"\\x64ependencies\"]\nfoo = {{ git = \"https://github.com/example/foo\", branch = \"main\" }}\n",
+            valid_bin_member("a")
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &escaped_x);
+        let errs = check_root(&repo.root);
+        assert!(has_err(&errs, &["foo", "branch"]), "{errs:?}");
+        // Invalid escape in a section header fails closed (no raw-key pass-through).
+        let bad_section = format!(
+            "{}\n[\"\\u00zzependencies\"]\nfoo = \"1\"\n",
+            valid_bin_member("a")
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &bad_section);
+        let errs = check_root(&repo.root);
+        assert!(!errs.is_empty(), "bad section escape must fail closed");
+        write_file(&repo.root, "crates/a/Cargo.toml", &valid_bin_member("a"));
+        // Dockerfile external references beyond FROM/COPY --from.
+        write_file(&repo.root, ".github/workflows/ci.yml", &with_local);
+        for (body, needle) in [
+            ("# syntax=docker/dockerfile:1\nFROM scratch\n", "syntax"),
+            (
+                "FROM scratch\nRUN --mount=type=bind,from=alpine:latest true\n",
+                "RUN --mount",
+            ),
+            ("FROM scratch\nADD https://example.com/x.tar.gz /x\n", "remote `ADD"),
+            (
+                "FROM scratch\nRUN <<EOF\nFROM alpine:latest AS builder\nEOF\nCOPY --from=builder /x /x\n",
+                "COPY --from",
+            ),
+        ] {
+            write_file(&repo.root, ".github/actions/local/Dockerfile", body);
+            let errs = check_root(&repo.root);
+            assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
+        }
+        write_file(
+            &repo.root,
+            ".github/actions/local/Dockerfile",
+            &format!(
+                "# syntax=docker/dockerfile@sha256:{}\nFROM scratch\n",
+                "c".repeat(64)
+            ),
+        );
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
     }
 
     #[test]
