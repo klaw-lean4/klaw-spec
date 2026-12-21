@@ -1364,14 +1364,19 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
             continue;
         }
         let trimmed = raw.trim();
-        if logical.is_empty() && (trimmed.is_empty() || trimmed.starts_with('#')) {
-            lines.push(raw.to_string());
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            // Comment/blank lines inside a continuation are removed by
+            // BuildKit without breaking the joined instruction.
+            if logical.is_empty() {
+                lines.push(raw.to_string());
+            }
             continue;
         }
         let line = raw.trim_end();
         if let Some(head) = line.strip_suffix('\\') {
+            // Docker removes only backslash+newline; no space is inserted,
+            // so a token split across lines rejoins as one token.
             logical.push_str(head);
-            logical.push(' ');
             continue;
         }
         logical.push_str(line);
@@ -3773,6 +3778,28 @@ mod tests {
             ),
             (
                 "FROM scratch\n# comment \\\nCOPY --from=alpine:latest /x /x\n",
+                "COPY --from",
+            ),
+        ] {
+            write_file(&repo.root, ".github/actions/local/Dockerfile", body);
+            let errs = check_root(&repo.root);
+            assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
+        }
+        for (body, needle) in [
+            (
+                "FROM scratch\nCOPY \\\n# comment\n--from=alpine:latest /x /x\n",
+                "COPY --from",
+            ),
+            (
+                "FROM scratch\nCOPY \\\n\n--from=alpine:latest /x /x\n",
+                "COPY --from",
+            ),
+            (
+                "FROM scratch\nCOPY --fro\\\nm=alpine:latest /x /x\n",
+                "COPY --from",
+            ),
+            (
+                "FROM scratch\nRUN <\\\n<EOF\nFROM alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS builder\nEOF\nCOPY --from=builder /x /x\n",
                 "COPY --from",
             ),
         ] {
