@@ -302,13 +302,28 @@ fn parse_string(s: &str) -> Result<String, String> {
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             match chars.next() {
-                Some('n') => out.push('\n'),
+                Some('b') => out.push('\u{8}'),
                 Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('f') => out.push('\u{c}'),
+                Some('r') => out.push('\r'),
+                Some('e') => out.push('\u{1b}'),
                 Some('"') => out.push('"'),
                 Some('\\') => out.push('\\'),
+                Some(kind @ ('u' | 'U')) => {
+                    let digits = if kind == 'u' { 4 } else { 8 };
+                    let hex: String = chars.by_ref().take(digits).collect();
+                    if hex.len() != digits || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Err(format!("invalid TOML unicode escape: \\{kind}{hex}"));
+                    }
+                    let code = u32::from_str_radix(&hex, 16)
+                        .map_err(|_| format!("invalid TOML unicode escape: \\{kind}{hex}"))?;
+                    let decoded = char::from_u32(code)
+                        .ok_or_else(|| format!("invalid TOML unicode scalar: \\{kind}{hex}"))?;
+                    out.push(decoded);
+                }
                 Some(other) => {
-                    out.push('\\');
-                    out.push(other);
+                    return Err(format!("unsupported TOML string escape: \\{other}"));
                 }
                 None => return Err("unterminated string escape".to_string()),
             }
@@ -1305,11 +1320,87 @@ fn validate_runs_image(
             errs.push(format!(
                 "{rel}:{line_no}: local Dockerfile action is missing `Dockerfile`"
             ));
+        } else {
+            validate_dockerfile(rel, action_dir, errs);
         }
     } else {
         errs.push(format!(
             "{rel}:{line_no}: docker action `runs.image` must be `Dockerfile` or digest-pinned `docker://...@sha256:<64-lowercase-hex>` (got `{val}`)"
         ));
+    }
+}
+
+fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
+    let path = action_dir.join("Dockerfile");
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            errs.push(format!("{rel}: failed to read Dockerfile: {e}"));
+            return;
+        }
+    };
+    let mut stages: BTreeSet<String> = BTreeSet::new();
+    let mut saw_from = false;
+    let mut logical = String::new();
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim_end();
+        if let Some(head) = trimmed.strip_suffix('\\') {
+            logical.push_str(head);
+            logical.push(' ');
+        } else {
+            logical.push_str(trimmed);
+            lines.push(std::mem::take(&mut logical));
+        }
+    }
+    if !logical.trim().is_empty() {
+        lines.push(logical);
+    }
+    for line in &lines {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(instr) = tokens.first() else {
+            continue;
+        };
+        if instr.eq_ignore_ascii_case("from") {
+            saw_from = true;
+            let mut idx = 1;
+            while idx < tokens.len() && tokens[idx].starts_with("--") {
+                idx += if tokens[idx].contains('=') { 1 } else { 2 };
+            }
+            let Some(image) = tokens.get(idx) else {
+                errs.push(format!("{rel}: Dockerfile `FROM` missing image"));
+                continue;
+            };
+            if !image.eq_ignore_ascii_case("scratch")
+                && !stages.contains(&image.to_ascii_lowercase())
+            {
+                validate_image_digest(rel, 0, "Dockerfile `FROM`", image, errs);
+            }
+            if tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("as"))
+            {
+                if let Some(stage) = tokens.get(idx + 2) {
+                    stages.insert(stage.to_ascii_lowercase());
+                }
+            }
+        } else if instr.eq_ignore_ascii_case("copy") {
+            for tok in &tokens[1..] {
+                if let Some(src) = tok.strip_prefix("--from=") {
+                    if src.parse::<usize>().is_err() && !stages.contains(&src.to_ascii_lowercase())
+                    {
+                        validate_image_digest(rel, 0, "Dockerfile `COPY --from`", src, errs);
+                    }
+                }
+            }
+        }
+    }
+    if !saw_from {
+        errs.push(format!("{rel}: Dockerfile missing `FROM` instruction"));
     }
 }
 
@@ -3357,6 +3448,80 @@ mod tests {
 
         write_file(&repo.root, ".github/workflows/ci.yml", &valid_ci_yml());
         assert_eq!(check_root(&repo.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_negative_toml_unicode_escape_and_dockerfile_from_fail() {
+        let repo = valid_fixture("unicode_escape_dockerfile");
+        // Escaped section header decodes to [dependencies]: git branch dep must be caught.
+        let escaped_section = format!(
+            "{}\n[\"depend\\u0065ncies\"]\nfoo = {{ git = \"https://github.com/example/foo\", branch = \"main\" }}\n",
+            valid_bin_member("a")
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &escaped_section);
+        let errs = check_root(&repo.root);
+        assert!(has_err(&errs, &["foo", "branch"]), "{errs:?}");
+        // Escaped inline-table key decodes to `branch`.
+        let escaped_key = format!(
+            "{}\n[dependencies]\nfoo = {{ git = \"https://github.com/example/foo\", \"bran\\u0063h\" = \"main\" }}\n",
+            valid_bin_member("a")
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &escaped_key);
+        let errs = check_root(&repo.root);
+        assert!(has_err(&errs, &["foo", "branch"]), "{errs:?}");
+        // Invalid unicode escape fails closed instead of passing through.
+        let bad_escape = format!(
+            "{}\n[dependencies]\nfoo = {{ git = \"https://github.com/example/foo\\u00zz\" }}\n",
+            valid_bin_member("a")
+        );
+        write_file(&repo.root, "crates/a/Cargo.toml", &bad_escape);
+        let errs = check_root(&repo.root);
+        assert!(!errs.is_empty(), "invalid escape must fail closed");
+        write_file(&repo.root, "crates/a/Cargo.toml", &valid_bin_member("a"));
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+
+        let checkout_line = format!("      - uses: actions/checkout@{CHECKOUT_SHA} # v4\n");
+        let with_local = valid_ci_yml().replace(
+            &checkout_line,
+            &format!("{checkout_line}      - uses: ./.github/actions/local\n"),
+        );
+        write_file(&repo.root, ".github/workflows/ci.yml", &with_local);
+        let dockerfile_action = "name: LocalDocker\nruns:\n  using: docker\n  image: Dockerfile\n";
+        write_file(
+            &repo.root,
+            ".github/actions/local/action.yml",
+            dockerfile_action,
+        );
+        write_file(
+            &repo.root,
+            ".github/actions/local/Dockerfile",
+            "FROM alpine:latest\n",
+        );
+        let errs = check_root(&repo.root);
+        assert!(has_err(&errs, &["Dockerfile", "must pin"]), "{errs:?}");
+        write_file(
+            &repo.root,
+            ".github/actions/local/Dockerfile",
+            &format!("FROM alpine@sha256:{}\n", "a".repeat(64)),
+        );
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+        // Multi-stage: stage reference and COPY --from=<stage> pass; external COPY --from fails.
+        write_file(
+            &repo.root,
+            ".github/actions/local/Dockerfile",
+            &format!(
+                "FROM alpine@sha256:{} AS builder\nFROM scratch\nCOPY --from=builder /bin/x /x\n",
+                "b".repeat(64)
+            ),
+        );
+        assert_eq!(check_root(&repo.root), Vec::<String>::new());
+        write_file(
+            &repo.root,
+            ".github/actions/local/Dockerfile",
+            "FROM scratch\nCOPY --from=alpine:latest /bin/x /x\n",
+        );
+        let errs = check_root(&repo.root);
+        assert!(has_err(&errs, &["COPY --from", "must pin"]), "{errs:?}");
     }
 
     #[test]
