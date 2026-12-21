@@ -39,9 +39,9 @@
       },
       "required": [
         "corpus",
-        "eff_date",
+        "raw_id",
         "mst",
-        "raw_id"
+        "eff_date"
       ],
       "type": "object"
     },
@@ -52,9 +52,7 @@
           "additionalProperties": false,
           "properties": {
             "op": {
-              "enum": [
-                "insert_unit"
-              ],
+              "const": "insert_unit",
               "type": "string"
             },
             "target": {
@@ -75,9 +73,7 @@
           "additionalProperties": false,
           "properties": {
             "op": {
-              "enum": [
-                "delete_unit"
-              ],
+              "const": "delete_unit",
               "type": "string"
             },
             "target": {
@@ -100,9 +96,7 @@
               "type": "string"
             },
             "op": {
-              "enum": [
-                "replace_span"
-              ],
+              "const": "replace_span",
               "type": "string"
             },
             "target": {
@@ -110,10 +104,10 @@
             }
           },
           "required": [
-            "new_span",
-            "old_span",
             "op",
-            "target"
+            "target",
+            "old_span",
+            "new_span"
           ],
           "type": "object"
         },
@@ -124,9 +118,7 @@
               "$ref": "#/definitions/UnitCoord"
             },
             "op": {
-              "enum": [
-                "renumber_unit"
-              ],
+              "const": "renumber_unit",
               "type": "string"
             },
             "to": {
@@ -134,8 +126,8 @@
             }
           },
           "required": [
-            "from",
             "op",
+            "from",
             "to"
           ],
           "type": "object"
@@ -144,9 +136,7 @@
           "additionalProperties": false,
           "properties": {
             "op": {
-              "enum": [
-                "cross_law_addendum_patch"
-              ],
+              "const": "cross_law_addendum_patch",
               "type": "string"
             },
             "ops": {
@@ -161,8 +151,8 @@
           },
           "required": [
             "op",
-            "ops",
-            "target_doc"
+            "target_doc",
+            "ops"
           ],
           "type": "object"
         },
@@ -183,9 +173,7 @@
               ]
             },
             "op": {
-              "enum": [
-                "transitional_condition"
-              ],
+              "const": "transitional_condition",
               "type": "string"
             },
             "target": {
@@ -193,9 +181,9 @@
             }
           },
           "required": [
-            "condition_text",
             "op",
-            "target"
+            "target",
+            "condition_text"
           ],
           "type": "object"
         }
@@ -212,7 +200,7 @@
         },
         {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -248,9 +236,7 @@
           "$ref": "#/definitions/CalendarDate"
         },
         "kind": {
-          "enum": [
-            "enact_law"
-          ],
+          "const": "enact_law",
           "type": "string"
         },
         "title": {
@@ -258,10 +244,10 @@
         }
       },
       "required": [
-        "doc",
-        "effective_date",
         "kind",
-        "title"
+        "doc",
+        "title",
+        "effective_date"
       ],
       "type": "object"
     },
@@ -275,9 +261,7 @@
           "$ref": "#/definitions/CalendarDate"
         },
         "kind": {
-          "enum": [
-            "full_amend_law"
-          ],
+          "const": "full_amend_law",
           "type": "string"
         },
         "title": {
@@ -285,10 +269,10 @@
         }
       },
       "required": [
-        "doc",
-        "effective_date",
         "kind",
-        "title"
+        "doc",
+        "title",
+        "effective_date"
       ],
       "type": "object"
     },
@@ -302,9 +286,7 @@
           "$ref": "#/definitions/CalendarDate"
         },
         "kind": {
-          "enum": [
-            "partial_amend_op"
-          ],
+          "const": "partial_amend_op",
           "type": "string"
         },
         "operations": {
@@ -315,9 +297,9 @@
         }
       },
       "required": [
+        "kind",
         "doc",
         "effective_date",
-        "kind",
         "operations"
       ],
       "type": "object"

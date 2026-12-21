@@ -10,25 +10,25 @@
         },
         "count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "total_bytes": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "total_rows": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
         "_merkle_root",
         "count",
-        "total_bytes",
-        "total_rows"
+        "total_rows",
+        "total_bytes"
       ],
       "type": "object"
     },
@@ -56,14 +56,14 @@
         },
         "schema": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "content_sha256",
+        "schema",
         "rules_ver",
-        "schema"
+        "content_sha256"
       ],
       "type": "object"
     },
@@ -73,7 +73,7 @@
           "items": [
             {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -91,12 +91,13 @@
             },
             {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             {
               "format": "uint8",
-              "minimum": 0.0,
+              "maximum": 255,
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -111,7 +112,7 @@
           "items": [
             {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -129,7 +130,7 @@
             },
             {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             }
           ],
@@ -138,7 +139,7 @@
           "type": "array"
         }
       ],
-      "description": "Per-article slice index entry in `sem/<law_id>.jsonl` `_meta.arts`. Supports legacy 6-tuple `[pos, code, csig, ssig, future, n_rows]` (conservative fallback on `rules_ver` change) and v1.x 8-tuple `[..., art_dep_flags, art_used_rules_hash]`."
+      "description": "Per-article slice index entry in `sem/<law_id>.jsonl` `_meta.arts`.\nSupports legacy 6-tuple `[pos, code, csig, ssig, future, n_rows]` (conservative fallback on\n`rules_ver` change) and v1.x 8-tuple `[..., art_dep_flags, art_used_rules_hash]`."
     },
     "SemManifestEntry": {
       "additionalProperties": false,
@@ -146,7 +147,7 @@
       "properties": {
         "byte_len": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "law_id": {
@@ -154,7 +155,7 @@
         },
         "rows": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "sem_sha256": {
@@ -162,10 +163,10 @@
         }
       },
       "required": [
-        "byte_len",
         "law_id",
+        "sem_sha256",
         "rows",
-        "sem_sha256"
+        "byte_len"
       ],
       "type": "object"
     },
@@ -192,7 +193,7 @@
           ]
         },
         "has_future": {
-          "description": "Present (and `true`) iff the law contains future-effective articles. The legacy spelling `volatile` is not part of the contract and is rejected by `deny_unknown_fields`.",
+          "description": "Present (and `true`) iff the law contains future-effective articles.\nThe legacy spelling `volatile` is not part of the contract and is rejected\nby `deny_unknown_fields`.",
           "type": [
             "boolean",
             "null"
@@ -200,7 +201,7 @@
         },
         "rows": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "rules_ver": {
@@ -218,10 +219,10 @@
       },
       "required": [
         "_meta",
-        "ast",
-        "rows",
         "sha256",
-        "version"
+        "version",
+        "ast",
+        "rows"
       ],
       "type": "object"
     },
@@ -231,12 +232,12 @@
       "properties": {
         "byte_len": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "rows": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "sha256": {
@@ -247,10 +248,10 @@
         }
       },
       "required": [
-        "byte_len",
-        "rows",
+        "shard_file",
         "sha256",
-        "shard_file"
+        "rows",
+        "byte_len"
       ],
       "type": "object"
     }
@@ -264,15 +265,13 @@
           "$ref": "#/definitions/SemMetaHeader"
         },
         "record_kind": {
-          "enum": [
-            "sem_meta"
-          ],
+          "const": "sem_meta",
           "type": "string"
         }
       },
       "required": [
-        "header",
-        "record_kind"
+        "record_kind",
+        "header"
       ],
       "type": "object"
     },
@@ -283,15 +282,13 @@
           "$ref": "#/definitions/SemManifestEntry"
         },
         "record_kind": {
-          "enum": [
-            "sem_manifest_row"
-          ],
+          "const": "sem_manifest_row",
           "type": "string"
         }
       },
       "required": [
-        "entry",
-        "record_kind"
+        "record_kind",
+        "entry"
       ],
       "type": "object"
     },
@@ -302,15 +299,13 @@
           "$ref": "#/definitions/ShardManifestEntry"
         },
         "record_kind": {
-          "enum": [
-            "shard_manifest_row"
-          ],
+          "const": "shard_manifest_row",
           "type": "string"
         }
       },
       "required": [
-        "entry",
-        "record_kind"
+        "record_kind",
+        "entry"
       ],
       "type": "object"
     },
@@ -322,15 +317,13 @@
           "$ref": "#/definitions/MerkleManifestFooter"
         },
         "record_kind": {
-          "enum": [
-            "sem_manifest_footer"
-          ],
+          "const": "sem_manifest_footer",
           "type": "string"
         }
       },
       "required": [
-        "footer",
-        "record_kind"
+        "record_kind",
+        "footer"
       ],
       "type": "object"
     },
@@ -342,15 +335,13 @@
           "$ref": "#/definitions/MerkleManifestFooter"
         },
         "record_kind": {
-          "enum": [
-            "shard_manifest_footer"
-          ],
+          "const": "shard_manifest_footer",
           "type": "string"
         }
       },
       "required": [
-        "footer",
-        "record_kind"
+        "record_kind",
+        "footer"
       ],
       "type": "object"
     },
@@ -358,9 +349,7 @@
       "additionalProperties": false,
       "properties": {
         "record_kind": {
-          "enum": [
-            "rules_snapshot"
-          ],
+          "const": "rules_snapshot",
           "type": "string"
         },
         "snapshot": {

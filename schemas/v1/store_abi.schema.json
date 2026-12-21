@@ -7,7 +7,7 @@
       "properties": {
         "length_bytes": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "name": {
@@ -15,7 +15,7 @@
         },
         "offset_bytes": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "sha256": {
@@ -23,9 +23,9 @@
         }
       },
       "required": [
-        "length_bytes",
         "name",
         "offset_bytes",
+        "length_bytes",
         "sha256"
       ],
       "type": "object"
@@ -35,7 +35,7 @@
   "properties": {
     "schema_major": {
       "format": "uint32",
-      "minimum": 0.0,
+      "minimum": 0,
       "type": "integer"
     },
     "sections": {
