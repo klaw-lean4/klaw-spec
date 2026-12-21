@@ -44,17 +44,48 @@ fn is_lower_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// True for Unicode Cf (format) code points: zero-width/BOM and friends
-/// (U+200B..=U+200F, U+2028..=U+202E, U+2060..=U+2064, U+2066..=U+206F,
-/// U+FEFF, ...). A sentinel display name must be free of them: they are
-/// invisible, so `"X\u{200B}"` beside `"X"` would double-count one
-/// unresolved target in `ext_sentinels_count` and fail to join, exactly
-/// like the untrimmed forms the trim-stable rule already rejects.
-/// `char::is_control` does not cover Cf (it is Cc only), so this check is
-/// additive and fail-closed (INV-10).
+/// True for all 170 Unicode `Cf` (`General_Category=Format`) code points
+/// (soft hyphen `U+00AD`, Arabic/Syriac/Kaithi/Egyptian/Shorthand/Musical
+/// format controls, Mongolian vowel separator `U+180E`, zero-width/bidi marks
+/// `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060..=U+2064`, `U+2066..=U+206F`,
+/// BOM `U+FEFF`, interlinear annotations `U+FFF9..=U+FFFB`, and plane-14 tag
+/// characters `U+E0001`, `U+E0020..=U+E007F`) plus Unicode `Zl`/`Zp`
+/// line/paragraph separators (`U+2028..=U+2029`, which `trim()` only strips at
+/// string boundaries while `char::is_control` [`Cc` only] misses internally).
+///
+/// A sentinel display name must be free of them: invisible format characters
+/// and embedded line/paragraph separators let `"X\u{200B}"` or `"X\u{00AD}"`
+/// beside `"X"` double-count one unresolved target in `ext_sentinels_count`
+/// and fail to join, just like untrimmed forms rejected by the trim-stable
+/// rule. `char::is_control` covers `Cc` only, so this gate is additive and
+/// fail-closed (INV-02/10).
 fn has_format_char(s: &str) -> bool {
-    s.chars()
-        .any(|c| matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}'))
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+    })
 }
 
 fn validate_snap_date(s: &str) -> Result<(), String> {
@@ -521,7 +552,7 @@ impl LeanEdgeInput {
                 || has_format_char(&self.dst_law)
             {
                 return Err(
-                    "lean edge external dst_law must be a trimmed non-empty display name free of format characters".into(),
+                    "lean edge external dst_law must be a trimmed non-empty display name free of format (Cf) and line/paragraph separator (Zl/Zp) characters".into(),
                 );
             }
         } else if !is_identifier_token(&self.dst_law) {
@@ -1197,11 +1228,13 @@ mod tests {
             );
         }
 
-        // Zero-width/format-character bypass (INV-10): Cf code points are
-        // invisible and `is_control` (Cc only) does not catch them, so a
-        // zero-width-suffixed name would silently double-count one sentinel.
-        // POS: every Cf variant at front/middle/back is rejected.
+        // Zero-width/format-character bypass (INV-10): Cf (Format) and
+        // internal Zl/Zp (U+2028/U+2029) code points are not caught by
+        // `is_control` (Cc only), so a format-tainted display name would
+        // silently double-count one sentinel.
+        // POS: standalone ZWSP plus every Cf and Zl/Zp range at front/middle/back is rejected.
         for name in [
+            "\u{200B}",             // standalone ZWSP (#20 minimal repro 3)
             "\u{200B}sample law",   // ZWSP prefix
             "sample\u{200B}law",    // ZWSP inside
             "sample law\u{200B}",   // ZWSP suffix
@@ -1214,6 +1247,24 @@ mod tests {
             "sample law\u{FEFF}",   // BOM suffix
             "sample\u{202E}law",    // RTL override inside
             "sample\u{2066}law",    // LRI inside
+            "sample\u{2028}law",    // Zl LINE SEPARATOR inside
+            "sample\u{2029}law",    // Zp PARAGRAPH SEPARATOR inside
+            "sample\u{00AD}law",    // SOFT HYPHEN (Cf)
+            "\u{0600}sample law",   // ARABIC NUMBER SIGN (U+0600..=U+0605)
+            "sample\u{061C}law",    // ARABIC LETTER MARK
+            "sample\u{06DD}law",    // ARABIC END OF AYAH
+            "sample\u{070F}law",    // SYRIAC ABBREVIATION MARK
+            "sample\u{0890}law",    // ARABIC POUND MARK ABOVE (U+0890..=U+0891)
+            "sample\u{08E2}law",    // ARABIC DISPUTED END OF AYAH
+            "sample\u{180E}law",    // MONGOLIAN VOWEL SEPARATOR
+            "sample\u{FFF9}law",    // INTERLINEAR ANNOTATION ANCHOR (U+FFF9..=U+FFFB)
+            "sample\u{110BD}law",   // KAITHI NUMBER SIGN
+            "sample\u{110CD}law",   // KAITHI NUMBER SIGN ABOVE
+            "sample\u{13430}law",   // EGYPTIAN HIEROGLYPH VERTICAL JOINER (U+13430..=U+1343F)
+            "sample\u{1BCA0}law",   // SHORTHAND FORMAT LETTER OVERLAP (U+1BCA0..=U+1BCA3)
+            "sample\u{1D173}law",   // MUSICAL SYMBOL BEGIN BEAM (U+1D173..=U+1D17A)
+            "sample\u{E0001}law",   // LANGUAGE TAG
+            "sample\u{E007F}law",   // CANCEL TAG (U+E0020..=U+E007F)
         ] {
             let mut bad = ext.clone();
             bad.dst_law = name.into();
@@ -1222,14 +1273,19 @@ mod tests {
                 "zero-width/format dst_law {name:?} rejected"
             );
         }
-        // NEG: ordinary display names with spaces and `/` stay accepted,
-        // including CJK and Hangul (no regression on the sentinel rule).
+        // NEG: ordinary display names with spaces, `/`, ASCII hyphens, middle
+        // dots, corner brackets, CJK, and Hangul stay accepted (no regression
+        // on the sentinel rule).
         for name in [
             "sample law",
             "sample / law name",
             "서울특별시 조례",
             "대한민국 형법",
             "court branch 2",
+            "한-미 자유무역협정",
+            "119구조·구급에 관한 법률",
+            "「건축법」 시행령",
+            "道路交通法",
         ] {
             let mut ok = ext.clone();
             ok.dst_law = name.into();
