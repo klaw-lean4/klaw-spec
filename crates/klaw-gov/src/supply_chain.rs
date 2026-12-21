@@ -1359,41 +1359,60 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
     if !logical.trim().is_empty() {
         lines.push(logical);
     }
-    let mut heredoc: Option<String> = None;
-    for line in &lines {
-        let line = line.trim();
-        if let Some(delim) = &heredoc {
-            if line == delim {
-                heredoc = None;
+    let mut heredocs: std::collections::VecDeque<(String, bool)> = Default::default();
+    for raw_line in &lines {
+        if let Some((delim, strip_tabs)) = heredocs.front() {
+            let candidate = if *strip_tabs {
+                raw_line.trim_start_matches('\t')
+            } else {
+                raw_line.as_str()
+            };
+            if candidate.trim_end() == delim {
+                heredocs.pop_front();
             }
             continue;
         }
+        let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
         if line.starts_with('#') {
             // Parser directive: `# syntax=<image>` pulls a frontend image.
             let directive = line.strip_prefix("#").unwrap_or(line).trim();
-            if let Some(img) = directive
-                .strip_prefix("syntax")
-                .map(str::trim_start)
-                .and_then(|rest| rest.strip_prefix('='))
-                .map(str::trim)
-            {
-                validate_image_digest(rel, 0, "Dockerfile `# syntax=`", img, errs);
+            if let Some((key, value)) = directive.split_once('=') {
+                let key = key.trim();
+                let value = value.trim();
+                if key.eq_ignore_ascii_case("syntax") {
+                    validate_image_digest(rel, 0, "Dockerfile `# syntax=`", value, errs);
+                } else if key.eq_ignore_ascii_case("escape") && value != "\\" {
+                    errs.push(format!(
+                        "{rel}: Dockerfile `# escape={value}` directive is not allowed"
+                    ));
+                }
             }
             continue;
         }
-        // Heredoc body must not register fake stages/instructions.
-        if let Some(pos) = line.find("<<") {
-            let rest = line[pos + 2..].trim_start_matches('-').trim();
-            let delim: String = rest
-                .trim_matches(|c| c == '"' || c == '\'')
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !delim.is_empty() {
-                heredoc = Some(delim);
+        // Heredoc bodies must not register fake stages/instructions.
+        {
+            let mut rest = line;
+            while let Some(pos) = rest.find("<<") {
+                let after = &rest[pos + 2..];
+                let (strip_tabs, after) = match after.strip_prefix('-') {
+                    Some(a) => (true, a),
+                    None => (false, after),
+                };
+                let after = after.trim_start();
+                let delim: String = after
+                    .trim_start_matches(['"', '\''])
+                    .chars()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '-'
+                    })
+                    .collect();
+                if !delim.is_empty() {
+                    heredocs.push_back((delim, strip_tabs));
+                }
+                rest = after;
             }
         }
         let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -1444,10 +1463,21 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
                 }
             }
         } else if instr.eq_ignore_ascii_case("add") {
+            let checksum_ok = tokens[1..].iter().any(|tok| {
+                tok.strip_prefix("--checksum=sha256:")
+                    .is_some_and(|h| is_lower_hex_n(h, 64))
+            });
             for tok in &tokens[1..] {
-                if tok.starts_with("http://") || tok.starts_with("https://") {
+                if tok.starts_with("--") {
+                    continue;
+                }
+                let src = tok.trim_matches(['[', ']', '"', ',']);
+                let lower = src.to_ascii_lowercase();
+                let remote =
+                    lower.contains("://") || lower.starts_with("git@") || src.contains('$');
+                if remote && !checksum_ok {
                     errs.push(format!(
-                        "{rel}: Dockerfile remote `ADD {tok}` is not allowed (no checksum pinning)"
+                        "{rel}: Dockerfile remote `ADD {src}` is not allowed (no checksum pinning)"
                     ));
                 }
             }
@@ -1462,7 +1492,7 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
             }
         }
     }
-    if heredoc.is_some() {
+    if !heredocs.is_empty() {
         errs.push(format!("{rel}: Dockerfile unterminated heredoc"));
     }
     if !saw_from {
@@ -3624,12 +3654,36 @@ mod tests {
             let errs = check_root(&repo.root);
             assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
         }
+        for (body, needle) in [
+            ("# SYNTAX=docker/dockerfile:1\nFROM scratch\n", "syntax"),
+            ("# escape=`\nFROM scratch\n", "escape"),
+            (
+                "FROM scratch\nADD [\"https://example.com/x.tar.gz\", \"/x\"]\n",
+                "remote `ADD",
+            ),
+            ("FROM scratch\nADD HTTPS://example.com/x /x\n", "remote `ADD"),
+            ("FROM scratch\nADD git@github.com:example/repo.git /x\n", "remote `ADD"),
+            ("FROM scratch\nARG URL=https://example.com/x\nADD $URL /x\n", "remote `ADD"),
+            (
+                "FROM scratch\nCOPY <<A <<B /x/\nA\nFROM alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS builder\nB\nCOPY --from=builder /x /x\n",
+                "COPY --from",
+            ),
+            (
+                "FROM scratch\nRUN <<EOF\n  EOF\nFROM alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS builder\nEOF\nCOPY --from=builder /x /x\n",
+                "COPY --from",
+            ),
+        ] {
+            write_file(&repo.root, ".github/actions/local/Dockerfile", body);
+            let errs = check_root(&repo.root);
+            assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
+        }
         write_file(
             &repo.root,
             ".github/actions/local/Dockerfile",
             &format!(
-                "# syntax=docker/dockerfile@sha256:{}\nFROM scratch\n",
-                "c".repeat(64)
+                "# syntax=docker/dockerfile@sha256:{}\nFROM scratch\nADD --checksum=sha256:{} https://example.com/x /x\n",
+                "c".repeat(64),
+                "d".repeat(64)
             ),
         );
         assert_eq!(check_root(&repo.root), Vec::<String>::new());
