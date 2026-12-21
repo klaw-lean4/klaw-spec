@@ -2,9 +2,16 @@
 name = "klaw-spec"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.100"
+publish = false
 license.workspace = true
 repository.workspace = true
 description = "Canonical v1 data contracts, JSON Schemas, and test vectors for the klaw ecosystem"
+autobins = false
+
+[lib]
+name = "klaw_spec"
+path = "src/lib.rs"
 
 [dependencies]
 serde.workspace = true
