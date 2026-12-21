@@ -1342,19 +1342,63 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
             return;
         }
     };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut stages: BTreeSet<String> = BTreeSet::new();
     let mut saw_from = false;
-    let mut logical = String::new();
+    // Join continuation lines for instructions only: comment lines and
+    // heredoc bodies stay verbatim so they cannot hide instructions.
     let mut lines: Vec<String> = Vec::new();
+    let mut logical = String::new();
+    let mut pending_heredocs: std::collections::VecDeque<(String, bool)> = Default::default();
     for raw in text.lines() {
-        let trimmed = raw.trim_end();
-        if let Some(head) = trimmed.strip_suffix('\\') {
+        if let Some((delim, strip_tabs)) = pending_heredocs.front() {
+            let candidate = if *strip_tabs {
+                raw.trim_start_matches('\t')
+            } else {
+                raw
+            };
+            if candidate == delim {
+                pending_heredocs.pop_front();
+            }
+            lines.push(raw.to_string());
+            continue;
+        }
+        let trimmed = raw.trim();
+        if logical.is_empty() && (trimmed.is_empty() || trimmed.starts_with('#')) {
+            lines.push(raw.to_string());
+            continue;
+        }
+        let line = raw.trim_end();
+        if let Some(head) = line.strip_suffix('\\') {
             logical.push_str(head);
             logical.push(' ');
-        } else {
-            logical.push_str(trimmed);
-            lines.push(std::mem::take(&mut logical));
+            continue;
         }
+        logical.push_str(line);
+        let done = std::mem::take(&mut logical);
+        {
+            let mut rest = done.as_str();
+            while let Some(pos) = rest.find("<<") {
+                let after = &rest[pos + 2..];
+                let (strip_tabs, after) = match after.strip_prefix('-') {
+                    Some(a) => (true, a),
+                    None => (false, after),
+                };
+                let after = after.trim_start();
+                let delim: String = after
+                    .trim_start_matches(['"', '\''])
+                    .chars()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '-'
+                    })
+                    .collect();
+                if !delim.is_empty() {
+                    pending_heredocs.push_back((delim, strip_tabs));
+                }
+                rest = after;
+            }
+        }
+        lines.push(done);
     }
     if !logical.trim().is_empty() {
         lines.push(logical);
@@ -1367,7 +1411,7 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
             } else {
                 raw_line.as_str()
             };
-            if candidate.trim_end() == delim {
+            if candidate == delim {
                 heredocs.pop_front();
             }
             continue;
@@ -1471,11 +1515,39 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
                 if tok.starts_with("--") {
                     continue;
                 }
-                let src = tok.trim_matches(['[', ']', '"', ',']);
+                let raw_src = tok.trim_matches(['[', ']', '"', ',']);
+                // Decode JSON escapes so `https:\/\/` cannot hide a remote source.
+                let mut src = String::new();
+                let mut chars = raw_src.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        match chars.next() {
+                            Some('/') => src.push('/'),
+                            Some('u') => {
+                                let hex: String = chars.by_ref().take(4).collect();
+                                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                                    Some(decoded) => src.push(decoded),
+                                    None => {
+                                        src.push_str("\\u");
+                                        src.push_str(&hex);
+                                    }
+                                }
+                            }
+                            Some(other) => {
+                                src.push('\\');
+                                src.push(other);
+                            }
+                            None => src.push('\\'),
+                        }
+                    } else {
+                        src.push(ch);
+                    }
+                }
                 let lower = src.to_ascii_lowercase();
+                let http = lower.starts_with("http://") || lower.starts_with("https://");
                 let remote =
                     lower.contains("://") || lower.starts_with("git@") || src.contains('$');
-                if remote && !checksum_ok {
+                if remote && !(http && checksum_ok) {
                     errs.push(format!(
                         "{rel}: Dockerfile remote `ADD {src}` is not allowed (no checksum pinning)"
                     ));
@@ -3677,11 +3749,42 @@ mod tests {
             let errs = check_root(&repo.root);
             assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
         }
+        for (body, needle) in [
+            (
+                "FROM scratch\nRUN <<EOF\nx \\\nEOF\nCOPY --from=alpine:latest /x /x\nEOF\n",
+                "COPY --from",
+            ),
+            (
+                "FROM scratch\nRUN <<EOF\nEOF  \nFROM alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS builder\nEOF\nCOPY --from=builder /x /x\n",
+                "COPY --from",
+            ),
+            ("\u{feff}# syntax=docker/dockerfile:1\nFROM scratch\n", "syntax"),
+            (
+                "FROM scratch\nADD --checksum=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd git@github.com:example/repo.git /x\n",
+                "remote `ADD",
+            ),
+            (
+                "FROM scratch\nADD [\"https:\\/\\/example.com/x\", \"/x\"]\n",
+                "remote `ADD",
+            ),
+            (
+                "FROM scratch\nADD [\"https:\\u002f\\u002fexample.com/x\", \"/x\"]\n",
+                "remote `ADD",
+            ),
+            (
+                "FROM scratch\n# comment \\\nCOPY --from=alpine:latest /x /x\n",
+                "COPY --from",
+            ),
+        ] {
+            write_file(&repo.root, ".github/actions/local/Dockerfile", body);
+            let errs = check_root(&repo.root);
+            assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
+        }
         write_file(
             &repo.root,
             ".github/actions/local/Dockerfile",
             &format!(
-                "# syntax=docker/dockerfile@sha256:{}\nFROM scratch\nADD --checksum=sha256:{} https://example.com/x /x\n",
+                "# escape=\\\n# syntax=docker/dockerfile@sha256:{}\nFROM scratch\nADD --checksum=sha256:{} https://example.com/x /x\n",
                 "c".repeat(64),
                 "d".repeat(64)
             ),
