@@ -106,15 +106,22 @@ impl<'de> Deserialize<'de> for CalendarDate {
 }
 
 impl JsonSchema for CalendarDate {
-    fn schema_name() -> String {
-        "CalendarDate".to_string()
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "CalendarDate".into()
     }
 
-    fn json_schema(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
-        let mut s = <String as JsonSchema>::json_schema(gen).into_object();
-        s.format = Some("date".to_string());
-        s.string().pattern = Some(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$".to_string());
-        schemars::schema::Schema::Object(s)
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        concat!(module_path!(), "::CalendarDate").into()
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Serialized as a `YYYY-MM-DD` string (see `Serialize`/`Deserialize`
+        // above); the schema must keep stating exactly that (INV-01, INV-06).
+        schemars::json_schema!({
+            "type": "string",
+            "format": "date",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        })
     }
 }
 

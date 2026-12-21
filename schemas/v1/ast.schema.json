@@ -50,9 +50,9 @@
       },
       "required": [
         "corpus",
-        "eff_date",
+        "raw_id",
         "mst",
-        "raw_id"
+        "eff_date"
       ],
       "type": "object"
     },
@@ -74,7 +74,8 @@
         },
         "hierarchy_level": {
           "format": "uint8",
-          "minimum": 0.0,
+          "maximum": 255,
+          "minimum": 0,
           "type": "integer"
         },
         "is_context_skeleton": {
@@ -91,11 +92,11 @@
         }
       },
       "required": [
+        "lifecycle",
         "doc_role",
         "hierarchy_level",
-        "is_context_skeleton",
-        "lifecycle",
         "norm_semantic_enabled",
+        "is_context_skeleton",
         "valid_window"
       ],
       "type": "object"
@@ -111,7 +112,7 @@
         },
         {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -177,8 +178,8 @@
   },
   "required": [
     "coord",
-    "envelope",
-    "text"
+    "text",
+    "envelope"
   ],
   "title": "AstUnit",
   "type": "object"

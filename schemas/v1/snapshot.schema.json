@@ -8,29 +8,29 @@
       "properties": {
         "failed": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "input": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "ok": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "skipped": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "failed",
         "input",
         "ok",
+        "failed",
         "skipped"
       ],
       "type": "object"
@@ -63,7 +63,7 @@
     },
     "file_count": {
       "format": "uint64",
-      "minimum": 0.0,
+      "minimum": 0,
       "type": "integer"
     },
     "payload_sha256": {
@@ -77,13 +77,13 @@
     }
   },
   "required": [
-    "captured_at",
-    "conservation",
+    "snapshot_id",
     "corpus",
+    "captured_at",
+    "source_revision",
     "file_count",
     "payload_sha256",
-    "snapshot_id",
-    "source_revision"
+    "conservation"
   ],
   "title": "SnapshotManifest",
   "type": "object"

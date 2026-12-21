@@ -7,7 +7,7 @@
       "properties": {
         "bytes": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "sha256": {
@@ -26,17 +26,19 @@
       "properties": {
         "jo": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "jo_br": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         },
         "ord": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -53,7 +55,7 @@
       "properties": {
         "dst_art_jo": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "dst_law": {
@@ -67,7 +69,7 @@
         },
         "src_art_jo": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "src_law": {
@@ -75,12 +77,12 @@
         }
       },
       "required": [
-        "dst_art_jo",
-        "dst_law",
-        "is_external",
-        "kind",
+        "src_law",
         "src_art_jo",
-        "src_law"
+        "dst_law",
+        "dst_art_jo",
+        "kind",
+        "is_external"
       ],
       "type": "object"
     },
@@ -90,17 +92,17 @@
       "properties": {
         "arts_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "conflicts_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "edges_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "files": {
@@ -117,17 +119,17 @@
         },
         "inline_lean_conflicts_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "laws_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "norms_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "schema_id": {
@@ -141,22 +143,22 @@
         },
         "store_version": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "arts_count",
-        "conflicts_count",
-        "edges_count",
-        "files",
-        "inline_lean_conflicts_count",
-        "laws_count",
-        "norms_count",
         "schema_id",
+        "store_version",
         "snap_date",
         "source_manifest_sha256",
-        "store_version"
+        "laws_count",
+        "arts_count",
+        "edges_count",
+        "norms_count",
+        "conflicts_count",
+        "inline_lean_conflicts_count",
+        "files"
       ],
       "type": "object"
     },
@@ -196,15 +198,15 @@
         }
       },
       "required": [
-        "articles",
-        "bare_id",
-        "effective",
-        "kind",
         "law_id",
-        "mst",
+        "bare_id",
+        "kind",
         "name",
+        "mst",
+        "effective",
         "promulgated",
-        "sha256"
+        "sha256",
+        "articles"
       ],
       "type": "object"
     },
@@ -235,50 +237,50 @@
         },
         "store_version": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "files",
         "schema_id",
+        "store_version",
         "snap_date",
         "source_manifest_sha256",
-        "store_version"
+        "files"
       ],
       "type": "object"
     },
     "StoreReportMetrics": {
       "additionalProperties": false,
-      "description": "`metrics.json` (`klaw.store.v1.report_metrics`). All counts are `u64` (never platform-dependent `usize`).",
+      "description": "`metrics.json` (`klaw.store.v1.report_metrics`). All counts are `u64`\n(never platform-dependent `usize`).",
       "properties": {
         "active_laws_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "arts_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "cases_by_court": {
           "additionalProperties": {
             "format": "uint64",
-            "minimum": 0.0,
+            "minimum": 0,
             "type": "integer"
           },
           "type": "object"
         },
         "cases_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "conflicts_by_grade": {
           "additionalProperties": {
             "format": "uint64",
-            "minimum": 0.0,
+            "minimum": 0,
             "type": "integer"
           },
           "type": "object"
@@ -286,33 +288,33 @@
         "conflicts_by_kind": {
           "additionalProperties": {
             "format": "uint64",
-            "minimum": 0.0,
+            "minimum": 0,
             "type": "integer"
           },
           "type": "object"
         },
         "conflicts_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "edges_by_kind": {
           "additionalProperties": {
             "format": "uint64",
-            "minimum": 0.0,
+            "minimum": 0,
             "type": "integer"
           },
           "type": "object"
         },
         "edges_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "ext_sentinels_count": {
-          "description": "Distinct unresolved external citation targets (display names) in the store graph. Not bounded by `edges_count`: a sentinel is recorded when an external reference is seen, and it can remain in the graph even if the only edge naming it is later dropped or de-duplicated, so `ext_sentinels_count > edges_count` is a legal shape.",
+          "description": "Distinct unresolved external citation targets (display names) in the\nstore graph. Not bounded by `edges_count`: a sentinel is recorded\nwhen an external reference is seen, and it can remain in the graph\neven if the only edge naming it is later dropped or de-duplicated,\nso `ext_sentinels_count > edges_count` is a legal shape.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "ingest_fingerprint": {
@@ -324,27 +326,27 @@
         "laws_by_kind": {
           "additionalProperties": {
             "format": "uint64",
-            "minimum": 0.0,
+            "minimum": 0,
             "type": "integer"
           },
           "type": "object"
         },
         "laws_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "norms_by_modality": {
           "additionalProperties": {
             "format": "uint64",
-            "minimum": 0.0,
+            "minimum": 0,
             "type": "integer"
           },
           "type": "object"
         },
         "norms_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "schema_id": {
@@ -354,59 +356,59 @@
           "type": "string"
         },
         "source_manifest_sha256": {
-          "description": "SHA-256 of the source store generation manifest (`manifest.v{N}.json`). Binds the bundle to one store instance; `(store_version, snap_date)` alone does not distinguish re-ingested generations.",
+          "description": "SHA-256 of the source store generation manifest (`manifest.v{N}.json`).\nBinds the bundle to one store instance; `(store_version, snap_date)`\nalone does not distinguish re-ingested generations.",
           "type": "string"
         },
         "store_version": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "superseded_laws_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "total_units_count": {
-          "description": "Sentence-IR text units submitted to the store's de-duplicating unit pack, counted with duplicates (`total_units_submitted` in the producer). Zero is a legal shape even with positive laws/arts: a generation built without a unit pack submits no units, recorded as `total_units_count == unique_units_count == 0`.",
+          "description": "Sentence-IR text units submitted to the store's de-duplicating unit\npack, counted with duplicates (`total_units_submitted` in the\nproducer). Zero is a legal shape even with positive laws/arts: a\ngeneration built without a unit pack submits no units, recorded as\n`total_units_count == unique_units_count == 0`.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "unique_units_count": {
-          "description": "Distinct units actually stored after de-duplication. Bounded by `total_units_count`, and zero exactly when `total_units_count` is zero: any submitted unit stores at least one distinct unit.",
+          "description": "Distinct units actually stored after de-duplication. Bounded by\n`total_units_count`, and zero exactly when `total_units_count` is\nzero: any submitted unit stores at least one distinct unit.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "active_laws_count",
-        "arts_count",
-        "cases_by_court",
-        "cases_count",
-        "conflicts_by_grade",
-        "conflicts_by_kind",
-        "conflicts_count",
-        "edges_by_kind",
-        "edges_count",
-        "ext_sentinels_count",
-        "laws_by_kind",
-        "laws_count",
-        "norms_by_modality",
-        "norms_count",
         "schema_id",
+        "store_version",
         "snap_date",
         "source_manifest_sha256",
-        "store_version",
+        "laws_count",
+        "active_laws_count",
         "superseded_laws_count",
+        "arts_count",
+        "edges_count",
+        "ext_sentinels_count",
         "total_units_count",
-        "unique_units_count"
+        "unique_units_count",
+        "norms_count",
+        "conflicts_count",
+        "cases_count",
+        "laws_by_kind",
+        "edges_by_kind",
+        "norms_by_modality",
+        "conflicts_by_grade",
+        "conflicts_by_kind",
+        "cases_by_court"
       ],
       "type": "object"
     }
   },
-  "description": "Tagged envelope uniting all `store_export` v1.x records for JSON Schema & golden vector verification.",
+  "description": "Tagged envelope uniting all `store_export` v1.x records for JSON Schema &\ngolden vector verification.",
   "oneOf": [
     {
       "additionalProperties": false,
@@ -415,15 +417,13 @@
           "$ref": "#/definitions/StoreReportMetrics"
         },
         "record_kind": {
-          "enum": [
-            "report_metrics"
-          ],
+          "const": "report_metrics",
           "type": "string"
         }
       },
       "required": [
-        "metrics",
-        "record_kind"
+        "record_kind",
+        "metrics"
       ],
       "type": "object"
     },
@@ -434,15 +434,13 @@
           "$ref": "#/definitions/ReportBundleManifest"
         },
         "record_kind": {
-          "enum": [
-            "report_bundle"
-          ],
+          "const": "report_bundle",
           "type": "string"
         }
       },
       "required": [
-        "manifest",
-        "record_kind"
+        "record_kind",
+        "manifest"
       ],
       "type": "object"
     },
@@ -453,15 +451,13 @@
           "$ref": "#/definitions/LeanExportManifest"
         },
         "record_kind": {
-          "enum": [
-            "lean_export"
-          ],
+          "const": "lean_export",
           "type": "string"
         }
       },
       "required": [
-        "manifest",
-        "record_kind"
+        "record_kind",
+        "manifest"
       ],
       "type": "object"
     },
@@ -472,15 +468,13 @@
           "$ref": "#/definitions/LeanLawInput"
         },
         "record_kind": {
-          "enum": [
-            "lean_law"
-          ],
+          "const": "lean_law",
           "type": "string"
         }
       },
       "required": [
-        "law",
-        "record_kind"
+        "record_kind",
+        "law"
       ],
       "type": "object"
     },
@@ -491,15 +485,13 @@
           "$ref": "#/definitions/LeanEdgeInput"
         },
         "record_kind": {
-          "enum": [
-            "lean_edge"
-          ],
+          "const": "lean_edge",
           "type": "string"
         }
       },
       "required": [
-        "edge",
-        "record_kind"
+        "record_kind",
+        "edge"
       ],
       "type": "object"
     }
