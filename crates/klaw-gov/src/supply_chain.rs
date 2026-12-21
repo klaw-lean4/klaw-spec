@@ -1504,7 +1504,13 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
             }
         } else if instr.eq_ignore_ascii_case("run") {
             for tok in &tokens[1..] {
-                if let Some(mount) = tok.strip_prefix("--mount=") {
+                // BuildKit shell-lexes flags: quotes/backslashes anywhere in
+                // the flag name or mount key are stripped before parsing.
+                let normalized: String = tok
+                    .chars()
+                    .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
+                    .collect();
+                if let Some(mount) = normalized.strip_prefix("--mount=") {
                     for part in mount.split(',') {
                         let part = part.trim_matches(['"', '\'']);
                         let part_lower = part.to_ascii_lowercase();
@@ -1574,7 +1580,11 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
             }
         } else if instr.eq_ignore_ascii_case("copy") {
             for tok in &tokens[1..] {
-                if let Some(src) = tok.strip_prefix("--from=") {
+                let normalized: String = tok
+                    .chars()
+                    .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
+                    .collect();
+                if let Some(src) = normalized.strip_prefix("--from=") {
                     if src.parse::<usize>().is_err()
                         && (onbuild || !stages.contains(&src.to_ascii_lowercase()))
                     {
@@ -3859,6 +3869,28 @@ mod tests {
             ),
             (
                 "FROM scratch\nRUN --mount=type=bind,'from=alpine:latest',target=/mnt true\n",
+                "RUN --mount",
+            ),
+        ] {
+            write_file(&repo.root, ".github/actions/local/Dockerfile", body);
+            let errs = check_root(&repo.root);
+            assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
+        }
+        for (body, needle) in [
+            (
+                "FROM scratch\nRUN --mount=type=bind,\"from\"=alpine:latest,target=/mnt true\n",
+                "RUN --mount",
+            ),
+            (
+                "FROM scratch\nRUN --mount=type=bind,fr\\om=alpine:latest,target=/mnt true\n",
+                "RUN --mount",
+            ),
+            (
+                "FROM scratch\nCOPY --fr\\om=alpine:latest /x /x\n",
+                "COPY --from",
+            ),
+            (
+                "FROM scratch\nRUN --mou\\nt=type=bind,from=alpine:latest true\n",
                 "RUN --mount",
             ),
         ] {
