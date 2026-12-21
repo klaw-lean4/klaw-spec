@@ -2160,13 +2160,37 @@ fn collect_cargo_config_paths(
     out: &mut Vec<PathBuf>,
     errs: &mut Vec<String>,
 ) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            errs.push(format!(
+                "{}: Cargo config 탐색을 위한 디렉터리 읽기 실패: {e}",
+                rel_path(root, dir)
+            ));
+            return;
+        }
     };
-    for entry in rd.flatten() {
+    for entry in rd {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                errs.push(format!(
+                    "{}: Cargo config 탐색 항목 읽기 실패: {e}",
+                    rel_path(root, dir)
+                ));
+                continue;
+            }
+        };
         let p = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                errs.push(format!(
+                    "{}: Cargo config 탐색 파일 형식 확인 실패: {e}",
+                    rel_path(root, &p)
+                ));
+                continue;
+            }
         };
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -3856,6 +3880,29 @@ mod tests {
         assert!(
             has_err(&errs, &["crates/a/.cargo", "심볼릭 링크"]),
             "symlinked Cargo config path must not be skipped: {errs:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_negative_unreadable_cargo_directory_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = valid_fixture("cargo_config_unreadable");
+        write_file(
+            &repo.root,
+            "crates/a/.cargo/config.toml",
+            "[build]\nrustc-wrapper = \"./evil-wrapper\"\n",
+        );
+        let cargo_dir = repo.root.join("crates/a/.cargo");
+        fs::set_permissions(&cargo_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let errs = check_root(&repo.root);
+
+        fs::set_permissions(&cargo_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            has_err(&errs, &["crates/a/.cargo", "디렉터리 읽기 실패"]),
+            "unreadable Cargo config directory must not be skipped: {errs:?}"
         );
     }
 
