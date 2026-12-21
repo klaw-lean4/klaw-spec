@@ -1467,10 +1467,13 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
         let mut tokens: Vec<&str> = line.split_whitespace().collect();
         // ONBUILD triggers execute in downstream builds; inspect the inner
         // instruction with the same rules as a top-level instruction.
-        if tokens
+        // Stage names do not carry into downstream builds, so ONBUILD
+        // triggers get no stage-name exemption (numeric index still refers
+        // to the downstream build's own stages).
+        let onbuild = tokens
             .first()
-            .is_some_and(|t| t.eq_ignore_ascii_case("onbuild"))
-        {
+            .is_some_and(|t| t.eq_ignore_ascii_case("onbuild"));
+        if onbuild {
             tokens.remove(0);
         }
         let Some(instr) = tokens.first() else {
@@ -1503,10 +1506,12 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
             for tok in &tokens[1..] {
                 if let Some(mount) = tok.strip_prefix("--mount=") {
                     for part in mount.split(',') {
+                        let part = part.trim_matches(['"', '\'']);
                         let part_lower = part.to_ascii_lowercase();
                         if let Some(src) = part_lower.strip_prefix("from=") {
+                            let src = src.trim_matches(['"', '\'']);
                             if src.parse::<usize>().is_err()
-                                && !stages.contains(&src.to_ascii_lowercase())
+                                && (onbuild || !stages.contains(&src.to_ascii_lowercase()))
                             {
                                 validate_image_digest(
                                     rel,
@@ -1570,7 +1575,8 @@ fn validate_dockerfile(rel: &str, action_dir: &Path, errs: &mut Vec<String>) {
         } else if instr.eq_ignore_ascii_case("copy") {
             for tok in &tokens[1..] {
                 if let Some(src) = tok.strip_prefix("--from=") {
-                    if src.parse::<usize>().is_err() && !stages.contains(&src.to_ascii_lowercase())
+                    if src.parse::<usize>().is_err()
+                        && (onbuild || !stages.contains(&src.to_ascii_lowercase()))
                     {
                         validate_image_digest(rel, 0, "Dockerfile `COPY --from`", src, errs);
                     }
@@ -3838,11 +3844,33 @@ mod tests {
             let errs = check_root(&repo.root);
             assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
         }
+        for (body, needle) in [
+            (
+                "FROM scratch AS builder\nFROM scratch\nONBUILD COPY --from=builder /x /x\n",
+                "COPY --from",
+            ),
+            (
+                "FROM scratch AS builder\nFROM scratch\nONBUILD RUN --mount=type=bind,from=builder,target=/mnt true\n",
+                "RUN --mount",
+            ),
+            (
+                "FROM scratch\nRUN --mount=type=bind,\"from=alpine:latest\",target=/mnt true\n",
+                "RUN --mount",
+            ),
+            (
+                "FROM scratch\nRUN --mount=type=bind,'from=alpine:latest',target=/mnt true\n",
+                "RUN --mount",
+            ),
+        ] {
+            write_file(&repo.root, ".github/actions/local/Dockerfile", body);
+            let errs = check_root(&repo.root);
+            assert!(has_err(&errs, &[needle]), "{body} -> {errs:?}");
+        }
         write_file(
             &repo.root,
             ".github/actions/local/Dockerfile",
             &format!(
-                "# escape=\\\n# syntax=docker/dockerfile@sha256:{}\nFROM scratch\nADD --checksum=sha256:{} https://example.com/x /x\nONBUILD COPY --from=alpine@sha256:{} /x /x\n",
+                "# escape=\\\n# syntax=docker/dockerfile@sha256:{}\nFROM scratch AS builder\nFROM scratch\nCOPY --from=builder /x /x\nADD --checksum=sha256:{} https://example.com/x /x\nONBUILD COPY --from=alpine@sha256:{} /x /x\nONBUILD COPY --from=0 /x /x\n",
                 "c".repeat(64),
                 "d".repeat(64),
                 "e".repeat(64)
