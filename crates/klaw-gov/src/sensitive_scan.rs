@@ -720,6 +720,41 @@ fn is_separator_op(op: &str) -> bool {
     matches!(op, ";" | "&" | "&&" | "||" | "|" | "|&" | "\n" | "(" | ")")
 }
 
+fn is_redirection_op(op: &str) -> bool {
+    matches!(
+        op,
+        "<" | ">" | ">>" | ">|" | "<<" | "<<-" | "<<<" | ">&" | "<&"
+    )
+}
+
+/// Extract command-argument words from a shell segment together with their
+/// indices in `seg`, skipping redirection operators and their target words so
+/// leading redirections (e.g. `</dev/null gh pr comment ...`) cannot disguise
+/// a publish command.
+fn segment_command_words(seg: &[ShellTok]) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < seg.len() {
+        match &seg[idx] {
+            ShellTok::Op(op) if is_redirection_op(op) => {
+                if matches!(seg.get(idx + 1), Some(ShellTok::Word(_))) {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            ShellTok::Word(w) => {
+                out.push((idx, w.as_str()));
+                idx += 1;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Skip `gh` persistent global options (`-R`/`--repo`/`-H`/`--hostname` in
 /// separate, `=`, or attached short-flag spellings).
 fn skip_gh_global_opts(words: &[&str], mut j: usize) -> usize {
@@ -809,7 +844,7 @@ fn find_cmd_start(words: &[&str]) -> usize {
             "env" => {
                 i += 1;
                 while i < words.len() {
-                    if words[i] == "-u" || words[i] == "--unset" || words[i] == "-C" {
+                    if matches!(words[i], "-u" | "--unset" | "-C" | "--chdir") {
                         i += 2;
                     } else if words[i].starts_with('-') || is_env_assignment(words[i]) {
                         i += 1;
@@ -863,20 +898,24 @@ fn segment_is_publish(words: &[&str]) -> bool {
 #[cfg(test)]
 fn is_publish_command(cmd: &str) -> bool {
     let parsed = parse_shell(cmd);
-    let mut seg_words: Vec<&str> = Vec::new();
-    for tok in &parsed.toks {
-        match tok {
-            ShellTok::Word(w) => seg_words.push(w.as_str()),
-            ShellTok::Op(op) if is_separator_op(op) => {
-                if segment_is_publish(&seg_words) {
+    let mut cur_seg: Vec<ShellTok> = Vec::new();
+    for tok in parsed.toks {
+        if let ShellTok::Op(ref op) = tok {
+            if is_separator_op(op) {
+                let cmd_words = segment_command_words(&cur_seg);
+                let words: Vec<&str> = cmd_words.iter().map(|&(_, w)| w).collect();
+                if segment_is_publish(&words) {
                     return true;
                 }
-                seg_words.clear();
+                cur_seg.clear();
+                continue;
             }
-            _ => {}
         }
+        cur_seg.push(tok);
     }
-    segment_is_publish(&seg_words)
+    let cmd_words = segment_command_words(&cur_seg);
+    let words: Vec<&str> = cmd_words.iter().map(|&(_, w)| w).collect();
+    segment_is_publish(&words)
 }
 
 fn expand_path(path: &str, cwd: &Path, home: &Path, cwd_known: bool) -> Result<PathBuf, String> {
@@ -1003,20 +1042,211 @@ fn is_short_git_f_cluster(tok: &str, is_git: bool) -> bool {
     flags.ends_with('F')
         && flags[..flags.len() - 1]
             .chars()
-            .all(|c| matches!(c, 'a' | 's' | 'v' | 'q' | 'n' | 'e'))
+            .all(|c| matches!(c, 'a' | 's' | 'v' | 'q' | 'n' | 'e' | 'f' | 'u'))
+}
+
+fn resolve_git_dir_entry(git_dir: &Path) -> Result<PathBuf, ()> {
+    let meta = fs::metadata(git_dir).map_err(|_| ())?;
+    if meta.is_dir() {
+        return Ok(git_dir.to_path_buf());
+    }
+    if meta.is_file() {
+        let raw = fs::read_to_string(git_dir).map_err(|_| ())?;
+        let first = raw.lines().next().unwrap_or("").trim();
+        if let Some(rest) = first.strip_prefix("gitdir:") {
+            let target = Path::new(rest.trim());
+            let resolved = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                git_dir.parent().ok_or(())?.join(target)
+            };
+            if fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+                return Ok(resolved);
+            }
+        }
+    }
+    Err(())
+}
+
+fn discover_git_dir(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        if let Ok(gd) = resolve_git_dir_entry(&dot_git) {
+            return Some(gd);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn parse_git_config_value(raw_rhs: &str) -> Result<String, ()> {
+    let mut out = String::new();
+    let trimmed = raw_rhs.trim_start();
+    let had_quote = trimmed.contains('"');
+    let mut chars = trimmed.chars();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' => in_quotes = false,
+                '\\' => match chars.next() {
+                    Some(esc @ ('"' | '\\')) => out.push(esc),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => out.push('\u{0008}'),
+                    _ => return Err(()),
+                },
+                _ => out.push(c),
+            }
+        } else {
+            match c {
+                '"' => in_quotes = true,
+                '#' | ';' => break,
+                '\\' => match chars.next() {
+                    Some(esc) => out.push(esc),
+                    None => return Err(()),
+                },
+                _ => out.push(c),
+            }
+        }
+    }
+    if in_quotes {
+        return Err(());
+    }
+    Ok(if had_quote {
+        out
+    } else {
+        out.trim_end().to_string()
+    })
+}
+
+fn parse_git_config_core_worktree(content: &str) -> Result<Option<String>, ()> {
+    let mut in_plain_core = false;
+    let mut found: Option<String> = None;
+    for raw_line in content.lines() {
+        let mut rest = raw_line.trim();
+        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix('[') {
+            let Some((hdr, tail)) = after_open.split_once(']') else {
+                return Err(());
+            };
+            let hdr_trim = hdr.trim();
+            in_plain_core = hdr_trim.eq_ignore_ascii_case("core");
+            rest = tail.trim();
+            if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+                continue;
+            }
+        }
+        if !in_plain_core {
+            continue;
+        }
+        if let Some((k, v)) = rest.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("worktree") {
+                found = Some(parse_git_config_value(v)?);
+            }
+        } else if rest
+            .split(['#', ';'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("worktree")
+        {
+            // Valueless boolean `worktree` in `[core]` is invalid in Git.
+            return Err(());
+        }
+    }
+    Ok(found)
+}
+
+fn read_git_dir_core_worktree(git_dir: &Path) -> Result<Option<PathBuf>, ()> {
+    let real_gd = resolve_git_dir_entry(git_dir)?;
+    let mut candidate: Option<(PathBuf, String)> = None;
+
+    let commondir_file = real_gd.join("commondir");
+    let has_commondir = commondir_file.exists();
+    if has_commondir {
+        let raw_common = fs::read_to_string(&commondir_file).map_err(|_| ())?;
+        let trimmed = raw_common.trim();
+        if trimmed.is_empty() {
+            return Err(());
+        }
+        let common_gd = if Path::new(trimmed).is_absolute() {
+            PathBuf::from(trimmed)
+        } else {
+            real_gd.join(trimmed)
+        };
+        let common_cfg = fs::read_to_string(common_gd.join("config")).map_err(|_| ())?;
+        if let Some(v) = parse_git_config_core_worktree(&common_cfg)? {
+            candidate = Some((common_gd, v));
+        }
+    }
+
+    let local_cfg_path = real_gd.join("config");
+    if local_cfg_path.exists() || !has_commondir {
+        let local_cfg = fs::read_to_string(&local_cfg_path).map_err(|_| ())?;
+        if let Some(v) = parse_git_config_core_worktree(&local_cfg)? {
+            candidate = Some((real_gd.clone(), v));
+        }
+    }
+
+    let wt_cfg_path = real_gd.join("config.worktree");
+    if wt_cfg_path.exists() {
+        let wt_cfg = fs::read_to_string(&wt_cfg_path).map_err(|_| ())?;
+        if let Some(v) = parse_git_config_core_worktree(&wt_cfg)? {
+            candidate = Some((real_gd.clone(), v));
+        }
+    }
+
+    let Some((base_gd, raw_wt)) = candidate else {
+        return Ok(None);
+    };
+    let p = Path::new(&raw_wt);
+    Ok(Some(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_gd.join(p)
+    }))
+}
+
+/// Mirror Git's `setup_work_tree()` + `OPT_FILENAME` (`prefix_filename`) rule:
+/// when the current working directory lies inside `work_tree`, Git preserves
+/// `prefix` so `-F <rel>` still resolves relative to `cmd_cwd`; when `cmd_cwd`
+/// is outside `work_tree`, Git `chdir`s to `work_tree` with `prefix = NULL` so
+/// `-F <rel>` resolves relative to `work_tree`.
+fn apply_git_work_tree(cmd_cwd: &Path, cmd_cwd_known: bool, wt: &Path) -> (PathBuf, bool) {
+    if !cmd_cwd_known {
+        return (cmd_cwd.to_path_buf(), false);
+    }
+    match (fs::canonicalize(cmd_cwd), fs::canonicalize(wt)) {
+        (Ok(c_cwd), Ok(c_wt)) => {
+            if c_cwd.starts_with(&c_wt) {
+                (cmd_cwd.to_path_buf(), true)
+            } else {
+                (wt.to_path_buf(), true)
+            }
+        }
+        _ => (cmd_cwd.to_path_buf(), false),
+    }
 }
 
 /// Inspect a `Bash` command across segments:
 /// - Returns `None` when no segment is a publish command.
-/// - Tracks working-directory changes from `cd`/`pushd` across segments and
-///   per-command `git -C` / `--work-tree` overrides so relative body files
-///   resolve to the exact file the shell will read (BLK-1).
-/// - Strips local filesystem paths passed to `cd`/`pushd`/`git -C`/`--git-dir`/
-///   `--work-tree` and `--body-file`/`-F` flags from the scanned command text
-///   so clean files under operator/server `TMPDIR` paths pass (BLK-3), while
-///   reading and scanning every referenced body file / heredoc / redirected
-///   input file and failing closed on stdin (`-`) or unquoted command
-///   substitutions.
+/// - Tracks working-directory changes from `cd`/`pushd`/`popd` across segments,
+///   wrapper `env -C`/`--chdir`, and `git` global `-C` / `--work-tree` /
+///   `--git-dir` / `-c core.worktree` / `GIT_DIR` / `GIT_WORK_TREE` overrides
+///   (strictly before the `git` subcommand, matching Git's `setup_work_tree`
+///   prefix preservation for `commit` vs no-worktree `tag`/`notes`) so relative
+///   body files and shell `<` input redirections resolve to the exact file the
+///   runtime will open (BLK-1).
+/// - Strips local filesystem paths passed to `cd`/`pushd`/`env -C`/`git -C`/
+///   `--git-dir`/`--work-tree` and `--body-file`/`-F` flags from the scanned
+///   command text so clean files under operator/server `TMPDIR` paths pass
+///   (BLK-3), while reading and scanning every referenced body file / heredoc /
+///   here-string / redirected input file and failing closed on stdin (`-`) or
+///   unquoted command substitutions.
 fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, Vec<String>)> {
     let parsed = parse_shell(cmd);
     let mut segments: Vec<Vec<ShellTok>> = Vec::new();
@@ -1036,16 +1266,15 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
         segments.push(cur_seg);
     }
 
-    let seg_is_pub: Vec<bool> = segments
+    let seg_cmd_words: Vec<Vec<(usize, &str)>> = segments
         .iter()
-        .map(|seg| {
-            let words: Vec<&str> = seg
-                .iter()
-                .filter_map(|t| match t {
-                    ShellTok::Word(w) => Some(w.as_str()),
-                    _ => None,
-                })
-                .collect();
+        .map(|seg| segment_command_words(seg))
+        .collect();
+
+    let seg_is_pub: Vec<bool> = seg_cmd_words
+        .iter()
+        .map(|cw| {
+            let words: Vec<&str> = cw.iter().map(|&(_, w)| w).collect();
             segment_is_publish(&words)
         })
         .collect();
@@ -1069,13 +1298,8 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
     let mut shell_cwd_known = true;
 
     for (seg_idx, seg) in segments.iter().enumerate() {
-        let words_only: Vec<&str> = seg
-            .iter()
-            .filter_map(|t| match t {
-                ShellTok::Word(w) => Some(w.as_str()),
-                _ => None,
-            })
-            .collect();
+        let cmd_words = &seg_cmd_words[seg_idx];
+        let words_only: Vec<&str> = cmd_words.iter().map(|&(_, w)| w).collect();
         let cmd_start = find_cmd_start(&words_only);
         let prog = words_only
             .get(cmd_start)
@@ -1083,7 +1307,11 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
             .map(command_basename)
             .unwrap_or("");
 
-        // Track `cd` / `pushd` working-directory updates for subsequent segments.
+        // Track `cd` / `pushd` / `popd` working-directory updates for subsequent segments.
+        if prog == "popd" {
+            shell_cwd_known = false;
+            continue;
+        }
         if matches!(prog, "cd" | "pushd") {
             let mut arg_idx = cmd_start + 1;
             while arg_idx < words_only.len() && words_only[arg_idx].starts_with('-') {
@@ -1143,12 +1371,243 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
         }
 
         let is_git = prog == "git";
-        let mut eff_cwd = shell_cwd.clone();
-        let mut eff_cwd_known = shell_cwd_known;
+        let git_subcmd_pos = if is_git {
+            skip_git_global_opts(&words_only, cmd_start + 1)
+        } else {
+            cmd_start
+        };
+        let git_subcmd = if is_git {
+            words_only.get(git_subcmd_pos).copied().unwrap_or("")
+        } else {
+            ""
+        };
+
+        let mut cmd_cwd = shell_cwd.clone();
+        let mut cmd_cwd_known = shell_cwd_known;
+        let mut stripped_seg_indices = std::collections::BTreeSet::new();
+        let mut git_dir_env: Option<&str> = None;
+        let mut git_wt_env: Option<&str> = None;
+        let mut git_dir_flag: Option<&str> = None;
+        let mut git_wt_flag: Option<&str> = None;
+        let mut git_cfg_wt: Option<&str> = None;
+
+        // Pass 1a: Inspect prefix wrappers (`K=V`, `env -C/--chdir`) before `cmd_start`.
+        let prefix_end = cmd_start.min(cmd_words.len());
+        let mut pw = 0usize;
+        let mut in_env_wrapper = false;
+        while pw < prefix_end {
+            let (seg_i, w) = cmd_words[pw];
+            if is_env_assignment(w) {
+                if let Some((k, v)) = w.split_once('=') {
+                    match k {
+                        "GIT_DIR" => git_dir_env = Some(v),
+                        "GIT_WORK_TREE" => git_wt_env = Some(v),
+                        "PATH" | "HOME" | "TMPDIR" | "PWD" | "OLDPWD" | "CARGO_TARGET_DIR" => {}
+                        _ => texts.push(v.to_string()),
+                    }
+                    stripped_seg_indices.insert(seg_i);
+                }
+                pw += 1;
+                continue;
+            }
+            if !in_env_wrapper && command_basename(w) == "env" {
+                in_env_wrapper = true;
+                pw += 1;
+                continue;
+            }
+            if in_env_wrapper {
+                if matches!(w, "-u" | "--unset") {
+                    pw += 2;
+                    continue;
+                }
+                if matches!(w, "-C" | "--chdir") {
+                    stripped_seg_indices.insert(seg_i);
+                    if let Some(&(nxt_seg_i, dir)) = cmd_words.get(pw + 1) {
+                        stripped_seg_indices.insert(nxt_seg_i);
+                        match expand_path(dir, &cmd_cwd, home, cmd_cwd_known) {
+                            Ok(p) => cmd_cwd = p,
+                            Err(_) => cmd_cwd_known = false,
+                        }
+                    } else {
+                        cmd_cwd_known = false;
+                    }
+                    pw += 2;
+                    continue;
+                }
+                if let Some(dir) = w
+                    .strip_prefix("-C")
+                    .filter(|r| !r.is_empty())
+                    .or_else(|| w.strip_prefix("--chdir="))
+                {
+                    stripped_seg_indices.insert(seg_i);
+                    match expand_path(dir, &cmd_cwd, home, cmd_cwd_known) {
+                        Ok(p) => cmd_cwd = p,
+                        Err(_) => cmd_cwd_known = false,
+                    }
+                    pw += 1;
+                    continue;
+                }
+                if !w.starts_with('-') {
+                    in_env_wrapper = false;
+                }
+            }
+            pw += 1;
+        }
+
+        // Pass 1b: Inspect `git` global options strictly before `git_subcmd_pos`
+        // so subcommand flags like `git commit -C <commit>` are never mistaken
+        // for `git -C <dir>`.
+        if is_git {
+            let global_end = git_subcmd_pos.min(cmd_words.len());
+            let mut gw = cmd_start + 1;
+            while gw < global_end {
+                let (seg_i, w) = cmd_words[gw];
+                if w == "-C" {
+                    stripped_seg_indices.insert(seg_i);
+                    if gw + 1 < global_end {
+                        let (nxt_seg_i, dir) = cmd_words[gw + 1];
+                        stripped_seg_indices.insert(nxt_seg_i);
+                        match expand_path(dir, &cmd_cwd, home, cmd_cwd_known) {
+                            Ok(p) => cmd_cwd = p,
+                            Err(_) => cmd_cwd_known = false,
+                        }
+                    } else {
+                        cmd_cwd_known = false;
+                    }
+                    gw += 2;
+                    continue;
+                }
+                if w == "--work-tree" {
+                    stripped_seg_indices.insert(seg_i);
+                    if gw + 1 < global_end {
+                        let (nxt_seg_i, dir) = cmd_words[gw + 1];
+                        stripped_seg_indices.insert(nxt_seg_i);
+                        git_wt_flag = Some(dir);
+                    } else {
+                        cmd_cwd_known = false;
+                    }
+                    gw += 2;
+                    continue;
+                }
+                if w == "--git-dir" {
+                    stripped_seg_indices.insert(seg_i);
+                    if gw + 1 < global_end {
+                        let (nxt_seg_i, dir) = cmd_words[gw + 1];
+                        stripped_seg_indices.insert(nxt_seg_i);
+                        git_dir_flag = Some(dir);
+                    } else {
+                        cmd_cwd_known = false;
+                    }
+                    gw += 2;
+                    continue;
+                }
+                if w == "-c" {
+                    if gw + 1 < global_end {
+                        let (nxt_seg_i, kv) = cmd_words[gw + 1];
+                        if let Some((k, v)) = kv.split_once('=') {
+                            if k.trim().eq_ignore_ascii_case("core.worktree") {
+                                stripped_seg_indices.insert(seg_i);
+                                stripped_seg_indices.insert(nxt_seg_i);
+                                git_cfg_wt = Some(v);
+                            }
+                        }
+                    }
+                    gw += 2;
+                    continue;
+                }
+                if matches!(w, "--namespace" | "--config-env") {
+                    gw += 2;
+                    continue;
+                }
+                if w == "--exec-path"
+                    && gw + 1 < global_end
+                    && (cmd_words[gw + 1].1.starts_with('/')
+                        || cmd_words[gw + 1].1.starts_with('.'))
+                {
+                    gw += 2;
+                    continue;
+                }
+                if let Some(dir) = w.strip_prefix("-C").filter(|r| !r.is_empty()) {
+                    stripped_seg_indices.insert(seg_i);
+                    match expand_path(dir, &cmd_cwd, home, cmd_cwd_known) {
+                        Ok(p) => cmd_cwd = p,
+                        Err(_) => cmd_cwd_known = false,
+                    }
+                } else if let Some(dir) = w.strip_prefix("--work-tree=") {
+                    stripped_seg_indices.insert(seg_i);
+                    git_wt_flag = Some(dir);
+                } else if let Some(dir) = w.strip_prefix("--git-dir=") {
+                    stripped_seg_indices.insert(seg_i);
+                    git_dir_flag = Some(dir);
+                } else if let Some(kv) = w.strip_prefix("-c").filter(|r| !r.is_empty()) {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("core.worktree") {
+                            stripped_seg_indices.insert(seg_i);
+                            git_cfg_wt = Some(v);
+                        }
+                    }
+                }
+                gw += 1;
+            }
+        }
+
+        // Compute effective working directory for command-level file flags (`-F`, `--file`, etc.).
+        // Note: `git commit` runs `setup_work_tree()`, whereas `git tag` and `git notes` do not.
+        let (eff_cwd, eff_cwd_known) = if is_git && git_subcmd == "commit" {
+            let mut known = cmd_cwd_known;
+            let resolved_gd = match git_dir_flag.or(git_dir_env) {
+                Some(raw_gd) => match expand_path(raw_gd, &cmd_cwd, home, known) {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        known = false;
+                        None
+                    }
+                },
+                None => None,
+            };
+
+            if let Some(raw_wt) = git_wt_flag.or(git_wt_env) {
+                match expand_path(raw_wt, &cmd_cwd, home, known) {
+                    Ok(wt) => apply_git_work_tree(&cmd_cwd, known, &wt),
+                    Err(_) => (cmd_cwd.clone(), false),
+                }
+            } else if let Some(raw_cfg_wt) = git_cfg_wt {
+                let base_gd = resolved_gd
+                    .clone()
+                    .or_else(|| known.then(|| discover_git_dir(&cmd_cwd)).flatten());
+                let wt_res = match base_gd {
+                    Some(gd) => expand_path(raw_cfg_wt, &gd, home, true),
+                    None => expand_path(raw_cfg_wt, &cmd_cwd, home, false),
+                };
+                match wt_res {
+                    Ok(wt) => apply_git_work_tree(&cmd_cwd, known, &wt),
+                    Err(_) => (cmd_cwd.clone(), false),
+                }
+            } else if let Some(ref gd) = resolved_gd {
+                if !known {
+                    (cmd_cwd.clone(), false)
+                } else {
+                    match read_git_dir_core_worktree(gd) {
+                        Ok(Some(wt)) => apply_git_work_tree(&cmd_cwd, known, &wt),
+                        Ok(None) => (cmd_cwd.clone(), known),
+                        Err(()) => (cmd_cwd.clone(), false),
+                    }
+                }
+            } else {
+                (cmd_cwd.clone(), known)
+            }
+        } else {
+            (cmd_cwd.clone(), cmd_cwd_known)
+        };
+
         let mut kept: Vec<String> = Vec::new();
         let mut i = 0usize;
 
         while i < seg.len() {
+            if stripped_seg_indices.contains(&i) {
+                i += 1;
+                continue;
+            }
             match &seg[i] {
                 ShellTok::Heredoc { body, .. } => {
                     texts.push(body.clone());
@@ -1156,12 +1615,14 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                 }
                 ShellTok::Op(op) => {
                     if op == "<" {
+                        // Shell input redirections are opened by the parent shell in `shell_cwd`
+                        // before `env -C` or `git -C` executes.
                         match seg.get(i + 1) {
                             Some(ShellTok::Word(target)) => {
                                 files.push((
                                     target.clone(),
-                                    eff_cwd.clone(),
-                                    eff_cwd_known,
+                                    shell_cwd.clone(),
+                                    shell_cwd_known,
                                 ));
                                 i += 2;
                                 continue;
@@ -1173,8 +1634,14 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                                 );
                             }
                         }
-                    } else if matches!(op.as_str(), ">" | ">>" | ">|") {
-                        // Skip local output-redirection log file path.
+                    } else if op == "<<<" {
+                        if let Some(ShellTok::Word(target)) = seg.get(i + 1) {
+                            texts.push(target.clone());
+                            i += 2;
+                            continue;
+                        }
+                    } else if matches!(op.as_str(), ">" | ">>" | ">|" | ">&" | "<&") {
+                        // Skip local output-redirection log file path or fd target.
                         if matches!(seg.get(i + 1), Some(ShellTok::Word(_))) {
                             i += 2;
                             continue;
@@ -1191,43 +1658,11 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                 ShellTok::Word(w) => {
                     let t = w.as_str();
                     let nxt_word = match seg.get(i + 1) {
-                        Some(ShellTok::Word(nw)) => Some(nw.as_str()),
+                        Some(ShellTok::Word(nw)) if !stripped_seg_indices.contains(&(i + 1)) => {
+                            Some(nw.as_str())
+                        }
                         _ => None,
                     };
-
-                    // Strip `git -C` / `--work-tree` / `--git-dir` local paths while updating `eff_cwd`.
-                    if is_git && (t == "-C" || t == "--work-tree") {
-                        if let Some(dir) = nxt_word {
-                            match expand_path(dir, &eff_cwd, home, eff_cwd_known) {
-                                Ok(p) => eff_cwd = p,
-                                Err(_) => eff_cwd_known = false,
-                            }
-                            i += 2;
-                            continue;
-                        }
-                    }
-                    if is_git && t == "--git-dir" && nxt_word.is_some() {
-                        i += 2;
-                        continue;
-                    }
-                    if is_git {
-                        if let Some(dir) = t
-                            .strip_prefix("-C")
-                            .filter(|r| !r.is_empty())
-                            .or_else(|| t.strip_prefix("--work-tree="))
-                        {
-                            match expand_path(dir, &eff_cwd, home, eff_cwd_known) {
-                                Ok(p) => eff_cwd = p,
-                                Err(_) => eff_cwd_known = false,
-                            }
-                            i += 1;
-                            continue;
-                        }
-                        if t.starts_with("--git-dir=") {
-                            i += 1;
-                            continue;
-                        }
-                    }
 
                     // `--body-file <path>` / `--notes-file <path>` / `--file <path>` / `--input <path>`
                     // plus `git commit -aF <path>` combined short flags.
@@ -1245,9 +1680,16 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                         continue;
                     }
 
-                    // `-F` / `-f` / `--field` / `--raw-field`
-                    if FIELD_FLAGS.contains(&t) {
+                    // `-F` (both `gh` and `git`) and `gh`-only `-f` / `--field` / `--raw-field`
+                    // (in `git tag -f -F` / `git notes add -f -F`, `-f` is boolean `--force`
+                    // and must NOT consume the following `-F` token!).
+                    if t == "-F" || (!is_git && FIELD_FLAGS.contains(&t)) {
                         if let Some(nxt) = nxt_word {
+                            if t != "-F" && !nxt.contains('=') && !nxt.starts_with('@') && nxt.starts_with('-') {
+                                kept.push(t.to_string());
+                                i += 1;
+                                continue;
+                            }
                             if let Some((k, v)) = nxt.split_once('=') {
                                 if let Some(fp) = v.strip_prefix('@') {
                                     files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
@@ -1285,7 +1727,7 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                             i += 1;
                             continue;
                         }
-                        if FIELD_FLAGS.contains(&flag) {
+                        if flag == "-F" || (!is_git && FIELD_FLAGS.contains(&flag)) {
                             if let Some((k, v)) = val.split_once('=') {
                                 if let Some(fp) = v.strip_prefix('@') {
                                     files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
@@ -1324,13 +1766,15 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                         i += 1;
                         continue;
                     }
-                    if let Some(rest) = t.strip_prefix("-f").filter(|r| !r.is_empty()) {
-                        if let Some((k, v)) = rest.split_once('=') {
-                            if let Some(fp) = v.strip_prefix('@') {
-                                files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
-                                kept.push(k.to_string());
-                                i += 1;
-                                continue;
+                    if !is_git {
+                        if let Some(rest) = t.strip_prefix("-f").filter(|r| !r.is_empty()) {
+                            if let Some((k, v)) = rest.split_once('=') {
+                                if let Some(fp) = v.strip_prefix('@') {
+                                    files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    kept.push(k.to_string());
+                                    i += 1;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -2131,5 +2575,285 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&trap_cwd);
+    }
+
+    #[test]
+    fn git_dir_work_tree_env_chdir_and_subcommand_boundary_parity() {
+        // INV-10 positive & negative controls verifying runtime parity with Git's
+        // `setup_work_tree()` + `OPT_FILENAME` resolution (`--git-dir`, `--git-dir=`,
+        // `--work-tree`, `--work-tree=`, `-c core.worktree=`, `core.worktree` in
+        // `.git/config`, `GIT_DIR`/`GIT_WORK_TREE`, `env -C`/`--chdir`, `popd`,
+        // leading redirections, `<` shell-cwd input redirection, and subcommand `-C`).
+        with_isolated_local_patterns(|| {
+            let td = temp_dir("git_dir_wt_parity");
+            let repo = td.join("repo");
+            let sub = repo.join("sub");
+            let outside = td.join("outside");
+            fs::create_dir_all(&sub).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+
+            let sh_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+            let repo_s = sh_path(&repo);
+            let sub_s = sh_path(&sub);
+            let git_dir_s = format!("{repo_s}/.git");
+
+            let run_git = |cwd: &Path, args: &[&str]| {
+                let out = Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .output()
+                    .expect("run git");
+                assert!(
+                    out.status.success(),
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+
+            run_git(&td, &["init", &repo_s]);
+            run_git(&repo, &["config", "user.name", "Test"]);
+            run_git(
+                &repo,
+                &["config", "user.email", "test@users.noreply.github.com"],
+            );
+            fs::write(repo.join("tracked.txt"), "v0\n").unwrap();
+            run_git(&repo, &["add", "tracked.txt"]);
+            run_git(&repo, &["commit", "-m", "init"]);
+
+            let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
+            let home = Path::new("/nonexistent-home-example");
+            let op_pat = td.join("op-pat.txt");
+            fs::write(
+                &op_pat,
+                format!("{}\n", regex::escape(&sh_path(&td))),
+            )
+            .unwrap();
+            let mk = |cwd: &Path, cmd: String| {
+                serde_json::json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": cmd}
+                })
+            };
+
+            // 1. `--work-tree=<repo>` from inside `repo/sub`: Git preserves `prefix="sub/"`
+            //    and reads `repo/sub/msg.txt` (NOT `repo/msg.txt`).
+            fs::write(repo.join("msg.txt"), "CLEAN_ROOT_DECOY\n").unwrap();
+            fs::write(sub.join("msg.txt"), format!("SUB_SECRET {tok}\n")).unwrap();
+            fs::write(outside.join("msg.txt"), "CLEAN_OUTSIDE_DECOY\n").unwrap();
+
+            fs::write(repo.join("tracked.txt"), "v1\n").unwrap();
+            run_git(&repo, &["add", "tracked.txt"]);
+            run_git(
+                &sub,
+                &[&format!("--work-tree={repo_s}"), "commit", "-F", "msg.txt"],
+            );
+            let actual_1 = run_git(&repo, &["log", "-1", "--format=%s"]);
+            assert!(
+                actual_1.starts_with("SUB_SECRET"),
+                "runtime git must read sub/msg.txt: {actual_1}"
+            );
+            let cmd_1 = format!("git --work-tree=\"{repo_s}\" commit -F msg.txt");
+            assert!(
+                !guard_hits(&mk(&sub, cmd_1.clone()), home, Some(&op_pat)).is_empty(),
+                "must block sub/msg.txt leak under --work-tree=repo from sub"
+            );
+            fs::write(sub.join("msg.txt"), "CLEAN_SUB\n").unwrap();
+            assert!(
+                guard_hits(&mk(&sub, cmd_1), home, Some(&op_pat)).is_empty(),
+                "clean sub/msg.txt under operator path must pass"
+            );
+
+            // 2. `--git-dir=<repo>/.git` from `outside` WITH `core.worktree = <repo>` in `.git/config`:
+            //    Git `chdir`s to `<repo>` (`prefix=NULL`) and reads `repo/msg.txt` (NOT `outside/msg.txt`).
+            run_git(&repo, &["config", "core.worktree", &repo_s]);
+            fs::write(outside.join("msg.txt"), "CLEAN_OUTSIDE_DECOY\n").unwrap();
+            fs::write(repo.join("msg.txt"), format!("REPO_SECRET {tok}\n")).unwrap();
+
+            fs::write(repo.join("tracked.txt"), "v2\n").unwrap();
+            run_git(&repo, &["add", "tracked.txt"]);
+            run_git(
+                &outside,
+                &[&format!("--git-dir={git_dir_s}"), "commit", "-F", "msg.txt"],
+            );
+            let actual_2 = run_git(&repo, &["log", "-1", "--format=%s"]);
+            assert!(
+                actual_2.starts_with("REPO_SECRET"),
+                "runtime git with core.worktree must read repo/msg.txt: {actual_2}"
+            );
+            for cmd_2 in [
+                format!("git --git-dir=\"{git_dir_s}\" commit -F msg.txt"),
+                format!("git --git-dir \"{git_dir_s}\" commit -F msg.txt"),
+                format!("GIT_DIR=\"{git_dir_s}\" git commit -F msg.txt"),
+            ] {
+                assert!(
+                    !guard_hits(&mk(&outside, cmd_2.clone()), home, Some(&op_pat)).is_empty(),
+                    "must block repo/msg.txt leak via core.worktree: {cmd_2}"
+                );
+            }
+            fs::write(repo.join("msg.txt"), "CLEAN_REPO\n").unwrap();
+            assert!(
+                guard_hits(
+                    &mk(&outside, format!("git --git-dir=\"{git_dir_s}\" commit -F msg.txt")),
+                    home,
+                    Some(&op_pat)
+                )
+                .is_empty(),
+                "clean repo/msg.txt via --git-dir + core.worktree must pass"
+            );
+            let _ = Command::new("git")
+                .args(["config", "--unset", "core.worktree"])
+                .current_dir(&repo)
+                .output();
+
+            // 3. `git tag` & `git notes` with `--git-dir` + `--work-tree` from `outside`:
+            //    Neither subcommand sets `NEED_WORK_TREE`, so Git reads `outside/msg.txt`!
+            fs::write(repo.join("msg.txt"), "CLEAN_REPO_DECOY\n").unwrap();
+            fs::write(outside.join("msg.txt"), format!("OUTSIDE_TAG_SECRET {tok}\n")).unwrap();
+            run_git(
+                &outside,
+                &[
+                    &format!("--git-dir={git_dir_s}"),
+                    &format!("--work-tree={repo_s}"),
+                    "tag",
+                    "-a",
+                    "t_parity",
+                    "-F",
+                    "msg.txt",
+                ],
+            );
+            let actual_tag = run_git(&repo, &["tag", "-l", "-n1", "t_parity"]);
+            assert!(
+                actual_tag.contains("OUTSIDE_TAG_SECRET"),
+                "runtime git tag must read outside/msg.txt: {actual_tag}"
+            );
+            for cmd_3 in [
+                format!(
+                    "git --git-dir=\"{git_dir_s}\" --work-tree=\"{repo_s}\" tag -a t2 -F msg.txt"
+                ),
+                format!(
+                    "git --git-dir=\"{git_dir_s}\" --work-tree=\"{repo_s}\" notes add -f -F msg.txt"
+                ),
+                format!(
+                    "git --git-dir=\"{git_dir_s}\" --work-tree=\"{repo_s}\" tag -f -a t2 -F msg.txt"
+                ),
+                format!(
+                    "git --git-dir=\"{git_dir_s}\" --work-tree=\"{repo_s}\" tag -afF msg.txt t2"
+                ),
+            ] {
+                assert!(
+                    !guard_hits(&mk(&outside, cmd_3.clone()), home, Some(&op_pat)).is_empty(),
+                    "must block outside/msg.txt leak for tag/notes: {cmd_3}"
+                );
+            }
+            fs::write(outside.join("msg.txt"), "CLEAN_OUTSIDE\n").unwrap();
+            assert!(
+                guard_hits(
+                    &mk(
+                        &outside,
+                        format!(
+                            "git --git-dir=\"{git_dir_s}\" --work-tree=\"{repo_s}\" tag -a t2 -F msg.txt"
+                        )
+                    ),
+                    home,
+                    Some(&op_pat)
+                )
+                .is_empty(),
+                "clean outside/msg.txt for git tag must pass"
+            );
+
+            // 4. Relative `--work-tree=sub` BEFORE `-C <repo>` from `outside`, plus `env -C` / `--chdir`:
+            fs::write(repo.join("msg.txt"), "CLEAN_REPO_DECOY\n").unwrap();
+            fs::write(outside.join("msg.txt"), "CLEAN_OUTSIDE_DECOY\n").unwrap();
+            fs::write(sub.join("msg.txt"), format!("ORDER_SUB_SECRET {tok}\n")).unwrap();
+            for cmd_4 in [
+                format!("git --work-tree=sub -C \"{repo_s}\" commit -F msg.txt"),
+                format!("env -C \"{sub_s}\" git commit -F msg.txt"),
+                format!("env --chdir=\"{sub_s}\" git commit -F msg.txt"),
+                format!("env --chdir \"{sub_s}\" git commit -F msg.txt"),
+                format!("GIT_DIR=\"{git_dir_s}\" GIT_WORK_TREE=\"{sub_s}\" git commit -F msg.txt"),
+                format!("git --git-dir=\"{git_dir_s}\" -c core.worktree=\"{sub_s}\" commit -F msg.txt"),
+            ] {
+                assert!(
+                    !guard_hits(&mk(&outside, cmd_4.clone()), home, Some(&op_pat)).is_empty(),
+                    "must block sub/msg.txt leak: {cmd_4}"
+                );
+            }
+            fs::write(sub.join("msg.txt"), "CLEAN_SUB_AGAIN\n").unwrap();
+            for clean_4 in [
+                format!("git --work-tree=sub -C \"{repo_s}\" commit -F msg.txt"),
+                format!("env -C \"{sub_s}\" git commit -F msg.txt"),
+                format!("env --chdir=\"{sub_s}\" git commit -F msg.txt"),
+                format!("env --chdir \"{sub_s}\" git commit -F msg.txt"),
+            ] {
+                let h = guard_hits(&mk(&outside, clean_4.clone()), home, Some(&op_pat));
+                assert!(h.is_empty(), "clean sub/msg.txt must pass ({clean_4}): {h:?}");
+            }
+
+            // 5. Subcommand `-C` boundary, `popd` fail-closed, leading redirection, and `<` shell-cwd redirection:
+            fs::write(repo.join("msg.txt"), format!("ROOT_SECRET_FOR_SUBCMD_C {tok}\n")).unwrap();
+            fs::write(sub.join("msg.txt"), "CLEAN_SUB_DECOY\n").unwrap();
+            assert!(
+                !guard_hits(
+                    &mk(&repo, "git commit -C sub -F msg.txt".to_string()),
+                    home,
+                    None
+                )
+                .is_empty(),
+                "subcommand `-C sub` after `commit` must NOT chdir to sub/"
+            );
+            assert!(
+                !guard_hits(
+                    &mk(&repo, "pushd sub && popd && git commit -F msg.txt".to_string()),
+                    home,
+                    None
+                )
+                .is_empty(),
+                "popd leaves relative cwd unknown and must fail closed"
+            );
+            assert!(
+                guard_hits(
+                    &mk(
+                        &repo,
+                        format!("pushd sub && popd && git commit -F \"{}\"", sh_path(&sub.join("msg.txt")))
+                    ),
+                    home,
+                    Some(&op_pat)
+                )
+                .is_empty(),
+                "absolute -F path after popd must still pass when clean"
+            );
+            assert!(
+                !guard_hits(
+                    &mk(&repo, format!("</dev/null gh pr comment 33 -b \"{tok}\"")),
+                    home,
+                    None
+                )
+                .is_empty(),
+                "leading redirection before publish command must still gate and block"
+            );
+            assert!(
+                guard_hits(
+                    &mk(&repo, "</dev/null gh pr comment 33 -b 'clean note'".to_string()),
+                    home,
+                    None
+                )
+                .is_empty(),
+                "leading redirection before clean publish command must pass"
+            );
+            // `< msg.txt` is opened by the parent shell in `repo` (where msg.txt leaks), NOT in `sub` (`git -C sub`).
+            assert!(
+                !guard_hits(
+                    &mk(&repo, "git -C sub tag -a t3 -m ok < msg.txt".to_string()),
+                    home,
+                    None
+                )
+                .is_empty(),
+                "shell `< msg.txt` must resolve against parent shell_cwd (`repo`), not `git -C sub`"
+            );
+
+            let _ = fs::remove_dir_all(&td);
+        });
     }
 }
