@@ -931,7 +931,37 @@ impl SignatureScan {
     }
 }
 
-fn signature_visible_line(line: &str, eff_depth: usize, st: &mut SignatureScan) -> String {
+/// 서명 스캐너가 문단 안 미닫힘 백틱 런의 짝을 찾을 때 쓰는, 같은 문단의 이어지는 줄 내용.
+/// `strip_inline_and_html`이 인라인 코드 스팬 짝을 같은 문단 안(`paragraph_end_offset`)에서만
+/// 찾는 것과 문단 경계를 맞춘다: 빈 줄, 인용 깊이 전환, 펜스·ATX 제목에서 멈춘다.
+fn signature_paragraph_tail(lines: &[&str], start: usize, eff_depth: usize) -> String {
+    let mut tail = String::new();
+    let Some(rest) = lines.get(start..) else {
+        return tail;
+    };
+    for &raw_line in rest {
+        let (depth, probe) = quote_depth(raw_line);
+        if probe.trim().is_empty() {
+            break;
+        }
+        if depth != eff_depth && !(eff_depth > 0 && depth == 0 && !starts_new_block(probe.trim())) {
+            break;
+        }
+        if fence_open_delim(probe).is_some() || is_atx_heading_line(probe) {
+            break;
+        }
+        tail.push('\n');
+        tail.push_str(probe);
+    }
+    tail
+}
+
+fn signature_visible_line(
+    line: &str,
+    eff_depth: usize,
+    st: &mut SignatureScan,
+    para_tail: &str,
+) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
@@ -997,9 +1027,13 @@ fn signature_visible_line(line: &str, eff_depth: usize, st: &mut SignatureScan) 
             if let Some(rel) = find_closing_ticks(&bytes[i..], ticks) {
                 i += rel + ticks;
                 out.push(' ');
-            } else {
+            } else if find_closing_ticks(para_tail.as_bytes(), ticks).is_some() {
+                // 닫는 백틱 런이 같은 문단의 뒤 줄에 있을 때만 문단을 넘는 코드 스팬이다.
                 st.inline_tick = Some(ticks);
                 break;
+            } else {
+                // CommonMark대로, 문단 안에 짝이 없는 백틱 런은 리터럴이다.
+                out.push_str(&line[start..i]);
             }
             continue;
         }
@@ -1132,7 +1166,12 @@ pub fn is_agent(login: &str, body: &str) -> bool {
                 scan.in_comment = None;
                 let rest = &content[p + 3..];
                 if !rest.trim().is_empty() {
-                    let cleaned = signature_visible_line(rest, eff_depth, &mut scan);
+                    let para_tail = if rest.contains('`') {
+                        signature_paragraph_tail(&lines, k + 1, eff_depth)
+                    } else {
+                        String::new()
+                    };
+                    let cleaned = signature_visible_line(rest, eff_depth, &mut scan, &para_tail);
                     if scan.in_comment.is_none() && !cleaned.trim().is_empty() {
                         hidden[k] = false;
                     }
@@ -1179,7 +1218,12 @@ pub fn is_agent(login: &str, body: &str) -> bool {
         if atx {
             scan.close_paragraph();
         }
-        let cleaned = signature_visible_line(content, eff_depth, &mut scan);
+        let para_tail = if !atx && content.contains('`') {
+            signature_paragraph_tail(&lines, k + 1, eff_depth)
+        } else {
+            String::new()
+        };
+        let cleaned = signature_visible_line(content, eff_depth, &mut scan, &para_tail);
         if cleaned.trim().is_empty() {
             hidden[k] = true;
         }
@@ -1587,9 +1631,29 @@ pub fn parse_gh_list(body: &str) -> Result<Vec<Value>, String> {
     }
 }
 
+/// REST 목록 다음 쪽 번호를 검증한다. 쪽 상한 초과와 같은 내용의 쪽 반복은 오류다.
+/// 페이지 인자를 무시하는 프록시·셰임이나 응답 이상이 무한 루프·API 소진으로 이어지지 않게
+/// GraphQL 리뷰 경로 `advance_cursor`와 대칭으로 fail-closed 한다.
+fn advance_rest_page(
+    seen_pages: &mut std::collections::BTreeSet<String>,
+    page: usize,
+    items: &[Value],
+) -> Result<usize, String> {
+    const MAX_PAGES: usize = 1000;
+    if page >= MAX_PAGES {
+        return Err(format!("REST 목록 쪽이 {MAX_PAGES}쪽을 넘음"));
+    }
+    let key = Value::Array(items.to_vec()).to_string();
+    if !seen_pages.insert(key) {
+        return Err(format!("REST 목록 {page}쪽이 이전 쪽과 반복됨"));
+    }
+    Ok(page + 1)
+}
+
 fn gh_get_all_with_bin(gh_bin: &std::ffi::OsStr, path: &str) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut page = 1usize;
+    let mut seen_pages: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     loop {
         let sep = if path.contains('?') { '&' } else { '?' };
         let url = format!("{path}{sep}per_page=100&page={page}");
@@ -1608,11 +1672,14 @@ fn gh_get_all_with_bin(gh_bin: &std::ffi::OsStr, path: &str) -> Result<Vec<Value
         let body = String::from_utf8_lossy(&res.stdout);
         let items = parse_gh_list(&body)?;
         let n = items.len();
-        out.extend(items);
         if n < 100 {
+            out.extend(items);
             return Ok(out);
         }
-        page += 1;
+        let next =
+            advance_rest_page(&mut seen_pages, page, &items).map_err(|e| format!("{e}: {path}"))?;
+        out.extend(items);
+        page = next;
     }
 }
 
@@ -2986,5 +3053,147 @@ mod tests_canonical_gov {
                 "expected non-agent inside pre/code on {non_agent:?}"
             );
         }
+    }
+
+    #[test]
+    fn inv10_unclosed_inline_backtick_is_literal_for_signature_and_mention_audit() {
+        // Negative controls: a backtick run with no matching closing run in the same paragraph is
+        // literal (CommonMark). It must not hide a single-mention agent violation or the trailing
+        // signature from `audit_posts`.
+        for body in [
+            "` x\n@target\n_Generated by Agent_",
+            "`` x\n@target\n_Generated by Agent_",
+            "` x\n두 번째 줄 @target\n_Generated by Agent_",
+            "검토 중 ` 하나가 누락되었습니다. @target 확인 부탁드립니다.\n_Generated by Gemini (klaw agent)_",
+        ] {
+            assert_eq!(extract_mentions(body), vec!["target"], "body={body:?}");
+            assert!(is_agent("someone", body), "expected agent on body={body:?}");
+            let res = audit_posts(&[Post {
+                thread: "PR #34".into(),
+                author: "someone".into(),
+                body: body.into(),
+                kind: "comment".into(),
+                url: "u".into(),
+                agent_ctx: None,
+            }]);
+            assert_eq!(res["rows"][0]["agent"], 1, "body={body:?} res={res}");
+            assert_eq!(res["rows"][0]["human"], 0, "body={body:?} res={res}");
+            assert_eq!(
+                res["violations"].as_array().unwrap().len(),
+                1,
+                "expected single-mention agent violation on body={body:?}: {res}"
+            );
+        }
+
+        // Positive controls: real backtick pairs still form code spans and hide their contents.
+        // 1) Paired on the same line before the signature.
+        let paired_same_line = "` x`\n@target\n_Generated by Agent_";
+        assert_eq!(extract_mentions(paired_same_line), vec!["target"]);
+        assert!(is_agent("someone", paired_same_line));
+        // 2) Realistic single-line span before the signature.
+        let paired_realistic = "검토 중 `x` 하나가 누락되었습니다. @target 확인 부탁드립니다.\n_Generated by Gemini (klaw agent)_";
+        assert_eq!(extract_mentions(paired_realistic), vec!["target"]);
+        assert!(is_agent("someone", paired_realistic));
+        // 3) Closing run on a later line of the same paragraph still forms a multi-line code span
+        //    that hides mentions and signatures inside it.
+        let closed_multiline = "`코드\n@target\n_Generated by Agent_\n`";
+        assert!(extract_mentions(closed_multiline).is_empty());
+        assert!(!is_agent("someone", closed_multiline));
+        // 4) A closing run in the same paragraph ends the span; a signature outside it still counts.
+        let closed_then_sig = "`예시\n코드 끝`\n\n_Generated by Agent_";
+        assert!(is_agent("someone", closed_then_sig));
+    }
+
+    #[test]
+    fn inv10_rest_list_pagination_rejects_repeated_page_and_page_cap() {
+        // Unit controls mirroring the GraphQL `advance_cursor` guard.
+        let mut seen = std::collections::BTreeSet::new();
+        let a = vec![serde_json::json!({"id": 1})];
+        let b = vec![serde_json::json!({"id": 2})];
+        assert_eq!(advance_rest_page(&mut seen, 1, &a).unwrap(), 2);
+        assert!(advance_rest_page(&mut seen, 2, &a)
+            .unwrap_err()
+            .contains("반복"));
+        assert_eq!(advance_rest_page(&mut seen, 2, &b).unwrap(), 3);
+        assert!(advance_rest_page(&mut seen, 1000, &b)
+            .unwrap_err()
+            .contains("1000"));
+
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!(
+            "klaw_gov_ma_rest_page_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Negative control 1: fake gh ignores `page=` and returns the same 100 items forever.
+        // Without the guard the loop never ends; it must fail closed on the repeated page.
+        let repeat_count = tmp.join("repeat.count");
+        let repeat_gh = tmp.join("gh_repeat");
+        let fixed_items = Value::Array(
+            (0..100)
+                .map(|i| serde_json::json!({"id": i, "number": i, "title": "t", "body": "x"}))
+                .collect(),
+        )
+        .to_string();
+        std::fs::write(
+            &repeat_gh,
+            format!(
+                "#!/bin/sh\nprintf '1' >> '{}'\nprintf '%s\\n' '{}'\n",
+                repeat_count.display(),
+                fixed_items.replace('\'', "'\\''")
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&repeat_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = gh_get_all_with_bin(repeat_gh.as_os_str(), "repos/o/r/issues").unwrap_err();
+        assert!(err.contains("반복"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&repeat_count).unwrap().len(),
+            2,
+            "repeated page must stop on the second page request"
+        );
+
+        // Negative control 2: distinct 100-item pages forever must fail closed at the page cap.
+        let cap_count = tmp.join("cap.count");
+        let cap_gh = tmp.join("gh_cap");
+        let mut cap_items = String::from("[{\"id\":\"p%s\"}");
+        for i in 1..100 {
+            cap_items.push_str(&format!(",{{\"id\":{i}}}"));
+        }
+        cap_items.push(']');
+        std::fs::write(
+            &cap_gh,
+            format!(
+                "#!/bin/sh\nprintf '1' >> '{}'\np=0\nfor a in \"$@\"; do case \"$a\" in *page=*) p=${{a##*page=}} ;; esac; done\nprintf '{}\\n' \"$p\"\n",
+                cap_count.display(),
+                cap_items
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cap_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = gh_get_all_with_bin(cap_gh.as_os_str(), "repos/o/r/issues").unwrap_err();
+        assert!(err.contains("1000"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&cap_count).unwrap().len(),
+            1000,
+            "page cap must stop after exactly MAX_PAGES requests"
+        );
+
+        // Positive control: a short page (<100) is returned without looping.
+        let short_gh = tmp.join("gh_short");
+        std::fs::write(
+            &short_gh,
+            "#!/bin/sh\nprintf '[{\"id\":1},{\"id\":2}]\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&short_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let items = gh_get_all_with_bin(short_gh.as_os_str(), "repos/o/r/issues").unwrap();
+        assert_eq!(items.len(), 2);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
