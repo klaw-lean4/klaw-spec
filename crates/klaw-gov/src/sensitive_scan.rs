@@ -462,11 +462,34 @@ fn has_unquoted_subst_in_heredoc(body: &str) -> bool {
     false
 }
 
-/// Quote-, comment-, operator-, and heredoc-aware POSIX shell tokenizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellQuote {
+    Single,
+    Double,
+    AnsiC,
+}
+
+fn flush_ansi_bytes(ansi_bytes: &mut Vec<u8>, ansi_nul_seen: bool, cur: &mut String) {
+    if ansi_bytes.is_empty() {
+        return;
+    }
+    if !ansi_nul_seen {
+        cur.push_str(&String::from_utf8_lossy(ansi_bytes));
+    }
+    ansi_bytes.clear();
+}
+
+/// Quote-, comment-, operator-, ANSI-C (`$'...'`), line-continuation (`\<newline>`),
+/// and heredoc-aware POSIX/Bash shell tokenizer.
 ///
 /// Propagated and hardened from `klaw-lean4` `sensitive_guard` (#719/#984/#994):
 /// - Single-quoted text (`'...'`) never triggers command-substitution checks,
 ///   so markdown backticks like `git commit -m 'fix \`klaw-gov\`'` pass cleanly.
+/// - ANSI-C quoted strings (`$'...'`) decode `\xHH`, `\NNN`, `\uHHHH`, `\UHHHHHHHH`,
+///   `\cX`, and standard C escapes (matching Bash `ansiexpand` NUL truncation) so
+///   hex/octal-encoded markers or flags cannot evade inspection.
+/// - Unquoted and double-quoted `\<newline>` continuations fold tokens across lines
+///   instead of splitting segments prematurely.
 /// - Double-quoted apostrophes (`"don't $(...)"`) and word-initial `#` comments
 ///   do not desynchronize quote tracking.
 /// - Unquoted `;`, `&`, `|`, `(`, `)`, `\n`, and redirections (`<`, `>`, `<<`,
@@ -476,7 +499,9 @@ fn parse_shell(cmd: &str) -> ParsedShell {
     let mut toks = Vec::new();
     let mut cur = String::new();
     let mut word_started = false;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<ShellQuote> = None;
+    let mut ansi_bytes: Vec<u8> = Vec::new();
+    let mut ansi_nul_seen = false;
     let mut unquoted_subst = false;
 
     let lines: Vec<&str> = cmd.split('\n').collect();
@@ -486,21 +511,157 @@ fn parse_shell(cmd: &str) -> ParsedShell {
     while line_idx < lines.len() {
         let line = lines[line_idx];
         let mut chars = line.chars().peekable();
+        let mut line_continued = false;
         while let Some(c) = chars.next() {
             match quote {
-                Some('\'') => {
+                Some(ShellQuote::Single) => {
                     if c == '\'' {
                         quote = None;
                     } else {
                         cur.push(c);
                     }
                 }
-                Some('"') => {
+                Some(ShellQuote::AnsiC) => {
+                    if c == '\'' {
+                        flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                        ansi_nul_seen = false;
+                        quote = None;
+                    } else if c == '\\' {
+                        match chars.next() {
+                            Some('a') => ansi_bytes.push(0x07),
+                            Some('b') => ansi_bytes.push(0x08),
+                            Some('e' | 'E') => ansi_bytes.push(0x1b),
+                            Some('f') => ansi_bytes.push(0x0c),
+                            Some('n') => ansi_bytes.push(b'\n'),
+                            Some('r') => ansi_bytes.push(b'\r'),
+                            Some('t') => ansi_bytes.push(b'\t'),
+                            Some('v') => ansi_bytes.push(0x0b),
+                            Some(esc @ ('\\' | '\'' | '"' | '?')) => ansi_bytes.push(esc as u8),
+                            Some(d @ '0'..='7') => {
+                                let mut val = d as u32 - '0' as u32;
+                                for _ in 0..2 {
+                                    if let Some(&nd) = chars.peek() {
+                                        if ('0'..='7').contains(&nd) {
+                                            chars.next();
+                                            val = (val << 3) | (nd as u32 - '0' as u32);
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                                let byte = (val & 0xff) as u8;
+                                if byte == 0 {
+                                    flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                                    ansi_nul_seen = true;
+                                } else if !ansi_nul_seen {
+                                    ansi_bytes.push(byte);
+                                }
+                            }
+                            Some('x') => {
+                                let mut val = 0u32;
+                                let mut count = 0usize;
+                                for _ in 0..2 {
+                                    if let Some(&nh) = chars.peek() {
+                                        if let Some(d) = nh.to_digit(16) {
+                                            chars.next();
+                                            val = (val << 4) | d;
+                                            count += 1;
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                                if count == 0 {
+                                    flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                                    if !ansi_nul_seen {
+                                        cur.push_str("\\x");
+                                    }
+                                } else if (val & 0xff) == 0 {
+                                    flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                                    ansi_nul_seen = true;
+                                } else if !ansi_nul_seen {
+                                    ansi_bytes.push((val & 0xff) as u8);
+                                }
+                            }
+                            Some(u_kind @ ('u' | 'U')) => {
+                                let max_d = if u_kind == 'u' { 4 } else { 8 };
+                                let mut val = 0u32;
+                                let mut count = 0usize;
+                                for _ in 0..max_d {
+                                    if let Some(&nh) = chars.peek() {
+                                        if let Some(d) = nh.to_digit(16) {
+                                            chars.next();
+                                            val = (val << 4) | d;
+                                            count += 1;
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                                flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                                if count == 0 {
+                                    if !ansi_nul_seen {
+                                        cur.push('\\');
+                                        cur.push(u_kind);
+                                    }
+                                } else if val == 0 {
+                                    ansi_nul_seen = true;
+                                } else if !ansi_nul_seen {
+                                    cur.push(char::from_u32(val).unwrap_or('\u{FFFD}'));
+                                }
+                            }
+                            Some('c') => match chars.next() {
+                                Some(ctrl) => {
+                                    if ctrl == '\\' && chars.peek() == Some(&'\\') {
+                                        chars.next();
+                                    }
+                                    let byte = (ctrl as u8) & 0x1f;
+                                    if byte == 0 {
+                                        flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                                        ansi_nul_seen = true;
+                                    } else if !ansi_nul_seen {
+                                        ansi_bytes.push(byte);
+                                    }
+                                }
+                                None => {
+                                    flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                                    if !ansi_nul_seen {
+                                        cur.push_str("\\c");
+                                    }
+                                }
+                            },
+                            Some(other) => {
+                                flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                                if !ansi_nul_seen {
+                                    cur.push('\\');
+                                    cur.push(other);
+                                }
+                            }
+                            None => {
+                                flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                                if !ansi_nul_seen {
+                                    cur.push('\\');
+                                }
+                            }
+                        }
+                    } else {
+                        flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                        if !ansi_nul_seen {
+                            cur.push(c);
+                        }
+                    }
+                }
+                Some(ShellQuote::Double) => {
                     if c == '"' {
                         quote = None;
                     } else if c == '\\' {
                         if let Some(n) = chars.next() {
+                            if !matches!(n, '$' | '`' | '"' | '\\') {
+                                cur.push('\\');
+                            }
                             cur.push(n);
+                        } else if line_idx + 1 < lines.len() {
+                            line_continued = true;
                         }
                     } else {
                         if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
@@ -513,13 +674,27 @@ fn parse_shell(cmd: &str) -> ParsedShell {
                     if c == '#' && !word_started {
                         // Unquoted word-initial `#` begins a comment through end of line.
                         break;
-                    } else if c == '\'' || c == '"' {
+                    } else if c == '\'' {
                         word_started = true;
-                        quote = Some(c);
+                        quote = Some(ShellQuote::Single);
+                    } else if c == '"' {
+                        word_started = true;
+                        quote = Some(ShellQuote::Double);
+                    } else if c == '$' && chars.peek() == Some(&'\'') {
+                        chars.next();
+                        word_started = true;
+                        ansi_nul_seen = false;
+                        quote = Some(ShellQuote::AnsiC);
+                    } else if c == '$' && chars.peek() == Some(&'"') {
+                        chars.next();
+                        word_started = true;
+                        quote = Some(ShellQuote::Double);
                     } else if c == '\\' {
-                        word_started = true;
                         if let Some(n) = chars.next() {
+                            word_started = true;
                             cur.push(n);
+                        } else if line_idx + 1 < lines.len() {
+                            line_continued = true;
                         }
                     } else if c.is_whitespace() {
                         if word_started {
@@ -602,7 +777,11 @@ fn parse_shell(cmd: &str) -> ParsedShell {
                                             break;
                                         }
                                         chars.next();
-                                        if dc == '\'' || dc == '"' {
+                                        if dc == '$' && matches!(chars.peek(), Some(&'\'') | Some(&'"')) {
+                                            let qnext = chars.next().unwrap();
+                                            delim_quoted = true;
+                                            dq = Some(qnext);
+                                        } else if dc == '\'' || dc == '"' {
                                             delim_quoted = true;
                                             dq = Some(dc);
                                         } else if dc == '\\' {
@@ -639,13 +818,21 @@ fn parse_shell(cmd: &str) -> ParsedShell {
                         cur.push(c);
                     }
                 }
-                _ => {}
             }
         }
 
         if line_idx + 1 < lines.len() {
-            if quote.is_some() {
-                cur.push('\n');
+            if line_continued {
+                // POSIX `\<newline>` continuation outside `'...'` / `$'...'`: fold directly into next line.
+            } else if let Some(qmode) = quote {
+                if qmode == ShellQuote::AnsiC {
+                    flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+                    if !ansi_nul_seen {
+                        cur.push('\n');
+                    }
+                } else {
+                    cur.push('\n');
+                }
             } else {
                 if word_started {
                     toks.push(ShellTok::Word(std::mem::take(&mut cur)));
@@ -686,6 +873,9 @@ fn parse_shell(cmd: &str) -> ParsedShell {
         line_idx += 1;
     }
 
+    if quote == Some(ShellQuote::AnsiC) {
+        flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
+    }
     if word_started {
         toks.push(ShellTok::Word(cur));
     }
@@ -704,16 +894,59 @@ fn command_basename(tok: &str) -> &str {
     tok.rsplit('/').next().unwrap_or(tok)
 }
 
-fn is_env_assignment(tok: &str) -> bool {
-    let Some((name, _)) = tok.split_once('=') else {
-        return false;
-    };
+fn is_valid_shell_ident(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn split_shell_assignment(tok: &str) -> Option<(&str, &str)> {
+    let (raw_name, val) = tok.split_once('=')?;
+    let base = raw_name.strip_suffix('+').unwrap_or(raw_name);
+    let ident = match base.split_once('[') {
+        Some((id, rest)) if rest.ends_with(']') => id,
+        Some(_) => return None,
+        None => base,
+    };
+    is_valid_shell_ident(ident).then_some((ident, val))
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((raw_name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let base = raw_name.strip_suffix('+').unwrap_or(raw_name);
+    is_valid_shell_ident(base)
+}
+
+fn is_local_path_env_var(name: &str) -> bool {
+    matches!(
+        name,
+        "PATH"
+            | "HOME"
+            | "TMPDIR"
+            | "PWD"
+            | "OLDPWD"
+            | "CARGO_TARGET_DIR"
+            | "GIT_DIR"
+            | "GIT_WORK_TREE"
+    )
+}
+
+fn record_var_assignment(
+    tok: &str,
+    texts: &mut Vec<String>,
+    assigned_vals: &mut Vec<String>,
+) {
+    if let Some((ident, val)) = split_shell_assignment(tok) {
+        if !is_local_path_env_var(ident) {
+            texts.push(val.to_string());
+            assigned_vals.push(val.to_string());
+        }
+    }
 }
 
 fn is_separator_op(op: &str) -> bool {
@@ -826,40 +1059,399 @@ fn skip_git_global_opts(words: &[&str], mut j: usize) -> usize {
     j
 }
 
-fn find_cmd_start(words: &[&str]) -> usize {
-    let mut i = 0;
-    while i < words.len() {
-        let w = words[i];
+#[derive(Debug, Default)]
+struct PrefixScan<'a> {
+    cmd_start: usize,
+    chdir_ops: Vec<(usize, Option<usize>, &'a str)>,
+    assign_indices: Vec<(usize, &'a str, &'a str)>,
+    wrapper_strip_indices: Vec<usize>,
+    uses_xargs: bool,
+}
+
+/// Walk compound-command prefixes (`{`, `}`, `!`, `if`, `then`, `elif`, `else`,
+/// `while`, `until`, `do`, `function f {`, `coproc`), inline `K=V`/`K+=V`
+/// assignments, and command wrappers (`env`, `sudo`, `timeout`, `nice`,
+/// `command`, `builtin`, `exec`, `nohup`, `time`, `stdbuf`, `setsid`, `ionice`,
+/// `xargs`) to locate the real invoked program and record wrapper directory /
+/// environment effects.
+fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
+    let mut out = PrefixScan::default();
+    let mut i = 0usize;
+    while i < cmd_words.len() {
+        let (seg_i, w) = cmd_words[i];
         if is_env_assignment(w) {
+            if let Some((k, v)) = split_shell_assignment(w) {
+                out.assign_indices.push((seg_i, k, v));
+            }
             i += 1;
             continue;
         }
-        match command_basename(w) {
-            "command" | "builtin" | "exec" | "nohup" | "time" => {
+        if matches!(
+            w,
+            "{" | "}" | "!" | "then" | "do" | "else" | "if" | "elif" | "while" | "until"
+        ) {
+            out.wrapper_strip_indices.push(seg_i);
+            i += 1;
+            continue;
+        }
+        if w == "function" {
+            if cmd_words.get(i + 2).is_some_and(|&(_, t)| t == "{") {
+                out.wrapper_strip_indices.push(seg_i);
+                out.wrapper_strip_indices.push(cmd_words[i + 1].0);
+                out.wrapper_strip_indices.push(cmd_words[i + 2].0);
+                i += 3;
+                continue;
+            }
+            if cmd_words.get(i + 1).is_some_and(|&(_, t)| t == "{") {
+                out.wrapper_strip_indices.push(seg_i);
+                out.wrapper_strip_indices.push(cmd_words[i + 1].0);
+                i += 2;
+                continue;
+            }
+        }
+        if w == "coproc" {
+            out.wrapper_strip_indices.push(seg_i);
+            if cmd_words.get(i + 2).is_some_and(|&(_, t)| t == "{") {
+                out.wrapper_strip_indices.push(cmd_words[i + 1].0);
+                out.wrapper_strip_indices.push(cmd_words[i + 2].0);
+                i += 3;
+            } else {
                 i += 1;
-                while i < words.len() && words[i].starts_with('-') {
+            }
+            continue;
+        }
+        match command_basename(w) {
+            "command" | "builtin" | "nohup" | "time" | "setsid" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
+                    let flag_seg = cmd_words[i].0;
+                    let flag = cmd_words[i].1;
+                    out.wrapper_strip_indices.push(flag_seg);
                     i += 1;
+                    if flag == "--" {
+                        break;
+                    }
+                }
+            }
+            "exec" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
+                    let (f_seg, flag) = cmd_words[i];
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if flag == "-a" {
+                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(n_seg);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
             "env" => {
+                out.wrapper_strip_indices.push(seg_i);
                 i += 1;
-                while i < words.len() {
-                    if matches!(words[i], "-u" | "--unset" | "-C" | "--chdir") {
+                while i < cmd_words.len() {
+                    let (f_seg, tok) = cmd_words[i];
+                    if tok == "--" {
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        break;
+                    }
+                    if matches!(tok, "-u" | "--unset" | "-S" | "--split-string" | "-a" | "--argv0")
+                    {
+                        out.wrapper_strip_indices.push(f_seg);
+                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(n_seg);
+                        }
                         i += 2;
-                    } else if words[i].starts_with('-') || is_env_assignment(words[i]) {
+                    } else if matches!(tok, "-C" | "--chdir") {
+                        let nxt = cmd_words.get(i + 1).copied();
+                        out.chdir_ops.push((
+                            f_seg,
+                            nxt.map(|(ns, _)| ns),
+                            nxt.map(|(_, d)| d).unwrap_or(""),
+                        ));
+                        i += 2;
+                    } else if let Some(dir) = tok
+                        .strip_prefix("-C")
+                        .filter(|r| !r.is_empty())
+                        .or_else(|| tok.strip_prefix("--chdir="))
+                    {
+                        out.chdir_ops.push((f_seg, None, dir));
+                        i += 1;
+                    } else if is_env_assignment(tok) {
+                        if let Some((k, v)) = split_shell_assignment(tok) {
+                            out.assign_indices.push((f_seg, k, v));
+                        }
+                        i += 1;
+                    } else if tok.starts_with('-') {
+                        out.wrapper_strip_indices.push(f_seg);
                         i += 1;
                     } else {
                         break;
                     }
                 }
             }
+            "sudo" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
+                    let (f_seg, flag) = cmd_words[i];
+                    if flag == "--" {
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        break;
+                    }
+                    if matches!(flag, "-D" | "--chdir") {
+                        let nxt = cmd_words.get(i + 1).copied();
+                        out.chdir_ops.push((
+                            f_seg,
+                            nxt.map(|(ns, _)| ns),
+                            nxt.map(|(_, d)| d).unwrap_or(""),
+                        ));
+                        i += 2;
+                    } else if let Some(dir) = flag
+                        .strip_prefix("-D")
+                        .filter(|r| !r.is_empty())
+                        .or_else(|| flag.strip_prefix("--chdir="))
+                    {
+                        out.chdir_ops.push((f_seg, None, dir));
+                        i += 1;
+                    } else if matches!(
+                        flag,
+                        "-u"
+                            | "--user"
+                            | "-g"
+                            | "--group"
+                            | "-h"
+                            | "--host"
+                            | "-p"
+                            | "--prompt"
+                            | "-r"
+                            | "--role"
+                            | "-t"
+                            | "--type"
+                            | "-U"
+                            | "--other-user"
+                            | "-C"
+                            | "--close-from"
+                            | "-R"
+                            | "--chroot"
+                            | "-T"
+                            | "--command-timeout"
+                    ) {
+                        out.wrapper_strip_indices.push(f_seg);
+                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(n_seg);
+                        }
+                        i += 2;
+                    } else {
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                    }
+                }
+            }
+            "timeout" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
+                    let (f_seg, flag) = cmd_words[i];
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(flag, "-s" | "--signal" | "-k" | "--kill-after") {
+                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(n_seg);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                // Consume mandatory DURATION operand before COMMAND.
+                if let Some(&(dur_seg, _)) = cmd_words.get(i) {
+                    out.wrapper_strip_indices.push(dur_seg);
+                    i += 1;
+                }
+            }
+            "nice" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
+                    let (f_seg, flag) = cmd_words[i];
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(flag, "-n" | "--adjustment") {
+                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(n_seg);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            "stdbuf" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
+                    let (f_seg, flag) = cmd_words[i];
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(flag, "-i" | "--input" | "-o" | "--output" | "-e" | "--error") {
+                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(n_seg);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            "ionice" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
+                    let (f_seg, flag) = cmd_words[i];
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(flag, "-c" | "--class" | "-n" | "--classdata" | "-p" | "--pid") {
+                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(n_seg);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            "xargs" => {
+                out.uses_xargs = true;
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
+                    let (f_seg, flag) = cmd_words[i];
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(
+                        flag,
+                        "-I"
+                            | "-L"
+                            | "-n"
+                            | "-P"
+                            | "-s"
+                            | "-d"
+                            | "--delimiter"
+                            | "-a"
+                            | "--arg-file"
+                            | "-E"
+                            | "-e"
+                            | "--max-args"
+                            | "--max-procs"
+                            | "--max-lines"
+                            | "--replace"
+                    ) {
+                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(n_seg);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
             _ => break,
         }
     }
-    i
+    out.cmd_start = i.min(cmd_words.len());
+    out
 }
 
-fn segment_is_publish(words: &[&str]) -> bool {
+fn find_cmd_start(words: &[&str]) -> usize {
+    let pairs: Vec<(usize, &str)> = words.iter().copied().enumerate().collect();
+    scan_cmd_prefix(&pairs).cmd_start
+}
+
+/// Extract the inline command string when a segment invokes `eval <args...>` or
+/// `sh`/`bash`/`dash`/`zsh` `-c <script>` so nested publish invocations cannot
+/// hide inside a subshell wrapper.
+fn extract_nested_shell_script(words: &[&str], cmd_start: usize) -> Option<String> {
+    let prog = command_basename(words.get(cmd_start)?);
+    if prog == "eval" {
+        let rest = &words[cmd_start + 1..];
+        let rest = rest.strip_prefix(&["--"]).unwrap_or(rest);
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(rest.join(" "));
+    }
+    if matches!(prog, "sh" | "bash" | "dash" | "zsh") {
+        let mut j = cmd_start + 1;
+        while j < words.len() {
+            let w = words[j];
+            if w == "--" {
+                break;
+            }
+            if matches!(w, "-o" | "+o" | "--rcfile" | "--init-file") {
+                j += 2;
+                continue;
+            }
+            if w == "-c" {
+                return words.get(j + 1).map(|s| (*s).to_string());
+            }
+            if w.starts_with('-') && !w.starts_with("--") && w.len() > 1 {
+                let bytes = w.as_bytes();
+                let mut k = 1usize;
+                while k < bytes.len() {
+                    if bytes[k] == b'o' {
+                        if k + 1 == bytes.len() {
+                            j += 1;
+                        }
+                        break;
+                    }
+                    if bytes[k] == b'c' {
+                        if k + 1 < bytes.len() {
+                            return Some(w[k + 1..].to_string());
+                        }
+                        return words.get(j + 1).map(|s| (*s).to_string());
+                    }
+                    k += 1;
+                }
+                j += 1;
+                continue;
+            }
+            if w.starts_with('+') || w.starts_with("--") {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn segment_is_publish_depth(words: &[&str], depth: usize) -> bool {
     let i = find_cmd_start(words);
     let Some(&prog) = words.get(i) else {
         return false;
@@ -891,12 +1483,16 @@ fn segment_is_publish(words: &[&str]) -> bool {
                 .get(j)
                 .is_some_and(|sub| GIT_PUBLISH.contains(sub))
         }
+        _ if depth < 4 => extract_nested_shell_script(words, i)
+            .is_some_and(|inner| command_has_publish_depth(&inner, depth + 1)),
         _ => false,
     }
 }
 
-#[cfg(test)]
-fn is_publish_command(cmd: &str) -> bool {
+fn command_has_publish_depth(cmd: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
     let parsed = parse_shell(cmd);
     let mut cur_seg: Vec<ShellTok> = Vec::new();
     for tok in parsed.toks {
@@ -904,7 +1500,7 @@ fn is_publish_command(cmd: &str) -> bool {
             if is_separator_op(op) {
                 let cmd_words = segment_command_words(&cur_seg);
                 let words: Vec<&str> = cmd_words.iter().map(|&(_, w)| w).collect();
-                if segment_is_publish(&words) {
+                if segment_is_publish_depth(&words, depth) {
                     return true;
                 }
                 cur_seg.clear();
@@ -915,7 +1511,12 @@ fn is_publish_command(cmd: &str) -> bool {
     }
     let cmd_words = segment_command_words(&cur_seg);
     let words: Vec<&str> = cmd_words.iter().map(|&(_, w)| w).collect();
-    segment_is_publish(&words)
+    segment_is_publish_depth(&words, depth)
+}
+
+#[cfg(test)]
+fn is_publish_command(cmd: &str) -> bool {
+    command_has_publish_depth(cmd, 0)
 }
 
 fn expand_path(path: &str, cwd: &Path, home: &Path, cwd_known: bool) -> Result<PathBuf, String> {
@@ -1034,15 +1635,50 @@ fn read_file_checked(
     (Some(text), extra)
 }
 
-fn is_short_git_f_cluster(tok: &str, is_git: bool) -> bool {
+/// Recognize file-reading flags including Git `parse_options()` prefix
+/// abbreviations (`--f`, `--fi`, `--fil`, `--file` across `commit`/`tag`/`notes`,
+/// plus `-t` / `--te`..`--template` on `git commit`).
+fn is_file_flag(flag: &str, is_git: bool, git_subcmd: &str) -> bool {
+    if FILE_FLAGS.contains(&flag) {
+        return true;
+    }
+    if is_git && flag.len() >= 3 && "--file".starts_with(flag) {
+        return true;
+    }
+    if is_git
+        && git_subcmd == "commit"
+        && (flag == "-t" || (flag.len() >= 4 && "--template".starts_with(flag)))
+    {
+        return true;
+    }
+    false
+}
+
+/// Parse combined short Git options ending in or containing `-F` (or `-t` on
+/// `git commit`), returning `Some(None)` when the file path is in the next
+/// token (`-aF msg.txt`) and `Some(Some(rest))` when attached (`-aFmsg.txt`).
+fn split_short_git_file_cluster<'a>(
+    tok: &'a str,
+    is_git: bool,
+    git_subcmd: &str,
+) -> Option<Option<&'a str>> {
     if !is_git || !tok.starts_with('-') || tok.starts_with("--") || tok.len() <= 2 {
-        return false;
+        return None;
     }
     let flags = &tok[1..];
-    flags.ends_with('F')
-        && flags[..flags.len() - 1]
-            .chars()
-            .all(|c| matches!(c, 'a' | 's' | 'v' | 'q' | 'n' | 'e' | 'f' | 'u'))
+    for (byte_idx, ch) in flags.char_indices() {
+        if ch == 'F' || (git_subcmd == "commit" && ch == 't') {
+            let rest = &flags[byte_idx + ch.len_utf8()..];
+            return Some((!rest.is_empty()).then_some(rest));
+        }
+        if !matches!(
+            ch,
+            'a' | 's' | 'v' | 'q' | 'n' | 'e' | 'f' | 'u' | 'i' | 'o'
+        ) {
+            return None;
+        }
+    }
+    None
 }
 
 fn resolve_git_dir_entry(git_dir: &Path) -> Result<PathBuf, ()> {
@@ -1248,14 +1884,33 @@ fn apply_git_work_tree(cmd_cwd: &Path, cmd_cwd_known: bool, wt: &Path) -> (PathB
 ///   here-string / redirected input file and failing closed on stdin (`-`) or
 ///   unquoted command substitutions.
 fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, Vec<String>)> {
+    bash_texts_inner(cmd, base_cwd, home, true, 0)
+}
+
+fn bash_texts_inner(
+    cmd: &str,
+    base_cwd: &Path,
+    home: &Path,
+    initial_cwd_known: bool,
+    depth: usize,
+) -> Option<(Vec<String>, Vec<String>)> {
+    if depth > 4 {
+        return Some((
+            Vec::new(),
+            vec![
+                "publish command nesting depth exceeded static inspection limit (fail closed)"
+                    .to_string(),
+            ],
+        ));
+    }
     let parsed = parse_shell(cmd);
-    let mut segments: Vec<Vec<ShellTok>> = Vec::new();
+    let mut segments: Vec<(Vec<ShellTok>, Option<String>)> = Vec::new();
     let mut cur_seg: Vec<ShellTok> = Vec::new();
     for tok in parsed.toks {
         if let ShellTok::Op(ref op) = tok {
             if is_separator_op(op) {
                 if !cur_seg.is_empty() {
-                    segments.push(std::mem::take(&mut cur_seg));
+                    segments.push((std::mem::take(&mut cur_seg), Some(op.clone())));
                 }
                 continue;
             }
@@ -1263,19 +1918,19 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
         cur_seg.push(tok);
     }
     if !cur_seg.is_empty() {
-        segments.push(cur_seg);
+        segments.push((cur_seg, None));
     }
 
     let seg_cmd_words: Vec<Vec<(usize, &str)>> = segments
         .iter()
-        .map(|seg| segment_command_words(seg))
+        .map(|(seg, _)| segment_command_words(seg))
         .collect();
 
     let seg_is_pub: Vec<bool> = seg_cmd_words
         .iter()
         .map(|cw| {
             let words: Vec<&str> = cw.iter().map(|&(_, w)| w).collect();
-            segment_is_publish(&words)
+            segment_is_publish_depth(&words, depth)
         })
         .collect();
 
@@ -1284,6 +1939,7 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
     }
 
     let mut texts: Vec<String> = Vec::new();
+    let mut assigned_vals: Vec<String> = Vec::new();
     let mut hits: Vec<String> = Vec::new();
     let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
 
@@ -1295,17 +1951,30 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
     }
 
     let mut shell_cwd = base_cwd.to_path_buf();
-    let mut shell_cwd_known = true;
+    let mut shell_cwd_known = initial_cwd_known;
+    let mut in_array_assign = false;
 
-    for (seg_idx, seg) in segments.iter().enumerate() {
+    for (seg_idx, (seg, trailing_op)) in segments.iter().enumerate() {
         let cmd_words = &seg_cmd_words[seg_idx];
         let words_only: Vec<&str> = cmd_words.iter().map(|&(_, w)| w).collect();
-        let cmd_start = find_cmd_start(&words_only);
+        let prefix = scan_cmd_prefix(cmd_words);
+        let cmd_start = prefix.cmd_start;
         let prog = words_only
             .get(cmd_start)
             .copied()
             .map(command_basename)
             .unwrap_or("");
+
+        if in_array_assign {
+            for &(_, w) in cmd_words {
+                texts.push(w.to_string());
+                assigned_vals.push(w.to_string());
+            }
+            if trailing_op.as_deref() == Some(")") {
+                in_array_assign = false;
+            }
+            continue;
+        }
 
         // Track `cd` / `pushd` / `popd` working-directory updates for subsequent segments.
         if prog == "popd" {
@@ -1347,27 +2016,161 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
         }
 
         if !seg_is_pub[seg_idx] {
-            // Capture inline variable assignments (excluding standard local env
-            // path variables) so `SECRET=... && gh pr comment -b "$SECRET"` is
-            // still scanned without false-blocking local directory commands.
+            // Capture inline variable assignments (`K=V`, `K+=V`), declaration builtins
+            // (`export`, `declare`, `typeset`, `local`, `readonly`), `for`/`select` lists,
+            // `printf -v`, `read` heredocs/here-strings, and array literals `S=(...)`
+            // (excluding standard local env path variables) so indirect variable bodies
+            // cannot bypass scanning without false-blocking local directory commands.
             for w in &words_only[..cmd_start.min(words_only.len())] {
-                if let Some((k, v)) = w.split_once('=') {
-                    if !matches!(
-                        k,
-                        "PATH"
-                            | "HOME"
-                            | "TMPDIR"
-                            | "PWD"
-                            | "OLDPWD"
-                            | "CARGO_TARGET_DIR"
-                            | "GIT_DIR"
-                            | "GIT_WORK_TREE"
-                    ) {
-                        texts.push(v.to_string());
+                record_var_assignment(w, &mut texts, &mut assigned_vals);
+            }
+            if matches!(prog, "export" | "declare" | "typeset" | "local" | "readonly") {
+                for w in &words_only[cmd_start + 1..] {
+                    record_var_assignment(w, &mut texts, &mut assigned_vals);
+                }
+            } else if matches!(prog, "for" | "select") {
+                if let Some(in_rel) = words_only[cmd_start + 1..].iter().position(|&w| w == "in") {
+                    for &item in &words_only[cmd_start + 1 + in_rel + 1..] {
+                        texts.push(item.to_string());
+                        assigned_vals.push(item.to_string());
                     }
                 }
+            } else if prog == "printf" && words_only[cmd_start + 1..].contains(&"-v") {
+                for &w in &words_only[cmd_start + 1..] {
+                    texts.push(w.to_string());
+                }
+            }
+            if matches!(prog, "read" | "mapfile" | "readarray" | "printf") {
+                let mut si = 0usize;
+                while si < seg.len() {
+                    match &seg[si] {
+                        ShellTok::Heredoc { body, .. } => {
+                            texts.push(body.clone());
+                            assigned_vals.push(body.clone());
+                        }
+                        ShellTok::Op(op) if op == "<<<" => {
+                            if let Some(ShellTok::Word(target)) = seg.get(si + 1) {
+                                texts.push(target.clone());
+                                assigned_vals.push(target.clone());
+                                si += 2;
+                                continue;
+                            }
+                        }
+                        ShellTok::Op(op) if op == "<" => {
+                            if let Some(ShellTok::Word(target)) = seg.get(si + 1) {
+                                files.push((
+                                    target.clone(),
+                                    shell_cwd.clone(),
+                                    shell_cwd_known,
+                                ));
+                                si += 2;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    si += 1;
+                }
+            }
+            if trailing_op.as_deref() == Some("(")
+                && words_only
+                    .last()
+                    .is_some_and(|w| w.ends_with('=') && split_shell_assignment(w).is_some())
+            {
+                in_array_assign = true;
             }
             continue;
+        }
+
+        let mut cmd_cwd = shell_cwd.clone();
+        let mut cmd_cwd_known = shell_cwd_known;
+        let mut stripped_seg_indices = std::collections::BTreeSet::new();
+        let mut git_dir_env: Option<&str> = None;
+        let mut git_wt_env: Option<&str> = None;
+        let mut git_dir_flag: Option<&str> = None;
+        let mut git_wt_flag: Option<&str> = None;
+        let mut git_cfg_wt: Option<&str> = None;
+
+        // Pass 1a: Apply prefix assignments, `env -C/--chdir`, `sudo -D/--chdir`, and `xargs`.
+        for &strip_i in &prefix.wrapper_strip_indices {
+            stripped_seg_indices.insert(strip_i);
+        }
+        for &(seg_i, k, v) in &prefix.assign_indices {
+            match k {
+                "GIT_DIR" => git_dir_env = Some(v),
+                "GIT_WORK_TREE" => git_wt_env = Some(v),
+                _ if is_local_path_env_var(k) => {}
+                _ => {
+                    texts.push(v.to_string());
+                    assigned_vals.push(v.to_string());
+                }
+            }
+            stripped_seg_indices.insert(seg_i);
+        }
+        for &(f_seg, nxt_seg_opt, dir) in &prefix.chdir_ops {
+            stripped_seg_indices.insert(f_seg);
+            if let Some(ns) = nxt_seg_opt {
+                stripped_seg_indices.insert(ns);
+            }
+            if dir.is_empty() && nxt_seg_opt.is_none() {
+                cmd_cwd_known = false;
+            } else {
+                match expand_path(dir, &cmd_cwd, home, cmd_cwd_known) {
+                    Ok(p) => cmd_cwd = p,
+                    Err(_) => cmd_cwd_known = false,
+                }
+            }
+        }
+        if prefix.uses_xargs {
+            hits.push(
+                "publish command via xargs dynamic arguments cannot be inspected (fail closed)"
+                    .to_string(),
+            );
+        }
+
+        // If the publish segment is a nested shell invocation (`eval` or `sh`/`bash` `-c`),
+        // inspect the inner script recursively with the effective wrapper working directory.
+        if !matches!(prog, "gh" | "git") {
+            if let Some(inner_script) = extract_nested_shell_script(&words_only, cmd_start) {
+                if let Some((inner_texts, inner_hits)) =
+                    bash_texts_inner(&inner_script, &cmd_cwd, home, cmd_cwd_known, depth + 1)
+                {
+                    texts.extend(inner_texts);
+                    for h in inner_hits {
+                        if !hits.contains(&h) {
+                            hits.push(h);
+                        }
+                    }
+                }
+                // Also scan any redirections / heredocs attached directly to the outer shell command.
+                let mut si = 0usize;
+                while si < seg.len() {
+                    match &seg[si] {
+                        ShellTok::Heredoc { body, .. } => texts.push(body.clone()),
+                        ShellTok::Op(op) if op == "<" => {
+                            if let Some(ShellTok::Word(target)) = seg.get(si + 1) {
+                                files.push((
+                                    target.clone(),
+                                    shell_cwd.clone(),
+                                    shell_cwd_known,
+                                ));
+                                si += 2;
+                                continue;
+                            }
+                        }
+                        ShellTok::Op(op) if op == "<<<" => {
+                            if let Some(ShellTok::Word(target)) = seg.get(si + 1) {
+                                texts.push(target.clone());
+                                si += 2;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    si += 1;
+                }
+                continue;
+            }
         }
 
         let is_git = prog == "git";
@@ -1381,78 +2184,10 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
         } else {
             ""
         };
-
-        let mut cmd_cwd = shell_cwd.clone();
-        let mut cmd_cwd_known = shell_cwd_known;
-        let mut stripped_seg_indices = std::collections::BTreeSet::new();
-        let mut git_dir_env: Option<&str> = None;
-        let mut git_wt_env: Option<&str> = None;
-        let mut git_dir_flag: Option<&str> = None;
-        let mut git_wt_flag: Option<&str> = None;
-        let mut git_cfg_wt: Option<&str> = None;
-
-        // Pass 1a: Inspect prefix wrappers (`K=V`, `env -C/--chdir`) before `cmd_start`.
-        let prefix_end = cmd_start.min(cmd_words.len());
-        let mut pw = 0usize;
-        let mut in_env_wrapper = false;
-        while pw < prefix_end {
-            let (seg_i, w) = cmd_words[pw];
-            if is_env_assignment(w) {
-                if let Some((k, v)) = w.split_once('=') {
-                    match k {
-                        "GIT_DIR" => git_dir_env = Some(v),
-                        "GIT_WORK_TREE" => git_wt_env = Some(v),
-                        "PATH" | "HOME" | "TMPDIR" | "PWD" | "OLDPWD" | "CARGO_TARGET_DIR" => {}
-                        _ => texts.push(v.to_string()),
-                    }
-                    stripped_seg_indices.insert(seg_i);
-                }
-                pw += 1;
-                continue;
-            }
-            if !in_env_wrapper && command_basename(w) == "env" {
-                in_env_wrapper = true;
-                pw += 1;
-                continue;
-            }
-            if in_env_wrapper {
-                if matches!(w, "-u" | "--unset") {
-                    pw += 2;
-                    continue;
-                }
-                if matches!(w, "-C" | "--chdir") {
-                    stripped_seg_indices.insert(seg_i);
-                    if let Some(&(nxt_seg_i, dir)) = cmd_words.get(pw + 1) {
-                        stripped_seg_indices.insert(nxt_seg_i);
-                        match expand_path(dir, &cmd_cwd, home, cmd_cwd_known) {
-                            Ok(p) => cmd_cwd = p,
-                            Err(_) => cmd_cwd_known = false,
-                        }
-                    } else {
-                        cmd_cwd_known = false;
-                    }
-                    pw += 2;
-                    continue;
-                }
-                if let Some(dir) = w
-                    .strip_prefix("-C")
-                    .filter(|r| !r.is_empty())
-                    .or_else(|| w.strip_prefix("--chdir="))
-                {
-                    stripped_seg_indices.insert(seg_i);
-                    match expand_path(dir, &cmd_cwd, home, cmd_cwd_known) {
-                        Ok(p) => cmd_cwd = p,
-                        Err(_) => cmd_cwd_known = false,
-                    }
-                    pw += 1;
-                    continue;
-                }
-                if !w.starts_with('-') {
-                    in_env_wrapper = false;
-                }
-            }
-            pw += 1;
-        }
+        let cmd_start_seg_idx = cmd_words
+            .get(cmd_start)
+            .map(|&(si, _)| si)
+            .unwrap_or(0);
 
         // Pass 1b: Inspect `git` global options strictly before `git_subcmd_pos`
         // so subcommand flags like `git commit -C <commit>` are never mistaken
@@ -1602,6 +2337,7 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
 
         let mut kept: Vec<String> = Vec::new();
         let mut i = 0usize;
+        let mut past_double_dash = false;
 
         while i < seg.len() {
             if stripped_seg_indices.contains(&i) {
@@ -1657,6 +2393,17 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                 }
                 ShellTok::Word(w) => {
                     let t = w.as_str();
+                    if past_double_dash {
+                        kept.push(t.to_string());
+                        i += 1;
+                        continue;
+                    }
+                    if t == "--" && i > cmd_start_seg_idx {
+                        past_double_dash = true;
+                        kept.push(t.to_string());
+                        i += 1;
+                        continue;
+                    }
                     let nxt_word = match seg.get(i + 1) {
                         Some(ShellTok::Word(nw)) if !stripped_seg_indices.contains(&(i + 1)) => {
                             Some(nw.as_str())
@@ -1664,9 +2411,10 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                         _ => None,
                     };
 
-                    // `--body-file <path>` / `--notes-file <path>` / `--file <path>` / `--input <path>`
-                    // plus `git commit -aF <path>` combined short flags.
-                    if FILE_FLAGS.contains(&t) || is_short_git_f_cluster(t, is_git) {
+                    // `--body-file <path>` / `--notes-file <path>` / `--file <path>` / `--input <path>`,
+                    // Git `parse-options` abbreviations (`--f`, `--fi`, `--fil`), `git commit -t`/`--template`,
+                    // and combined short clusters (`git commit -aF <path>` / `-aF<path>`).
+                    if is_file_flag(t, is_git, git_subcmd) {
                         if let Some(fp) = nxt_word {
                             files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
                             i += 2;
@@ -1676,6 +2424,32 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                                     .to_string(),
                             );
                             i += 1;
+                        }
+                        continue;
+                    }
+                    if let Some(attached_opt) = split_short_git_file_cluster(t, is_git, git_subcmd)
+                    {
+                        match attached_opt {
+                            Some(attached_path) => {
+                                files.push((
+                                    attached_path.to_string(),
+                                    eff_cwd.clone(),
+                                    eff_cwd_known,
+                                ));
+                                i += 1;
+                            }
+                            None => {
+                                if let Some(fp) = nxt_word {
+                                    files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    i += 2;
+                                } else {
+                                    hits.push(
+                                        "publish command body-file flag missing path (fail closed)"
+                                            .to_string(),
+                                    );
+                                    i += 1;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1720,9 +2494,9 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                         continue;
                     }
 
-                    // `--flag=value` spellings
+                    // `--flag=value` spellings (including Git `parse-options` abbreviated `--fil=...`)
                     if let Some((flag, val)) = t.split_once('=') {
-                        if FILE_FLAGS.contains(&flag) {
+                        if is_file_flag(flag, is_git, git_subcmd) {
                             files.push((val.to_string(), eff_cwd.clone(), eff_cwd_known));
                             i += 1;
                             continue;
@@ -1747,7 +2521,14 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
                         }
                     }
 
-                    // Attached `-F<file>`, `-F-`, `-Fkey=@file`, `-fbody=@file`
+                    // Attached `-F<file>`, `-F-`, `-Fkey=@file`, `-fbody=@file`, plus `git commit -t<file>`
+                    if is_git && git_subcmd == "commit" {
+                        if let Some(rest) = t.strip_prefix("-t").filter(|r| !r.is_empty()) {
+                            files.push((rest.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            i += 1;
+                            continue;
+                        }
+                    }
                     if let Some(rest) = t.strip_prefix("-F").filter(|r| !r.is_empty()) {
                         if let Some((k, v)) = rest.split_once('=') {
                             if let Some(fp) = v.strip_prefix('@') {
@@ -1787,6 +2568,18 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
 
         if !kept.is_empty() {
             texts.push(kept.join(" "));
+        }
+    }
+
+    if assigned_vals.len() >= 2 {
+        let mut concat = String::new();
+        for val in &assigned_vals {
+            if concat.len() + val.len() <= 65_536 {
+                concat.push_str(val);
+            }
+        }
+        if !concat.is_empty() {
+            texts.push(concat);
         }
     }
 
@@ -2667,21 +3460,48 @@ mod tests {
 
             // 2. `--git-dir=<repo>/.git` from `outside` WITH `core.worktree = <repo>` in `.git/config`:
             //    Git `chdir`s to `<repo>` (`prefix=NULL`) and reads `repo/msg.txt` (NOT `outside/msg.txt`).
+            let orig_git_cfg = fs::read_to_string(repo.join(".git/config")).unwrap();
             run_git(&repo, &["config", "core.worktree", &repo_s]);
             fs::write(outside.join("msg.txt"), "CLEAN_OUTSIDE_DECOY\n").unwrap();
             fs::write(repo.join("msg.txt"), format!("REPO_SECRET {tok}\n")).unwrap();
 
-            fs::write(repo.join("tracked.txt"), "v2\n").unwrap();
-            run_git(&repo, &["add", "tracked.txt"]);
-            run_git(
-                &outside,
-                &[&format!("--git-dir={git_dir_s}"), "commit", "-F", "msg.txt"],
-            );
-            let actual_2 = run_git(&repo, &["log", "-1", "--format=%s"]);
-            assert!(
-                actual_2.starts_with("REPO_SECRET"),
-                "runtime git with core.worktree must read repo/msg.txt: {actual_2}"
-            );
+            let host_git_preserves_wt = Command::new("git")
+                .args(["config", "--get", "core.worktree"])
+                .current_dir(&repo)
+                .output()
+                .ok()
+                .is_some_and(|o| o.status.success());
+            if host_git_preserves_wt {
+                fs::write(repo.join("tracked.txt"), "v2\n").unwrap();
+                run_git(&repo, &["add", "tracked.txt"]);
+                run_git(
+                    &outside,
+                    &[&format!("--git-dir={git_dir_s}"), "commit", "-F", "msg.txt"],
+                );
+                let actual_2 = run_git(&repo, &["log", "-1", "--format=%s"]);
+                if Command::new("git")
+                    .args(["config", "--get", "core.worktree"])
+                    .current_dir(&repo)
+                    .output()
+                    .ok()
+                    .is_some_and(|o| o.status.success())
+                {
+                    assert!(
+                        actual_2.starts_with("REPO_SECRET"),
+                        "runtime git with core.worktree must read repo/msg.txt: {actual_2}"
+                    );
+                }
+            }
+            // Write `core.worktree` directly into `.git/config` so sandboxed git wrappers
+            // that scrub `core.worktree` during subprocess invocations cannot make the
+            // guard assertions below vacuous or environment-dependent.
+            fs::write(
+                repo.join(".git/config"),
+                format!("{orig_git_cfg}\n[core]\n\tworktree = \"{repo_s}\"\n"),
+            )
+            .unwrap();
+            fs::write(outside.join("msg.txt"), "CLEAN_OUTSIDE_DECOY\n").unwrap();
+            fs::write(repo.join("msg.txt"), format!("REPO_SECRET {tok}\n")).unwrap();
             for cmd_2 in [
                 format!("git --git-dir=\"{git_dir_s}\" commit -F msg.txt"),
                 format!("git --git-dir \"{git_dir_s}\" commit -F msg.txt"),
@@ -2702,10 +3522,7 @@ mod tests {
                 .is_empty(),
                 "clean repo/msg.txt via --git-dir + core.worktree must pass"
             );
-            let _ = Command::new("git")
-                .args(["config", "--unset", "core.worktree"])
-                .current_dir(&repo)
-                .output();
+            fs::write(repo.join(".git/config"), &orig_git_cfg).unwrap();
 
             // 3. `git tag` & `git notes` with `--git-dir` + `--work-tree` from `outside`:
             //    Neither subcommand sets `NEED_WORK_TREE`, so Git reads `outside/msg.txt`!
@@ -2854,6 +3671,162 @@ mod tests {
             );
 
             let _ = fs::remove_dir_all(&td);
+        });
+    }
+
+    #[test]
+    fn inv10_compound_shells_export_declare_wrappers_git_abbrev_and_ansi_c_quoting() {
+        // INV-10 positive & negative controls for Round 2 BLK-1..BLK-4:
+        // - BLK-1: compound command boundaries (`{ ...; }`, `if/then/elif/else`, `while/until/do`, `!`, `function`, `case`)
+        // - BLK-2: `export`/`declare`/`typeset`/`local`/`readonly`/`+=`/array/`for`/`printf -v`/`read` variable flows
+        // - BLK-3: `sudo`, `timeout`, `nice`, `stdbuf`, `setsid`, `ionice`, `xargs`, `bash -c`, `eval` wrappers
+        // - BLK-4: Git `parse-options` prefix abbreviations (`--fil`, `--fi`, `--f`, `--templ`, `-aF<path>`),
+        //          POSIX `\<newline>` folding, and Bash ANSI-C `$'...'` hex/octal/NUL decoding.
+        with_isolated_local_patterns(|| {
+            let root = temp_dir("blk1_4_round2");
+            let sub = root.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let sh_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+            let root_s = sh_path(&root);
+            let sub_s = sh_path(&sub);
+
+            let tok_suffix = "abcdefghijklmnopqrstuvwxyz123456";
+            let tok = ["ghp", tok_suffix].join("_");
+            let leak = root.join("leak.txt");
+            let clean = root.join("clean.txt");
+            fs::write(&leak, format!("leaking {tok}\n")).unwrap();
+            fs::write(&clean, "clean message body\n").unwrap();
+            fs::write(root.join("m.md"), "clean parent decoy\n").unwrap();
+            fs::write(sub.join("m.md"), format!("sub secret {tok}\n")).unwrap();
+            fs::write(sub.join("sub_clean.md"), "clean in sub\n").unwrap();
+
+            let leak_s = sh_path(&leak);
+            let clean_s = sh_path(&clean);
+            let op_pat = root.join("op-pat.txt");
+            fs::write(
+                &op_pat,
+                format!("{}\nsecret-local-marker\n", regex::escape(&root_s)),
+            )
+            .unwrap();
+            let home = Path::new("/nonexistent-home-example");
+            let mk = |cwd: &Path, cmd: String| {
+                serde_json::json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": cmd}
+                })
+            };
+
+            let blocked_cases: Vec<String> = vec![
+                // BLK-1: compound commands & `!`
+                "{ gh pr comment 33 -b secret-local-marker; }".to_string(),
+                "if true; then gh pr comment 33 -b secret-local-marker; fi".to_string(),
+                "if gh pr comment 33 -b secret-local-marker; then true; fi".to_string(),
+                "if false; then true; elif gh pr comment 33 -b secret-local-marker; then true; fi"
+                    .to_string(),
+                "if false; then true; else gh pr comment 33 -b secret-local-marker; fi".to_string(),
+                "while true; do gh pr comment 33 -b secret-local-marker; break; done".to_string(),
+                "until false; do gh pr comment 33 -b secret-local-marker; break; done".to_string(),
+                "! gh pr comment 33 -b secret-local-marker".to_string(),
+                "case x in x) gh pr comment 33 -b secret-local-marker ;; esac".to_string(),
+                "function pub { gh pr comment 33 -b secret-local-marker; }; pub".to_string(),
+                "{ cd sub; gh pr comment 33 -F m.md; }".to_string(),
+                // BLK-2: export / declare / typeset / local / readonly / += / array / for / printf -v / read
+                "export S=secret-local-marker; gh pr comment 33 -b \"$S\"".to_string(),
+                "declare S=secret-local-marker; gh pr comment 33 -b \"$S\"".to_string(),
+                "declare -x S=secret-local-marker; gh pr comment 33 -b \"$S\"".to_string(),
+                "typeset S=secret-local-marker; gh pr comment 33 -b \"$S\"".to_string(),
+                "local S=secret-local-marker; gh pr comment 33 -b \"$S\"".to_string(),
+                "readonly S=secret-local-marker; gh pr comment 33 -b \"$S\"".to_string(),
+                format!(
+                    "S=ghp_{}; S+={}; gh pr comment 33 -b \"$S\"",
+                    &tok_suffix[..10],
+                    &tok_suffix[10..]
+                ),
+                "export A=secret-local-; declare B=marker; gh pr comment 33 -b \"$A$B\"".to_string(),
+                "S=(secret-local-marker); gh pr comment 33 -b \"${S[0]}\"".to_string(),
+                "for S in secret-local-marker; do gh pr comment 33 -b \"$S\"; done".to_string(),
+                "printf -v S '%s' secret-local-marker; gh pr comment 33 -b \"$S\"".to_string(),
+                "read -r S <<< secret-local-marker; gh pr comment 33 -b \"$S\"".to_string(),
+                // BLK-3: sudo / timeout / nice / stdbuf / setsid / ionice / xargs / bash -c / eval
+                "sudo gh pr comment 33 -b secret-local-marker".to_string(),
+                "sudo -u root -E -- gh pr comment 33 -b secret-local-marker".to_string(),
+                format!("sudo -D \"{sub_s}\" git commit -F m.md"),
+                "timeout 5 gh pr comment 33 -b secret-local-marker".to_string(),
+                "timeout -s KILL -k 2s --foreground 5 gh pr comment 33 -b secret-local-marker"
+                    .to_string(),
+                "nice gh pr comment 33 -b secret-local-marker".to_string(),
+                "nice -n 10 gh pr comment 33 -b secret-local-marker".to_string(),
+                "nice -10 gh pr comment 33 -b secret-local-marker".to_string(),
+                "sudo timeout 5 nice -n 5 env FOO=1 gh pr comment 33 -b secret-local-marker"
+                    .to_string(),
+                "stdbuf -oL setsid ionice -c 3 gh pr comment 33 -b secret-local-marker".to_string(),
+                "echo secret-local-marker | xargs gh pr comment 33 -b".to_string(),
+                "bash -lc 'gh pr comment 33 -b secret-local-marker'".to_string(),
+                "eval 'gh pr comment 33 -b secret-local-marker'".to_string(),
+                // BLK-4: Git abbreviated options, attached -aF<path>, \<newline>, and ANSI-C $'...'
+                format!("git commit --fil=\"{leak_s}\""),
+                format!("git commit --fil \"{leak_s}\""),
+                format!("git tag -a v1 --fi=\"{leak_s}\""),
+                format!("git notes append --f=\"{leak_s}\""),
+                format!("git commit -t \"{leak_s}\""),
+                format!("git commit --templ=\"{leak_s}\""),
+                format!("git commit -aF\"{leak_s}\""),
+                "gh pr comment 33 -b $'\\x73\\x65\\x63\\x72\\x65\\x74-local-marker'".to_string(),
+                "gh pr comment 33 -b $'\\061\\071\\062\\056\\061\\066\\070\\056\\061\\056\\063'"
+                    .to_string(),
+                format!("gh pr comment 33 -b ghp_$'\\x00hidden'{tok_suffix}"),
+                "$'\\x67\\x68' pr comment 33 -b secret-local-marker".to_string(),
+                "gh \\\npr comment 33 -b secret-local-marker".to_string(),
+                format!("git commit --fi\\\nle=\"{leak_s}\""),
+            ];
+
+            for cmd in &blocked_cases {
+                assert!(
+                    !guard_hits(&mk(&root, cmd.clone()), home, Some(&op_pat)).is_empty(),
+                    "must block bypass variant: {cmd}"
+                );
+            }
+
+            let allowed_cases: Vec<String> = vec![
+                // Clean counterparts for BLK-1..BLK-4 (including operator-path file stripping & read-only queries)
+                "{ gh pr comment 33 -b 'clean note'; }".to_string(),
+                "if true; then gh pr comment 33 -b 'clean note'; fi".to_string(),
+                "while true; do gh pr comment 33 -b 'clean note'; break; done".to_string(),
+                "! gh pr comment 33 -b 'clean note'".to_string(),
+                format!("{{ gh pr view 33 --json body | grep '{root_s}'; }}"),
+                "export S='clean note'; gh pr comment 33 -b \"$S\"".to_string(),
+                "declare -x S='clean note'; gh pr comment 33 -b \"$S\"".to_string(),
+                "local S='clean'; readonly R='ok'; gh pr comment 33 -b \"$S $R\"".to_string(),
+                "for S in clean1 clean2; do gh pr comment 33 -b \"$S\"; done".to_string(),
+                format!("export TMPDIR=\"{root_s}\"; gh pr comment 33 -F \"{clean_s}\""),
+                "sudo gh pr comment 33 -b 'clean note'".to_string(),
+                format!("sudo -D \"{sub_s}\" git commit -F sub_clean.md"),
+                "timeout 5 gh pr comment 33 -b 'clean note'".to_string(),
+                format!("timeout -s TERM 5 nice -n 10 gh pr comment 33 -F \"{clean_s}\""),
+                format!("sudo timeout 5 gh pr view 33 --json body | grep '{root_s}'"),
+                "bash -c 'cargo test --locked'".to_string(),
+                "echo clean | xargs grep foo".to_string(),
+                format!("git commit --fil=\"{clean_s}\""),
+                format!("git commit --fil \"{clean_s}\""),
+                format!("git tag -a v1 --fi=\"{clean_s}\""),
+                format!("git notes append --f=\"{clean_s}\""),
+                format!("git commit -t \"{clean_s}\""),
+                format!("git commit --templ=\"{clean_s}\""),
+                format!("git commit -aF\"{clean_s}\""),
+                "gh pr comment 33 -b $'clean line 1\\nclean line 2'".to_string(),
+                "gh \\\npr comment 33 -b 'clean continued line'".to_string(),
+            ];
+
+            for cmd in &allowed_cases {
+                let hits = guard_hits(&mk(&root, cmd.clone()), home, Some(&op_pat));
+                assert!(
+                    hits.is_empty(),
+                    "clean counterpart must pass without over-blocking ({cmd}): {hits:?}"
+                );
+            }
+
+            let _ = fs::remove_dir_all(&root);
         });
     }
 }
