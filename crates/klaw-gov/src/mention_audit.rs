@@ -889,16 +889,49 @@ fn signature_body(line: &str) -> (&str, bool) {
 }
 
 /// 서명 판정용으로 한 줄에서 HTML 주석·인라인 코드 스팬·`<pre>`/`<code>` 내용을 뺀 가시 글을 만든다.
-/// 인라인 코드 스팬과 `<pre>`·`<code>` 블록은 줄을 넘어 이어지므로 상태를 줄 사이로 넘긴다.
-#[derive(Default, Clone, Copy)]
+/// 인라인 코드 스팬과 `<pre>`·`<code>` 블록은 줄을 넘어 이어지므로 열린 인용 깊이와 함께 상태를 넘긴다.
+#[derive(Default, Clone)]
 struct SignatureScan {
     in_comment: Option<usize>,
     inline_tick: Option<usize>,
-    pre_depth: usize,
-    code_depth: usize,
+    pre_stack: Vec<usize>,
+    code_stack: Vec<usize>,
 }
 
-fn signature_visible_line(line: &str, depth: usize, st: &mut SignatureScan) -> String {
+impl SignatureScan {
+    fn in_pre_or_code(&self) -> bool {
+        !self.pre_stack.is_empty() || !self.code_stack.is_empty()
+    }
+
+    fn close_paragraph(&mut self) {
+        self.inline_tick = None;
+        if self.pre_stack.is_empty() {
+            self.code_stack.clear();
+        }
+    }
+
+    fn prune_quote_depth(&mut self, eff_depth: usize) {
+        if self.in_comment.is_some_and(|d| d > 0 && eff_depth < d) {
+            self.in_comment = None;
+        }
+        while self
+            .pre_stack
+            .last()
+            .is_some_and(|&d| d > 0 && eff_depth < d)
+        {
+            self.pre_stack.pop();
+        }
+        while self
+            .code_stack
+            .last()
+            .is_some_and(|&d| d > 0 && eff_depth < d)
+        {
+            self.code_stack.pop();
+        }
+    }
+}
+
+fn signature_visible_line(line: &str, eff_depth: usize, st: &mut SignatureScan) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
@@ -912,14 +945,22 @@ fn signature_visible_line(line: &str, depth: usize, st: &mut SignatureScan) -> S
             }
             break;
         }
-        if st.pre_depth > 0 || st.code_depth > 0 {
+        if st.in_pre_or_code() {
             if bytes[i] == b'<' {
                 if let Some((end, kind)) = classify_html_tag(line, i) {
                     match kind {
-                        HtmlTagKind::OpenPre => st.pre_depth += 1,
-                        HtmlTagKind::ClosePre => st.pre_depth = st.pre_depth.saturating_sub(1),
-                        HtmlTagKind::OpenCode => st.code_depth += 1,
-                        HtmlTagKind::CloseCode => st.code_depth = st.code_depth.saturating_sub(1),
+                        HtmlTagKind::OpenPre => st.pre_stack.push(eff_depth),
+                        HtmlTagKind::ClosePre => {
+                            if st.pre_stack.last().is_some_and(|&d| d == eff_depth) {
+                                st.pre_stack.pop();
+                            }
+                        }
+                        HtmlTagKind::OpenCode => st.code_stack.push(eff_depth),
+                        HtmlTagKind::CloseCode => {
+                            if st.code_stack.last().is_some_and(|&d| d == eff_depth) {
+                                st.code_stack.pop();
+                            }
+                        }
                         HtmlTagKind::Other => {}
                     }
                     i = end;
@@ -963,7 +1004,7 @@ fn signature_visible_line(line: &str, depth: usize, st: &mut SignatureScan) -> S
             continue;
         }
         if line[i..].starts_with("<!--") {
-            st.in_comment = Some(depth);
+            st.in_comment = Some(eff_depth);
             i += 4;
             out.push(' ');
             continue;
@@ -971,8 +1012,8 @@ fn signature_visible_line(line: &str, depth: usize, st: &mut SignatureScan) -> S
         if bytes[i] == b'<' {
             if let Some((end, kind)) = classify_html_tag(line, i) {
                 match kind {
-                    HtmlTagKind::OpenPre => st.pre_depth += 1,
-                    HtmlTagKind::OpenCode => st.code_depth += 1,
+                    HtmlTagKind::OpenPre => st.pre_stack.push(eff_depth),
+                    HtmlTagKind::OpenCode => st.code_stack.push(eff_depth),
                     HtmlTagKind::ClosePre | HtmlTagKind::CloseCode | HtmlTagKind::Other => {}
                 }
                 i = end;
@@ -1004,108 +1045,153 @@ pub fn is_agent(login: &str, body: &str) -> bool {
     // 서명은 끝자락에 온다. 다만 사람이 서명을 인용하고 자기 글을 이어 쓰는 글은
     // 에이전트 글이 아니므로, 인용된 서명은 그 줄이 마지막 내용 줄일 때만 저자 서명으로 본다.
     let lines: Vec<&str> = body.lines().collect();
-    // 펜스·들여쓴 코드 블록·HTML 주석 안에 적은 서명은 저자 서명이 아니다.
-    // 펜스·주석이 열린 인용 깊이까지 기록한다. 인용 안 펜스·주석은 인용이 끝나면
-    // 함께 끝나고, 본문 펜스는 인용 줄(`> ``` `)로 닫히지 않는다.
+    // 펜스·들여쓴 코드 블록·HTML 주석·`<pre>`/`<code>` 안에 적은 서명은 저자 서명이 아니다.
+    // 열린 인용 깊이까지 기록해 인용 안에서 열린 블록이 인용 밖 본문 서명을 가리지 않게 하고,
+    // 인용 경계(`depth` 전환·lazy 인용 종료)에서는 `strip_non_mentions`와 동일하게 문단 스팬을 닫는다.
     let mut fence: Option<(char, usize, usize)> = None;
     let mut scan = SignatureScan::default();
-    let mut in_indented = false;
+    let mut in_indented: Option<usize> = None;
     let mut prev_blank = true;
+    let mut quote_lazy_depth = 0usize;
+    let mut prev_eff_depth = 0usize;
     let mut hidden: Vec<bool> = vec![false; lines.len()];
+    let mut quoted_lines: Vec<bool> = vec![false; lines.len()];
     for (k, &raw_line) in lines.iter().enumerate() {
         let (depth, probe) = quote_depth(raw_line);
         if probe.trim().is_empty() {
-            scan.inline_tick = None;
-            if scan.pre_depth == 0 {
-                scan.code_depth = 0;
-            }
-            if fence.is_some_and(|(_, _, d)| depth < d) {
+            quote_lazy_depth = 0;
+            in_indented = None;
+            if fence.is_some_and(|(_, _, d)| d > 0 && depth < d) {
                 fence = None;
             }
-            if scan.in_comment.is_some_and(|d| depth < d) {
-                scan.in_comment = None;
-            } else if scan.in_comment.is_some() {
+            scan.prune_quote_depth(depth);
+            scan.close_paragraph();
+            if scan.in_comment.is_some() {
                 hidden[k] = true;
             }
             if fence.is_none() {
                 prev_blank = true;
             }
+            prev_eff_depth = depth;
             continue;
         }
+        let mut fence_just_ended = false;
         if let Some((fch, flen, fdepth)) = fence {
             if fdepth > 0 && depth < fdepth {
                 fence = None;
+                fence_just_ended = true;
+                quote_lazy_depth = 0;
             } else {
                 hidden[k] = true;
+                quoted_lines[k] = depth > 0;
                 if depth == fdepth && is_fence_close(probe, fch, flen) {
                     fence = None;
+                    quote_lazy_depth = 0;
                 }
                 prev_blank = false;
+                prev_eff_depth = depth;
                 continue;
             }
         }
+        let mut content = probe;
         if let Some(cdepth) = scan.in_comment {
             if cdepth > 0 && depth < cdepth {
                 scan.in_comment = None;
-            } else {
-                hidden[k] = true;
-                if let Some(p) = probe.find("-->") {
-                    scan.in_comment = None;
-                    let rest = &probe[p + 3..];
-                    if !rest.trim().is_empty() {
-                        let cleaned = signature_visible_line(rest, depth, &mut scan);
-                        if scan.in_comment.is_none() && !cleaned.trim().is_empty() {
-                            hidden[k] = false;
-                        }
+                if let Some(p) = content.find("-->") {
+                    content = &content[p + 3..];
+                    quote_lazy_depth = 0;
+                    if content.trim().is_empty() {
+                        hidden[k] = true;
+                        in_indented = None;
+                        scan.prune_quote_depth(depth);
+                        scan.close_paragraph();
+                        prev_blank = true;
+                        prev_eff_depth = depth;
+                        continue;
                     }
                 }
-                prev_blank = false;
-                continue;
             }
         }
-        if in_indented {
-            if raw_line.starts_with("    ") || raw_line.starts_with('\t') {
+        let eff_depth = if depth > 0 {
+            depth
+        } else if quote_lazy_depth > 0 && !fence_just_ended && !starts_new_block(content.trim()) {
+            quote_lazy_depth
+        } else {
+            quote_lazy_depth = 0;
+            0
+        };
+        quoted_lines[k] = eff_depth > 0;
+        scan.prune_quote_depth(eff_depth);
+        if eff_depth != prev_eff_depth {
+            in_indented = None;
+            scan.close_paragraph();
+        }
+        if scan.in_comment.is_some() {
+            hidden[k] = true;
+            if let Some(p) = content.find("-->") {
+                scan.in_comment = None;
+                let rest = &content[p + 3..];
+                if !rest.trim().is_empty() {
+                    let cleaned = signature_visible_line(rest, eff_depth, &mut scan);
+                    if scan.in_comment.is_none() && !cleaned.trim().is_empty() {
+                        hidden[k] = false;
+                    }
+                }
+            }
+            if eff_depth > 0 {
+                quote_lazy_depth = eff_depth;
+            }
+            prev_blank = false;
+            prev_eff_depth = eff_depth;
+            continue;
+        }
+        if in_indented == Some(eff_depth) {
+            if content.starts_with("    ") || content.starts_with('\t') {
                 hidden[k] = true;
+                quote_lazy_depth = 0;
                 prev_blank = false;
+                prev_eff_depth = eff_depth;
                 continue;
             }
-            in_indented = false;
+            in_indented = None;
+        } else {
+            in_indented = None;
         }
-        if let Some((ch, len)) = fence_open_delim(probe) {
+        if let Some((ch, len)) = fence_open_delim(content) {
             hidden[k] = true;
-            fence = Some((ch, len, depth));
-            scan.inline_tick = None;
-            scan.pre_depth = 0;
-            scan.code_depth = 0;
+            fence = Some((ch, len, eff_depth));
+            quote_lazy_depth = 0;
+            scan.close_paragraph();
             prev_blank = false;
+            prev_eff_depth = eff_depth;
             continue;
         }
-        if prev_blank && (raw_line.starts_with("    ") || raw_line.starts_with('\t')) {
+        if prev_blank && (content.starts_with("    ") || content.starts_with('\t')) {
             hidden[k] = true;
-            in_indented = true;
-            scan.inline_tick = None;
-            if scan.pre_depth == 0 {
-                scan.code_depth = 0;
-            }
+            in_indented = Some(eff_depth);
+            quote_lazy_depth = 0;
+            scan.close_paragraph();
             prev_blank = false;
+            prev_eff_depth = eff_depth;
             continue;
         }
-        if is_atx_heading_line(probe) && scan.pre_depth == 0 {
-            scan.inline_tick = None;
-            scan.code_depth = 0;
+        let atx = is_atx_heading_line(content);
+        if atx {
+            scan.close_paragraph();
         }
-        let cleaned = signature_visible_line(probe, depth, &mut scan);
+        let cleaned = signature_visible_line(content, eff_depth, &mut scan);
         if cleaned.trim().is_empty() {
             hidden[k] = true;
         }
         // ATX 제목은 한 줄 블록이라 인라인 코드 스팬·인라인 `<code>`가 다음 줄로 이어지지 않는다.
-        if is_atx_heading_line(probe) {
-            scan.inline_tick = None;
-            if scan.pre_depth == 0 {
-                scan.code_depth = 0;
-            }
+        if atx {
+            quote_lazy_depth = 0;
+            scan.close_paragraph();
+        } else if eff_depth > 0 {
+            quote_lazy_depth = eff_depth;
         }
         prev_blank = false;
+        prev_eff_depth = eff_depth;
     }
     let tail_start = lines.len().saturating_sub(20);
     let nonblank: Vec<usize> = (tail_start..lines.len())
@@ -1113,7 +1199,8 @@ pub fn is_agent(login: &str, body: &str) -> bool {
         .collect();
     let last = nonblank.last().copied();
     for &k in &nonblank {
-        let (content, quoted) = signature_body(lines[k]);
+        let (content, literal_quoted) = signature_body(lines[k]);
+        let quoted = literal_quoted || quoted_lines[k];
         let content = content.trim_end();
         if !(sig_rx.is_match(content) || generated_rx.is_match(content)) {
             continue;
@@ -1695,11 +1782,7 @@ fn collect(repo: &str, since: i64) -> Result<Collection, String> {
     collect_with_gh(std::ffi::OsStr::new("gh"), repo, since)
 }
 
-fn collect_with_gh(
-    gh_bin: &std::ffi::OsStr,
-    repo: &str,
-    since: i64,
-) -> Result<Collection, String> {
+fn collect_with_gh(gh_bin: &std::ffi::OsStr, repo: &str, since: i64) -> Result<Collection, String> {
     validate_repo(repo)?;
     let mut collected = Collection::default();
     let mut graphql_ok = true;
@@ -1751,10 +1834,7 @@ fn collect_with_gh(
                     }
                 }
             } else {
-                gh_get_all_with_bin(
-                    gh_bin,
-                    &format!("repos/{repo_path}/pulls/{number}/reviews"),
-                )?
+                gh_get_all_with_bin(gh_bin, &format!("repos/{repo_path}/pulls/{number}/reviews"))?
             };
             for review in reviews {
                 if let Some(post) = posts_from_review(&review, since, &thread) {
@@ -2802,7 +2882,10 @@ mod tests_canonical_gov {
             1
         );
         assert_eq!(
-            run(&["--text".into(), "<code> x\n> quoted\n- @alice @alice".into()]),
+            run(&[
+                "--text".into(),
+                "<code> x\n> quoted\n- @alice @alice".into()
+            ]),
             1
         );
         assert_eq!(
@@ -2838,5 +2921,70 @@ mod tests_canonical_gov {
             "someone",
             "<pre><code>\n\n_Generated by Gemini_\n</code></pre>"
         ));
+    }
+
+    #[test]
+    fn inv10_blockquote_boundary_aligns_signature_scan_with_mention_extraction() {
+        // Negative controls: unclosed `<code>`, backticks, or quote-scoped `<pre>`/`<code>`
+        // across blockquote transitions must not hide trailing agent signatures from `audit_posts`.
+        for body in [
+            "<code> x\n> quoted\n- @target\n_Generated by Agent_",
+            "` x\n> quoted\n- `@ignored` @target\n_Generated by Agent_",
+            "> <pre>\n> inside quoted pre\n- @target\n_Generated by Agent_",
+            "> quoted\ntext <code> x\n- @target\n_Generated by Agent_",
+            "<code> x\n```rust\nlet a = 1;\n```\n- @target\n_Generated by Agent_",
+        ] {
+            assert_eq!(extract_mentions(body), vec!["target"], "body={body:?}");
+            assert!(is_agent("someone", body), "expected agent on body={body:?}");
+            let res = audit_posts(&[Post {
+                thread: "PR #34".into(),
+                author: "someone".into(),
+                body: body.into(),
+                kind: "comment".into(),
+                url: "u".into(),
+                agent_ctx: None,
+            }]);
+            assert_eq!(res["rows"][0]["agent"], 1, "body={body:?} res={res}");
+            assert_eq!(res["rows"][0]["human"], 0, "body={body:?} res={res}");
+            assert_eq!(
+                res["violations"].as_array().unwrap().len(),
+                1,
+                "expected single-mention agent violation on body={body:?}: {res}"
+            );
+        }
+
+        // Positive controls:
+        // 1) Human lazy-quoting an agent signature before adding their own single-mention reply remains human.
+        let human_lazy_quote =
+            "> 이전 에이전트 코멘트:\n_Generated by Agent_\n\n동의하지 않습니다 @target";
+        assert!(!is_agent("humanuser", human_lazy_quote));
+        let human_res = audit_posts(&[Post {
+            thread: "PR #34".into(),
+            author: "humanuser".into(),
+            body: human_lazy_quote.into(),
+            kind: "comment".into(),
+            url: "u".into(),
+            agent_ctx: None,
+        }]);
+        assert_eq!(human_res["rows"][0]["human"], 1, "{human_res}");
+        assert!(
+            human_res["violations"].as_array().unwrap().is_empty(),
+            "{human_res}"
+        );
+
+        // 2) Enclosing `<pre>` (including across `>` lines or inner fences) and same-quote `<pre>`/`<code>`
+        // continue to hide example signatures inside code/pre blocks.
+        for non_agent in [
+            "<pre>\n> _Generated by Agent_\n\n_Generated by Agent_\n</pre>",
+            "<pre>\n```\n```\n_Generated by Agent_\n</pre>",
+            "> <pre>\n>\n> _Generated by Agent_\n> </pre>",
+            "> <code>\n> _Generated by Agent_\n> </code>",
+            ">\n>     _Generated by Agent_",
+        ] {
+            assert!(
+                !is_agent("someone", non_agent),
+                "expected non-agent inside pre/code on {non_agent:?}"
+            );
+        }
     }
 }
