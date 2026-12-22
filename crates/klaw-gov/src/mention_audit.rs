@@ -216,6 +216,9 @@ pub fn strip_non_mentions(body: &str) -> String {
             fence = Some((ch, len, depth));
             inline_tick = None;
             blank_before = false;
+            if !kept.last().is_some_and(String::is_empty) {
+                kept.push(String::new());
+            }
             continue;
         }
         let cleaned =
@@ -233,6 +236,9 @@ pub fn strip_non_mentions(body: &str) -> String {
             quote_lazy = true;
             blank_before = false;
             inline_tick = None;
+            if !kept.last().is_some_and(String::is_empty) {
+                kept.push(String::new());
+            }
             continue;
         }
         if quote_lazy && !fence_just_ended && !starts_new_block(trimmed) {
@@ -245,6 +251,9 @@ pub fn strip_non_mentions(body: &str) -> String {
                 code_block = true;
                 blank_before = false;
                 inline_tick = None;
+                if !kept.last().is_some_and(String::is_empty) {
+                    kept.push(String::new());
+                }
                 continue;
             }
             // 빈 줄 없이 문단에 이어지는 들여쓰기는 연속 줄이다.
@@ -560,8 +569,28 @@ fn classify_html_tag(s: &str, start: usize) -> Option<(usize, HtmlTagKind)> {
     Some((end, kind))
 }
 
+fn is_atx_heading_line(line: &str) -> bool {
+    let lead = line.bytes().take_while(|b| *b == b' ').count();
+    if lead > 3 {
+        return false;
+    }
+    let rest = &line[lead..];
+    let hashes = rest.bytes().take_while(|b| *b == b'#').count();
+    (1..=6).contains(&hashes)
+        && (hashes == rest.len() || matches!(rest.as_bytes()[hashes], b' ' | b'\t'))
+}
+
 fn paragraph_end_offset(s: &str, from: usize) -> usize {
     let bytes = s.as_bytes();
+    if from >= bytes.len() {
+        return bytes.len();
+    }
+    if let Some(first_rel) = s[from..].find('\n') {
+        let first_nl = from + first_rel;
+        if is_atx_heading_line(&s[from..first_nl]) {
+            return first_nl;
+        }
+    }
     let mut i = from;
     while let Some(nl_rel) = s[i..].find('\n') {
         let nl = i + nl_rel;
@@ -570,7 +599,8 @@ fn paragraph_end_offset(s: &str, from: usize) -> usize {
             .find('\n')
             .map(|p| next_start + p)
             .unwrap_or(bytes.len());
-        if s[next_start..next_end].trim().is_empty() {
+        let next_line = &s[next_start..next_end];
+        if next_line.trim().is_empty() || is_atx_heading_line(next_line) {
             return nl;
         }
         i = next_start;
@@ -580,6 +610,7 @@ fn paragraph_end_offset(s: &str, from: usize) -> usize {
 
 /// 인라인 코드 스팬, `<code>`·`<pre>` 블록, 일반 HTML 태그를 CommonMark 순서(왼쪽→오른쪽)로 한 번에 지운다.
 /// `` `<code>` @alice `</code>` `` 와 `<pre><code>x</code> @alice</pre>` 가 서로를 깨뜨리지 않는다.
+/// 닫히지 않은 인라인 `<code>`(`<pre>` 밖)는 인라인 백틱 코드 스팬과 같이 문단 경계에서 닫힌다.
 fn strip_inline_and_html(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -593,8 +624,12 @@ fn strip_inline_and_html(s: &str) -> String {
             para_end = paragraph_end_offset(s, i);
         }
         if bytes[i] == b'\n' {
+            let at_para_end = i == para_end;
             out.push('\n');
             i += 1;
+            if at_para_end && pre_depth == 0 {
+                code_depth = 0;
+            }
             if i > para_end {
                 para_end = paragraph_end_offset(s, i);
             }
@@ -981,6 +1016,9 @@ pub fn is_agent(login: &str, body: &str) -> bool {
         let (depth, probe) = quote_depth(raw_line);
         if probe.trim().is_empty() {
             scan.inline_tick = None;
+            if scan.pre_depth == 0 {
+                scan.code_depth = 0;
+            }
             if fence.is_some_and(|(_, _, d)| depth < d) {
                 fence = None;
             }
@@ -1046,17 +1084,26 @@ pub fn is_agent(login: &str, body: &str) -> bool {
             hidden[k] = true;
             in_indented = true;
             scan.inline_tick = None;
+            if scan.pre_depth == 0 {
+                scan.code_depth = 0;
+            }
             prev_blank = false;
             continue;
+        }
+        if is_atx_heading_line(probe) && scan.pre_depth == 0 {
+            scan.inline_tick = None;
+            scan.code_depth = 0;
         }
         let cleaned = signature_visible_line(probe, depth, &mut scan);
         if cleaned.trim().is_empty() {
             hidden[k] = true;
         }
-        // ATX 제목은 한 줄 블록이라 인라인 코드 스팬이 다음 줄로 이어지지 않는다.
-        let trimmed = probe.trim_start();
-        if trimmed.starts_with('#') {
+        // ATX 제목은 한 줄 블록이라 인라인 코드 스팬·인라인 `<code>`가 다음 줄로 이어지지 않는다.
+        if is_atx_heading_line(probe) {
             scan.inline_tick = None;
+            if scan.pre_depth == 0 {
+                scan.code_depth = 0;
+            }
         }
         prev_blank = false;
     }
@@ -1183,29 +1230,31 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     (year, m, d)
 }
 
-fn parse_fixed_digits(s: &str) -> Option<u32> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+fn parse_fixed_digits_bytes(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    s.parse::<u32>().ok()
+    let mut acc = 0u32;
+    for &b in bytes {
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
 }
 
 fn parse_ymd_prefix(s: &str) -> Option<(i32, u32, u32, &str)> {
-    if s.len() < 10 {
-        return None;
-    }
     let bytes = s.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' {
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
-    let year = parse_fixed_digits(&s[0..4])? as i32;
-    let month = parse_fixed_digits(&s[5..7])?;
-    let day = parse_fixed_digits(&s[8..10])?;
+    let year = parse_fixed_digits_bytes(bytes.get(0..4)?)? as i32;
+    let month = parse_fixed_digits_bytes(bytes.get(5..7)?)?;
+    let day = parse_fixed_digits_bytes(bytes.get(8..10)?)?;
     let max_day = days_in_month(year, month)?;
     if day == 0 || day > max_day {
         return None;
     }
-    Some((year, month, day, &s[10..]))
+    // `bytes[0..10]`이 모두 ASCII 숫자·`-`로 검증되었으므로 바이트 인덱스 10은 항상 UTF-8 문자 경계다.
+    Some((year, month, day, s.get(10..)?))
 }
 
 /// `--since` 값과 API 시각을 같은 척도(UTC epoch 초)로 읽는다. 문자열 비교는 시간대가
@@ -1226,42 +1275,51 @@ pub fn parse_ts(text: &str) -> Result<i64, String> {
         return Ok(days_from_civil(year, month, day) * 86_400);
     }
     let rest_bytes = rest.as_bytes();
-    if !matches!(rest_bytes[0], b'T' | b't' | b' ') || rest.len() < 9 {
+    if rest_bytes.len() < 9 || !matches!(rest_bytes[0], b'T' | b't' | b' ') {
         return Err(err());
     }
-    let time_part = &rest[1..];
-    let tb = time_part.as_bytes();
+    let tb = &rest_bytes[1..];
     if tb.len() < 8 || tb[2] != b':' || tb[5] != b':' {
         return Err(err());
     }
-    let hour = parse_fixed_digits(&time_part[0..2]).ok_or_else(err)?;
-    let minute = parse_fixed_digits(&time_part[3..5]).ok_or_else(err)?;
-    let second = parse_fixed_digits(&time_part[6..8]).ok_or_else(err)?;
+    let hour = tb
+        .get(0..2)
+        .and_then(parse_fixed_digits_bytes)
+        .ok_or_else(err)?;
+    let minute = tb
+        .get(3..5)
+        .and_then(parse_fixed_digits_bytes)
+        .ok_or_else(err)?;
+    let second = tb
+        .get(6..8)
+        .and_then(parse_fixed_digits_bytes)
+        .ok_or_else(err)?;
     if hour > 23 || minute > 59 || second > 60 {
         return Err(err());
     }
     let sec_norm = second.min(59);
-    let mut after_sec = &time_part[8..];
+    // `rest_bytes[0..9]`가 모두 ASCII 구분자·숫자로 검증되었으므로 바이트 인덱스 9는 항상 UTF-8 문자 경계다.
+    let mut after_sec = rest.get(9..).ok_or_else(err)?;
     if let Some(frac_rest) = after_sec.strip_prefix('.') {
-        let digits_len = frac_rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let digits_len = frac_rest.bytes().take_while(u8::is_ascii_digit).count();
         if digits_len == 0 {
             return Err(err());
         }
-        after_sec = &frac_rest[digits_len..];
+        after_sec = frac_rest.get(digits_len..).ok_or_else(err)?;
     }
-    let offset_secs: i64 = if after_sec == "Z" || after_sec == "z" {
+    let ab = after_sec.as_bytes();
+    let offset_secs: i64 = if ab == b"Z" || ab == b"z" {
         0
-    } else if after_sec.len() == 6
-        && matches!(after_sec.as_bytes()[0], b'+' | b'-')
-        && after_sec.as_bytes()[3] == b':'
-    {
-        let sign = if after_sec.as_bytes()[0] == b'+' {
-            1i64
-        } else {
-            -1i64
-        };
-        let oh = parse_fixed_digits(&after_sec[1..3]).ok_or_else(err)?;
-        let om = parse_fixed_digits(&after_sec[4..6]).ok_or_else(err)?;
+    } else if ab.len() == 6 && matches!(ab[0], b'+' | b'-') && ab[3] == b':' {
+        let sign = if ab[0] == b'+' { 1i64 } else { -1i64 };
+        let oh = ab
+            .get(1..3)
+            .and_then(parse_fixed_digits_bytes)
+            .ok_or_else(err)?;
+        let om = ab
+            .get(4..6)
+            .and_then(parse_fixed_digits_bytes)
+            .ok_or_else(err)?;
         if oh > 23 || om > 59 {
             return Err(err());
         }
@@ -1426,11 +1484,11 @@ fn validate_repo(repo: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `gh api` 응답 본문을 목록으로 읽는다. 목록이 아닌 응답(객체·스칼라)을 한 건으로
-/// 세면 부분 수집이 조용히 성공하므로 오류로 끝낸다.
+/// `gh api` 응답 본문을 목록으로 읽는다. 빈 본문이나 목록이 아닌 응답(객체·스칼라)을
+/// 0건 또는 1건으로 세면 부분 수집·전송 이상이 조용히 성공(INV-03 공허 통과)하므로 오류로 끝낸다.
 pub fn parse_gh_list(body: &str) -> Result<Vec<Value>, String> {
     if body.trim().is_empty() {
-        return Ok(Vec::new());
+        return Err("빈 응답 본문 (최소 `[]` JSON 배열이어야 함)".into());
     }
     let data: Value = serde_json::from_str(body).map_err(|e| format!("JSON 파싱 실패: {e}"))?;
     match data {
@@ -1442,18 +1500,23 @@ pub fn parse_gh_list(body: &str) -> Result<Vec<Value>, String> {
     }
 }
 
-fn gh_get_all(path: &str) -> Result<Vec<Value>, String> {
+fn gh_get_all_with_bin(gh_bin: &std::ffi::OsStr, path: &str) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut page = 1usize;
     loop {
         let sep = if path.contains('?') { '&' } else { '?' };
         let url = format!("{path}{sep}per_page=100&page={page}");
-        let res = Command::new("gh")
+        let res = Command::new(gh_bin)
             .args(["api", "-X", "GET", &url])
             .output()
             .map_err(|e| format!("gh 실행 실패: {e}"))?;
         if !res.status.success() {
-            return Err(String::from_utf8_lossy(&res.stderr).trim().to_string());
+            let msg = String::from_utf8_lossy(&res.stderr).trim().to_string();
+            return Err(if msg.is_empty() {
+                format!("gh api 비정상 종료 ({:?})", res.status.code())
+            } else {
+                msg
+            });
         }
         let body = String::from_utf8_lossy(&res.stdout);
         let items = parse_gh_list(&body)?;
@@ -1560,7 +1623,12 @@ fn parse_graphql_reviews_page(data: &Value) -> Result<(Vec<Value>, bool, Option<
 
 /// PR 리뷰를 GraphQL 로 읽어 수정 시각(`updatedAt`)까지 받는다. REST 리뷰 응답에는
 /// 수정 시각이 없어서, 기간 안에 고친 리뷰 본문이 빠진다.
-fn gh_graphql_reviews(owner: &str, name: &str, number: u64) -> Result<Vec<Value>, String> {
+fn gh_graphql_reviews_with_bin(
+    gh_bin: &std::ffi::OsStr,
+    owner: &str,
+    name: &str,
+    number: u64,
+) -> Result<Vec<Value>, String> {
     const QUERY: &str = "query($owner:String!,$name:String!,$num:Int!,$after:String){\
         repository(owner:$owner,name:$name){pullRequest(number:$num){reviews(first:100,after:$after){\
         pageInfo{hasNextPage endCursor} nodes{author{__typename login} body url submittedAt updatedAt}}}}}";
@@ -1568,7 +1636,7 @@ fn gh_graphql_reviews(owner: &str, name: &str, number: u64) -> Result<Vec<Value>
     let mut cursor: Option<String> = None;
     let mut seen_cursors: std::collections::BTreeSet<String> = Default::default();
     loop {
-        let mut cmd = Command::new("gh");
+        let mut cmd = Command::new(gh_bin);
         cmd.args([
             "api",
             "graphql",
@@ -1624,6 +1692,14 @@ fn advance_cursor(
 }
 
 fn collect(repo: &str, since: i64) -> Result<Collection, String> {
+    collect_with_gh(std::ffi::OsStr::new("gh"), repo, since)
+}
+
+fn collect_with_gh(
+    gh_bin: &std::ffi::OsStr,
+    repo: &str,
+    since: i64,
+) -> Result<Collection, String> {
     validate_repo(repo)?;
     let mut collected = Collection::default();
     let mut graphql_ok = true;
@@ -1633,9 +1709,10 @@ fn collect(repo: &str, since: i64) -> Result<Collection, String> {
         .map(pct_encode)
         .collect::<Vec<_>>()
         .join("/");
-    let items = gh_get_all(&format!(
-        "repos/{repo_path}/issues?state=all&since={since_q}"
-    ))?;
+    let items = gh_get_all_with_bin(
+        gh_bin,
+        &format!("repos/{repo_path}/issues?state=all&since={since_q}"),
+    )?;
     for item in items {
         let Some(number) = issue_number(&item) else {
             collected.warnings.push(format!(
@@ -1649,9 +1726,10 @@ fn collect(repo: &str, since: i64) -> Result<Collection, String> {
         collected
             .posts
             .extend(posts_from_issue(&item, since, &thread));
-        for comment in gh_get_all(&format!(
-            "repos/{repo_path}/issues/{number}/comments?since={since_q}"
-        ))? {
+        for comment in gh_get_all_with_bin(
+            gh_bin,
+            &format!("repos/{repo_path}/issues/{number}/comments?since={since_q}"),
+        )? {
             if let Some(post) = posts_from_comment(&comment, since, &thread, "comment") {
                 collected.posts.push(post);
             }
@@ -1659,27 +1737,34 @@ fn collect(repo: &str, since: i64) -> Result<Collection, String> {
         if is_pr {
             let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
             let reviews = if graphql_ok {
-                match gh_graphql_reviews(owner, name, number) {
+                match gh_graphql_reviews_with_bin(gh_bin, owner, name, number) {
                     Ok(reviews) => reviews,
                     Err(e) => {
                         graphql_ok = false;
                         collected.warnings.push(format!(
                             "리뷰 수정 시각을 GraphQL 로 받지 못해 이 실행은 리뷰 제출 시각만 사용: {e}"
                         ));
-                        gh_get_all(&format!("repos/{repo_path}/pulls/{number}/reviews"))?
+                        gh_get_all_with_bin(
+                            gh_bin,
+                            &format!("repos/{repo_path}/pulls/{number}/reviews"),
+                        )?
                     }
                 }
             } else {
-                gh_get_all(&format!("repos/{repo_path}/pulls/{number}/reviews"))?
+                gh_get_all_with_bin(
+                    gh_bin,
+                    &format!("repos/{repo_path}/pulls/{number}/reviews"),
+                )?
             };
             for review in reviews {
                 if let Some(post) = posts_from_review(&review, since, &thread) {
                     collected.posts.push(post);
                 }
             }
-            for comment in gh_get_all(&format!(
-                "repos/{repo_path}/pulls/{number}/comments?since={since_q}"
-            ))? {
+            for comment in gh_get_all_with_bin(
+                gh_bin,
+                &format!("repos/{repo_path}/pulls/{number}/comments?since={since_q}"),
+            )? {
                 if let Some(post) = posts_from_comment(&comment, since, &thread, "inline") {
                     collected.posts.push(post);
                 }
@@ -1766,21 +1851,39 @@ pub fn run(args: &[String]) -> i32 {
                 }
             },
             "--repo" => match take_value(args, &mut i, "--repo") {
-                Ok(v) => repo = Some(v),
+                Ok(v) => {
+                    if repo.is_some() {
+                        eprintln!("--repo 는 한 번만 지정할 수 있습니다");
+                        return 2;
+                    }
+                    repo = Some(v);
+                }
                 Err(e) => {
                     eprintln!("{e}");
                     return 2;
                 }
             },
             "--since" => match take_value(args, &mut i, "--since") {
-                Ok(v) => since = Some(v),
+                Ok(v) => {
+                    if since.is_some() {
+                        eprintln!("--since 는 한 번만 지정할 수 있습니다");
+                        return 2;
+                    }
+                    since = Some(v);
+                }
                 Err(e) => {
                     eprintln!("{e}");
                     return 2;
                 }
             },
             "--format" => match take_value(args, &mut i, "--format") {
-                Ok(v) => format = Some(v),
+                Ok(v) => {
+                    if format.is_some() {
+                        eprintln!("--format 은 한 번만 지정할 수 있습니다");
+                        return 2;
+                    }
+                    format = Some(v);
+                }
                 Err(e) => {
                     eprintln!("{e}");
                     return 2;
@@ -2235,7 +2338,8 @@ mod tests {
 
     #[test]
     fn gh_response_must_be_a_list() {
-        assert!(parse_gh_list("").unwrap().is_empty());
+        assert!(parse_gh_list("").is_err());
+        assert!(parse_gh_list("   \n\t ").is_err());
         assert!(parse_gh_list("[]").unwrap().is_empty());
         assert_eq!(parse_gh_list("[{\"a\":1}]").unwrap().len(), 1);
         assert!(parse_gh_list("{\"message\":\"Not Found\"}").is_err());
@@ -2588,5 +2692,151 @@ mod tests_canonical_gov {
         assert!(parse_ts("2026-12-10T12:00:00+24:00").is_err());
         assert!(parse_ts("2026-12-10T12:00:00.Z").is_err());
         assert!(parse_ts("2026-04-31").is_err());
+    }
+
+    #[test]
+    fn inv10_multibyte_since_never_panics_and_exits_2() {
+        for bad in [
+            "2026-12-€x",
+            "2026-€-10",
+            "€026-12-10",
+            "2026-12-10€12:00:00Z",
+            "2026-12-10T€:00:00Z",
+            "2026-12-10T12:€:00Z",
+            "2026-12-10T12:00:€Z",
+            "2026-12-10T12:00:00.€Z",
+            "2026-12-10T12:00:00+€:00",
+            "2026-12-10T12:00:00+09:€",
+            "2026-12-10T12:00:00+09:00한글",
+            "한글날짜입력",
+        ] {
+            assert!(parse_ts(bad).is_err(), "expected Err on {bad:?}");
+            assert_eq!(
+                run(&[
+                    "--repo".into(),
+                    "owner/repo".into(),
+                    "--since".into(),
+                    bad.into()
+                ]),
+                2,
+                "expected rc=2 on {bad:?}"
+            );
+        }
+        // Positive control: valid RFC3339 and YYYY-MM-DD timestamps parse deterministically.
+        assert_eq!(parse_ts("2026-12-10").unwrap(), 1_796_860_800);
+        assert_eq!(
+            parse_ts("2026-12-10T09:00:00+09:00").unwrap(),
+            1_796_860_800
+        );
+    }
+
+    #[test]
+    fn inv10_empty_gh_api_stdout_fails_closed_while_empty_json_array_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!(
+            "klaw_gov_ma_fake_gh_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let empty_gh = tmp.join("gh_empty");
+        std::fs::write(&empty_gh, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&empty_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ok_gh = tmp.join("gh_ok");
+        std::fs::write(&ok_gh, "#!/bin/sh\nprintf '[]\\n'\n").unwrap();
+        std::fs::set_permissions(&ok_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let partial_gh = tmp.join("gh_partial");
+        std::fs::write(
+            &partial_gh,
+            "#!/bin/sh\ncase \"$*\" in\n  *\"/comments\"*) exit 0 ;;\n  *) printf '[{\"number\":1,\"title\":\"t\",\"body\":\"hi\",\"user\":{\"login\":\"u\"},\"created_at\":\"2026-12-11T00:00:00Z\",\"updated_at\":\"2026-12-11T00:00:00Z\"}]\\n' ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&partial_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let since = parse_ts("2026-12-01").unwrap();
+        // Negative controls: empty root list OR empty sub-endpoint body must fail closed (Err).
+        assert!(collect_with_gh(empty_gh.as_os_str(), "owner/repo", since).is_err());
+        assert!(collect_with_gh(partial_gh.as_os_str(), "owner/repo", since).is_err());
+        // Positive control: explicit JSON array `[]` succeeds with 0 posts.
+        let collected = collect_with_gh(ok_gh.as_os_str(), "owner/repo", since).unwrap();
+        assert!(collected.posts.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inv10_duplicate_repo_since_format_and_text_flags_are_rejected_with_exit_2() {
+        for dup in [
+            vec!["--repo", "bad", "--repo", "a/b", "--since", "2999-01-01"],
+            vec!["--repo", "a/b", "--repo", "c/d"],
+            vec!["--repo", "a/b", "--since", "bad", "--since", "2999-01-01"],
+            vec!["--repo", "a/b", "--format", "bad", "--format", "json"],
+            vec!["--repo", "a/b", "--format", "json", "--format", "table"],
+            vec!["--text", "hi", "--text", "there"],
+        ] {
+            let args: Vec<String> = dup.into_iter().map(String::from).collect();
+            assert_eq!(run(&args), 2, "expected rc=2 on duplicate flags {args:?}");
+        }
+        // Positive control: single valid --text invocation exits 0.
+        assert_eq!(run(&["--text".into(), "single @alice".into()]), 0);
+    }
+
+    #[test]
+    fn inv10_unclosed_inline_code_tag_closes_at_paragraph_boundary_but_pre_persists() {
+        // Negative controls: unclosed `<code>` must not hide repeated mentions or signatures
+        // after a blank line, ATX heading, blockquote, or fenced block boundary.
+        assert_eq!(
+            run(&["--text".into(), "<code> x\n\n@alice @alice".into()]),
+            1
+        );
+        assert_eq!(
+            run(&["--text".into(), "<code> x\n# 제목\n@alice @alice".into()]),
+            1
+        );
+        assert_eq!(
+            run(&["--text".into(), "# <code> 제목\n@alice @alice".into()]),
+            1
+        );
+        assert_eq!(
+            run(&["--text".into(), "<code> x\n> quoted\n- @alice @alice".into()]),
+            1
+        );
+        assert_eq!(
+            run(&[
+                "--text".into(),
+                "<code> x\n```\nfenced\n```\n@alice @alice".into()
+            ]),
+            1
+        );
+        assert!(is_agent(
+            "someone",
+            "<code> 미종결 예시\n\n_Generated by Gemini_"
+        ));
+        assert!(is_agent(
+            "someone",
+            "# <code> 미종결 제목\n_Generated by Gemini_"
+        ));
+
+        // Positive controls: closed multiline `<code>...</code>` within one paragraph and
+        // `<pre>` blocks spanning blank lines remain excluded.
+        assert_eq!(
+            run(&["--text".into(), "<code>@alice\n@alice</code>".into()]),
+            0
+        );
+        assert_eq!(
+            run(&[
+                "--text".into(),
+                "<pre><code>@alice\n\n@alice</code></pre>".into()
+            ]),
+            0
+        );
+        assert!(!is_agent(
+            "someone",
+            "<pre><code>\n\n_Generated by Gemini_\n</code></pre>"
+        ));
     }
 }
