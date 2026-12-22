@@ -1,5 +1,6 @@
 use regex::Regex;
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,37 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     ]
 });
 
+const FILE_FLAGS: &[&str] = &["--body-file", "--notes-file", "--file", "--input"];
+const FIELD_FLAGS: &[&str] = &["-F", "-f", "--field", "--raw-field"];
+const MAX_FILE_READ: u64 = 2_000_000;
+const GIT_PUBLISH: &[&str] = &["commit", "tag", "notes"];
+const GH_SCOPED_RESOURCES: &[&str] = &[
+    "issue",
+    "pr",
+    "release",
+    "gist",
+    "discussion",
+    "label",
+    "repo",
+];
+const GH_READONLY_ACTIONS: &[&str] = &[
+    "view",
+    "list",
+    "status",
+    "checks",
+    "diff",
+    "checkout",
+    "download",
+    "verify",
+    "verify-asset",
+    "clone",
+    "sync",
+    "gitignore",
+    "license",
+    "credits",
+    "help",
+];
+
 // Local-pattern test isolation, propagated from klaw-lean4 #984: unit tests
 // must not depend on the operator's HOME pattern file or on
 // KLAW_SENSITIVE_PATTERNS, so a broken or strict local file cannot make
@@ -93,24 +125,34 @@ pub(crate) fn with_isolated_local_patterns<R>(f: impl FnOnce() -> R) -> R {
 /// klaw-lean4 sensitive_guard semantics propagated by #984.
 ///
 /// Resolution order: explicit path, then `KLAW_SENSITIVE_PATTERNS`, then
-/// `$HOME/.config/klaw/sensitive-patterns.txt` under the passed `home`.
-/// Absence of the unconfigured default file means "not configured" and is
-/// not an error; a configured file that is missing/unreadable, or a line
-/// that is not a valid regex, is returned as a blocking error so callers
-/// fail closed instead of silently scanning without the local rules.
+/// `$HOME/.config/klaw/sensitive-patterns.txt` under the passed `home` (only
+/// when `home` is an absolute path). Absence of the unconfigured default file
+/// means "not configured" and is not an error; a configured file that is
+/// missing/unreadable, or a line that is not a valid regex, is returned as a
+/// blocking error so callers fail closed instead of silently scanning without
+/// the local rules.
 fn local_patterns(explicit: Option<&Path>, home: &Path) -> (Vec<(String, Regex)>, Vec<String>) {
     #[cfg(test)]
     if explicit.is_none() && IGNORE_ENV_LOCAL_PATTERNS.with(|c| c.get()) {
         return (Vec::new(), Vec::new());
     }
+    let env_val = std::env::var_os("KLAW_SENSITIVE_PATTERNS");
+    local_patterns_from(explicit, env_val.as_deref(), home)
+}
+
+fn local_patterns_from(
+    explicit: Option<&Path>,
+    env_patterns: Option<&OsStr>,
+    home: &Path,
+) -> (Vec<(String, Regex)>, Vec<String>) {
     let (path, configured) = match explicit {
         Some(p) => (p.to_path_buf(), true),
-        None => match std::env::var("KLAW_SENSITIVE_PATTERNS") {
-            Ok(v) if !v.is_empty() => (PathBuf::from(v), true),
-            // Empty/absent HOME must not resolve the default pattern file
-            // relative to the working directory: checkout contents would
-            // then control the gate. Treat as unconfigured.
-            _ if home.as_os_str().is_empty() => return (Vec::new(), Vec::new()),
+        None => match env_patterns {
+            Some(v) if !v.is_empty() => (PathBuf::from(v), true),
+            // Empty, absent, or relative HOME (e.g. `HOME=""` or `HOME="."`)
+            // must never resolve the default pattern file relative to the
+            // working directory: checkout contents would then control the gate.
+            _ if !home.is_absolute() => return (Vec::new(), Vec::new()),
             _ => (home.join(".config/klaw/sensitive-patterns.txt"), false),
         },
     };
@@ -191,6 +233,18 @@ fn scan_text_inner(text: &str, local: &[(String, Regex)]) -> Vec<String> {
 /// at the `scan_text` boundary (klaw-lean4 #984 passed-home fix).
 fn scan_text_with(text: &str, home: &Path, explicit: Option<&Path>) -> Vec<String> {
     let (patterns, mut hits) = local_patterns(explicit, home);
+    hits.extend(scan_text_inner(text, &patterns));
+    hits
+}
+
+#[cfg(test)]
+fn scan_text_with_env(
+    text: &str,
+    home: &Path,
+    env_patterns: Option<&OsStr>,
+    explicit: Option<&Path>,
+) -> Vec<String> {
+    let (patterns, mut hits) = local_patterns_from(explicit, env_patterns, home);
     hits.extend(scan_text_inner(text, &patterns));
     hits
 }
@@ -379,133 +433,973 @@ fn collect_strings(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn is_publish_command(cmd: &str) -> bool {
-    // Publish-scoped Bash gating, mirroring klaw-lean4 sensitive_guard:
-    // ordinary local commands (cargo test, ls, ...) are not gated.
-    static PUBLISH: LazyLock<Regex> = LazyLock::new(|| {
-        // Global options before the subcommand (`git -C <path> commit`,
-        // `git -c k=v commit`, `gh -R <repo> issue ...`) are valid
-        // invocation forms and must not bypass the publish scan.
-        Regex::new(
-            r"\b(?:gh\s+(?:(?:-R|--repo|--hostname)(?:=\S+|\s+\S+)\s+)*(?:issue|pr|release|gist|discussion|label|api|repo)\b|git\s+(?:(?:-C\s*\S+|-c\s*\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--namespace(?:=\S+|\s+\S+)|--exec-path(?:=\S+|\s+\S+)|-p|--paginate|--no-pager|--bare|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks)\s+)*(?:commit|tag|notes)\b)",
-        )
-        .unwrap()
-    });
-    PUBLISH.is_match(cmd)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellTok {
+    Word(String),
+    Op(String),
+    Heredoc { body: String, quoted_delim: bool },
 }
 
-/// Extract body-file paths from a publish command. Returns
-/// (files to inspect, fail_closed) where stdin bodies and command
-/// substitutions cannot be inspected and must fail closed.
-fn bash_body_files(cmd: &str) -> (Vec<String>, bool) {
-    let mut files = Vec::new();
-    let mut fail_closed = false;
-    if cmd.contains("$(") || cmd.contains('`') {
-        fail_closed = true;
+#[derive(Debug)]
+struct ParsedShell {
+    toks: Vec<ShellTok>,
+    unclosed_quote: bool,
+    unquoted_subst: bool,
+}
+
+fn has_unquoted_subst_in_heredoc(body: &str) -> bool {
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '`' => return true,
+            '$' if chars.peek() == Some(&'(') => return true,
+            _ => {}
+        }
     }
-    let toks: Vec<&str> = cmd.split_whitespace().collect();
-    let mut i = 0;
-    while i < toks.len() {
-        let tok = toks[i].trim_matches(|c| c == '\'' || c == '"');
-        let mut value: Option<String> = None;
-        for flag in ["--body-file", "--notes-file", "--file", "--input"] {
-            if tok == flag {
-                value = toks
-                    .get(i + 1)
-                    .map(|v| v.trim_matches(|c| c == '\'' || c == '"').to_string());
-                i += 1;
-                break;
-            }
-            if let Some(v) = tok.strip_prefix(&format!("{flag}=")) {
-                value = Some(v.trim_matches(|c| c == '\'' || c == '"').to_string());
-                break;
+    false
+}
+
+/// Quote-, comment-, operator-, and heredoc-aware POSIX shell tokenizer.
+///
+/// Propagated and hardened from `klaw-lean4` `sensitive_guard` (#719/#984/#994):
+/// - Single-quoted text (`'...'`) never triggers command-substitution checks,
+///   so markdown backticks like `git commit -m 'fix \`klaw-gov\`'` pass cleanly.
+/// - Double-quoted apostrophes (`"don't $(...)"`) and word-initial `#` comments
+///   do not desynchronize quote tracking.
+/// - Unquoted `;`, `&`, `|`, `(`, `)`, `\n`, and redirections (`<`, `>`, `<<`,
+///   `<<-`, `<<<`) are split as `ShellTok::Op` tokens so `--body-file clean.md; echo ok`
+///   and `gh pr comment 33 -F - < leak.md` parse accurately.
+fn parse_shell(cmd: &str) -> ParsedShell {
+    let mut toks = Vec::new();
+    let mut cur = String::new();
+    let mut word_started = false;
+    let mut quote: Option<char> = None;
+    let mut unquoted_subst = false;
+
+    let lines: Vec<&str> = cmd.split('\n').collect();
+    let mut line_idx = 0usize;
+    let mut pending_heredocs: Vec<(String, bool, bool)> = Vec::new();
+
+    while line_idx < lines.len() {
+        let line = lines[line_idx];
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match quote {
+                Some('\'') => {
+                    if c == '\'' {
+                        quote = None;
+                    } else {
+                        cur.push(c);
+                    }
+                }
+                Some('"') => {
+                    if c == '"' {
+                        quote = None;
+                    } else if c == '\\' {
+                        if let Some(n) = chars.next() {
+                            cur.push(n);
+                        }
+                    } else {
+                        if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
+                            unquoted_subst = true;
+                        }
+                        cur.push(c);
+                    }
+                }
+                None => {
+                    if c == '#' && !word_started {
+                        // Unquoted word-initial `#` begins a comment through end of line.
+                        break;
+                    } else if c == '\'' || c == '"' {
+                        word_started = true;
+                        quote = Some(c);
+                    } else if c == '\\' {
+                        word_started = true;
+                        if let Some(n) = chars.next() {
+                            cur.push(n);
+                        }
+                    } else if c.is_whitespace() {
+                        if word_started {
+                            toks.push(ShellTok::Word(std::mem::take(&mut cur)));
+                            word_started = false;
+                        }
+                    } else if matches!(c, ';' | '&' | '|' | '(' | ')') {
+                        if word_started {
+                            toks.push(ShellTok::Word(std::mem::take(&mut cur)));
+                            word_started = false;
+                        }
+                        let mut op = String::from(c);
+                        if matches!(c, '&' | '|') {
+                            while chars.peek() == Some(&c) {
+                                op.push(chars.next().unwrap());
+                            }
+                        }
+                        toks.push(ShellTok::Op(op));
+                    } else if c == '<' || c == '>' {
+                        // Leading numeric fd (e.g. `2>&1`, `0<file`) belongs to the redirection.
+                        if word_started {
+                            if !cur.is_empty() && cur.bytes().all(|b| b.is_ascii_digit()) {
+                                cur.clear();
+                            } else {
+                                toks.push(ShellTok::Word(std::mem::take(&mut cur)));
+                            }
+                            word_started = false;
+                        }
+                        if chars.peek() == Some(&'(') {
+                            // Process substitution `<(...)` / `>(...)` cannot be inspected statically.
+                            chars.next();
+                            unquoted_subst = true;
+                            toks.push(ShellTok::Op(format!("{c}(")));
+                            continue;
+                        }
+                        let mut op = String::from(c);
+                        if c == '<' && chars.peek() == Some(&'<') {
+                            op.push(chars.next().unwrap());
+                            if chars.peek() == Some(&'<') {
+                                op.push(chars.next().unwrap());
+                                toks.push(ShellTok::Op(op));
+                                continue;
+                            }
+                            let strip_tabs = if chars.peek() == Some(&'-') {
+                                op.push(chars.next().unwrap());
+                                true
+                            } else {
+                                false
+                            };
+                            toks.push(ShellTok::Op(op));
+                            // Parse heredoc delimiter word on the same line.
+                            while let Some(&ws) = chars.peek() {
+                                if ws == ' ' || ws == '\t' {
+                                    chars.next();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let mut delim = String::new();
+                            let mut delim_quoted = false;
+                            let mut dq: Option<char> = None;
+                            while let Some(&dc) = chars.peek() {
+                                match dq {
+                                    Some(qch) => {
+                                        chars.next();
+                                        if dc == qch {
+                                            dq = None;
+                                        } else if qch == '"' && dc == '\\' {
+                                            if let Some(esc) = chars.next() {
+                                                delim.push(esc);
+                                            }
+                                        } else {
+                                            delim.push(dc);
+                                        }
+                                    }
+                                    None => {
+                                        if dc.is_whitespace()
+                                            || matches!(dc, ';' | '&' | '|' | '<' | '>' | '(' | ')')
+                                        {
+                                            break;
+                                        }
+                                        chars.next();
+                                        if dc == '\'' || dc == '"' {
+                                            delim_quoted = true;
+                                            dq = Some(dc);
+                                        } else if dc == '\\' {
+                                            delim_quoted = true;
+                                            if let Some(esc) = chars.next() {
+                                                delim.push(esc);
+                                            }
+                                        } else {
+                                            delim.push(dc);
+                                        }
+                                    }
+                                }
+                            }
+                            if dq.is_some() {
+                                unquoted_subst = true;
+                            }
+                            toks.push(ShellTok::Word(delim.clone()));
+                            if !delim.is_empty() {
+                                pending_heredocs.push((delim, delim_quoted, strip_tabs));
+                            }
+                            continue;
+                        }
+                        if (c == '>' && matches!(chars.peek(), Some(&'>') | Some(&'|')))
+                            || chars.peek() == Some(&'&')
+                        {
+                            op.push(chars.next().unwrap());
+                        }
+                        toks.push(ShellTok::Op(op));
+                    } else {
+                        word_started = true;
+                        if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
+                            unquoted_subst = true;
+                        }
+                        cur.push(c);
+                    }
+                }
+                _ => {}
             }
         }
-        // `gh api` field flags: -F/--field reads `@file` values from
-        // disk; -f/--raw-field is the raw-string twin. Both spellings
-        // (separate token, `--field=...`, attached `-F...`) must have
-        // their `@file` bodies inspected.
-        let field_value = |v: &str| -> Option<String> {
-            let v = v.trim_matches(|c| c == '\'' || c == '"');
-            if let Some((_, path)) = v.split_once("=@") {
-                Some(path.to_string())
-            } else if let Some(path) = v.strip_prefix('@') {
-                Some(path.to_string())
+
+        if line_idx + 1 < lines.len() {
+            if quote.is_some() {
+                cur.push('\n');
             } else {
-                None
-            }
-        };
-        if value.is_none() && matches!(tok, "-F" | "-f" | "--field" | "--raw-field") {
-            if let Some(v) = toks.get(i + 1) {
-                value = field_value(v);
-                i += 1;
+                if word_started {
+                    toks.push(ShellTok::Word(std::mem::take(&mut cur)));
+                    word_started = false;
+                }
+                if !pending_heredocs.is_empty() {
+                    let heredocs = std::mem::take(&mut pending_heredocs);
+                    for (delim, delim_quoted, strip_tabs) in heredocs {
+                        let mut body_lines = Vec::new();
+                        let mut closed = false;
+                        while line_idx + 1 < lines.len() {
+                            line_idx += 1;
+                            let hline = lines[line_idx];
+                            let cmp = if strip_tabs {
+                                hline.trim_start_matches('\t')
+                            } else {
+                                hline
+                            };
+                            if cmp == delim {
+                                closed = true;
+                                break;
+                            }
+                            body_lines.push(hline);
+                        }
+                        let body = body_lines.join("\n");
+                        if !closed || (!delim_quoted && has_unquoted_subst_in_heredoc(&body)) {
+                            unquoted_subst = true;
+                        }
+                        toks.push(ShellTok::Heredoc {
+                            body,
+                            quoted_delim: delim_quoted,
+                        });
+                    }
+                }
+                toks.push(ShellTok::Op("\n".to_string()));
             }
         }
-        if value.is_none() {
-            for flag in ["--field=", "--raw-field="] {
-                if let Some(rest) = tok.strip_prefix(flag) {
-                    value = field_value(rest);
+        line_idx += 1;
+    }
+
+    if word_started {
+        toks.push(ShellTok::Word(cur));
+    }
+    if !pending_heredocs.is_empty() {
+        unquoted_subst = true;
+    }
+
+    ParsedShell {
+        toks,
+        unclosed_quote: quote.is_some(),
+        unquoted_subst,
+    }
+}
+
+fn command_basename(tok: &str) -> &str {
+    tok.rsplit('/').next().unwrap_or(tok)
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_separator_op(op: &str) -> bool {
+    matches!(op, ";" | "&" | "&&" | "||" | "|" | "|&" | "\n" | "(" | ")")
+}
+
+/// Skip `gh` persistent global options (`-R`/`--repo`/`-H`/`--hostname` in
+/// separate, `=`, or attached short-flag spellings).
+fn skip_gh_global_opts(words: &[&str], mut j: usize) -> usize {
+    while j < words.len() {
+        let w = words[j];
+        if matches!(w, "-R" | "--repo" | "-H" | "--hostname") {
+            j += 2;
+        } else if w.starts_with("--repo=")
+            || w.starts_with("--hostname=")
+            || (w.starts_with("-R") && w.len() > 2)
+            || (w.starts_with("-H") && w.len() > 2)
+        {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    j
+}
+
+/// Skip `git` global options before the subcommand (`-C <dir>`, `-C<dir>`,
+/// `-c <k=v>`, `-c<k=v>`, `--git-dir`, `--work-tree`, `--namespace`,
+/// `--exec-path`, `--config-env`, and boolean flags).
+fn skip_git_global_opts(words: &[&str], mut j: usize) -> usize {
+    while j < words.len() {
+        let w = words[j];
+        if matches!(
+            w,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+        ) {
+            j += 2;
+        } else if w == "--exec-path" {
+            if words
+                .get(j + 1)
+                .is_some_and(|n| n.starts_with('/') || n.starts_with('.'))
+            {
+                j += 2;
+            } else {
+                j += 1;
+            }
+        } else if (w.starts_with("-C") && w.len() > 2)
+            || (w.starts_with("-c") && w.len() > 2)
+            || w.starts_with("--git-dir=")
+            || w.starts_with("--work-tree=")
+            || w.starts_with("--namespace=")
+            || w.starts_with("--exec-path=")
+            || w.starts_with("--config-env=")
+            || matches!(
+                w,
+                "-p"
+                    | "-P"
+                    | "--paginate"
+                    | "--no-pager"
+                    | "--no-replace-objects"
+                    | "--bare"
+                    | "--literal-pathspecs"
+                    | "--glob-pathspecs"
+                    | "--noglob-pathspecs"
+                    | "--icase-pathspecs"
+                    | "--no-optional-locks"
+                    | "--no-lazy-fetch"
+            )
+        {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    j
+}
+
+fn find_cmd_start(words: &[&str]) -> usize {
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        if is_env_assignment(w) {
+            i += 1;
+            continue;
+        }
+        match command_basename(w) {
+            "command" | "builtin" | "exec" | "nohup" | "time" => {
+                i += 1;
+                while i < words.len() && words[i].starts_with('-') {
+                    i += 1;
                 }
             }
-        }
-        if value.is_none() {
-            for flag in ["-F", "-f"] {
-                if let Some(rest) = tok.strip_prefix(flag) {
-                    if let Some((_, path)) = rest.split_once("=@") {
-                        value = Some(path.to_string());
+            "env" => {
+                i += 1;
+                while i < words.len() {
+                    if words[i] == "-u" || words[i] == "--unset" || words[i] == "-C" {
+                        i += 2;
+                    } else if words[i].starts_with('-') || is_env_assignment(words[i]) {
+                        i += 1;
+                    } else {
+                        break;
                     }
                 }
             }
+            _ => break,
         }
-        if let Some(path) = value {
-            if path == "-" || path.is_empty() {
-                fail_closed = true;
-            } else {
-                files.push(path);
-            }
-        }
-        i += 1;
     }
-    (files, fail_closed)
+    i
 }
 
-/// Guard decision over a decoded hook envelope. Scans only
-/// `tool_name` + `tool_input` decoded strings; Bash is publish-scoped
-/// with body-file inspection (BLK-1/BLK-2).
+fn segment_is_publish(words: &[&str]) -> bool {
+    let i = find_cmd_start(words);
+    let Some(&prog) = words.get(i) else {
+        return false;
+    };
+    match command_basename(prog) {
+        "gh" => {
+            let j = skip_gh_global_opts(words, i + 1);
+            let Some(&sub) = words.get(j) else {
+                return false;
+            };
+            if sub == "api" {
+                return true;
+            }
+            if GH_SCOPED_RESOURCES.contains(&sub) {
+                let k = skip_gh_global_opts(words, j + 1);
+                let Some(&act) = words.get(k) else {
+                    return false;
+                };
+                if matches!(act, "-h" | "--help") || GH_READONLY_ACTIONS.contains(&act) {
+                    return false;
+                }
+                return true;
+            }
+            false
+        }
+        "git" => {
+            let j = skip_git_global_opts(words, i + 1);
+            words
+                .get(j)
+                .is_some_and(|sub| GIT_PUBLISH.contains(sub))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+fn is_publish_command(cmd: &str) -> bool {
+    let parsed = parse_shell(cmd);
+    let mut seg_words: Vec<&str> = Vec::new();
+    for tok in &parsed.toks {
+        match tok {
+            ShellTok::Word(w) => seg_words.push(w.as_str()),
+            ShellTok::Op(op) if is_separator_op(op) => {
+                if segment_is_publish(&seg_words) {
+                    return true;
+                }
+                seg_words.clear();
+            }
+            _ => {}
+        }
+    }
+    segment_is_publish(&seg_words)
+}
+
+fn expand_path(path: &str, cwd: &Path, home: &Path, cwd_known: bool) -> Result<PathBuf, String> {
+    let p = path.trim();
+    if p.is_empty() {
+        return Err("publish command body file path is empty (fail closed)".to_string());
+    }
+    if matches!(p, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
+        return Err("publish command body via stdin cannot be inspected (fail closed)".to_string());
+    }
+    if p.starts_with("<(") || p.starts_with(">(") {
+        return Err(
+            "publish command body via process substitution cannot be inspected (fail closed)"
+                .to_string(),
+        );
+    }
+    if p.contains("$(") || p.contains('`') {
+        return Err(
+            "publish command body path via command substitution cannot be inspected (fail closed)"
+                .to_string(),
+        );
+    }
+    let expanded: PathBuf = if let Some(rest) = p.strip_prefix("~/") {
+        if !home.is_absolute() {
+            return Err(
+                "publish command body path uses ~/ without absolute HOME (fail closed)".to_string(),
+            );
+        }
+        home.join(rest)
+    } else if p == "~" {
+        if !home.is_absolute() {
+            return Err(
+                "publish command body path uses ~ without absolute HOME (fail closed)".to_string(),
+            );
+        }
+        home.to_path_buf()
+    } else if let Some(rest) = p
+        .strip_prefix("${HOME}/")
+        .or_else(|| p.strip_prefix("$HOME/"))
+    {
+        if !home.is_absolute() {
+            return Err(
+                "publish command body path uses $HOME without absolute HOME (fail closed)"
+                    .to_string(),
+            );
+        }
+        home.join(rest)
+    } else if p.starts_with('~') {
+        return Err(
+            "publish command body path uses ~user expansion (fail closed)".to_string(),
+        );
+    } else if p.contains('$') {
+        return Err(
+            "publish command body path contains shell variable (fail closed)".to_string(),
+        );
+    } else {
+        PathBuf::from(p)
+    };
+    if expanded.is_absolute() {
+        Ok(expanded)
+    } else if cwd_known {
+        Ok(cwd.join(expanded))
+    } else {
+        Err("publish command body relative path has unknown working directory (fail closed)".to_string())
+    }
+}
+
+fn read_file_checked(
+    path: &str,
+    cwd: &Path,
+    home: &Path,
+    cwd_known: bool,
+) -> (Option<String>, Option<String>) {
+    let full = match expand_path(path, cwd, home, cwd_known) {
+        Ok(p) => p,
+        Err(e) => return (None, Some(e)),
+    };
+    if full == Path::new("/dev/null") {
+        return (None, None);
+    }
+    let meta = match fs::metadata(&full) {
+        Ok(m) => m,
+        Err(_) => {
+            return (
+                None,
+                Some("publish command body file unreadable (fail closed)".to_string()),
+            )
+        }
+    };
+    if !meta.is_file() {
+        return (
+            None,
+            Some("publish command body path is not a regular file (fail closed)".to_string()),
+        );
+    }
+    let oversized = meta.len() > MAX_FILE_READ;
+    let Ok(f) = fs::File::open(&full) else {
+        return (
+            None,
+            Some("publish command body file unreadable (fail closed)".to_string()),
+        );
+    };
+    let mut buf = Vec::new();
+    if f.take(MAX_FILE_READ).read_to_end(&mut buf).is_err() {
+        return (
+            None,
+            Some("publish command body file unreadable (fail closed)".to_string()),
+        );
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let extra = if oversized {
+        Some("publish command body file exceeds 2MB scan cap (fail closed)".to_string())
+    } else {
+        None
+    };
+    (Some(text), extra)
+}
+
+fn is_short_git_f_cluster(tok: &str, is_git: bool) -> bool {
+    if !is_git || !tok.starts_with('-') || tok.starts_with("--") || tok.len() <= 2 {
+        return false;
+    }
+    let flags = &tok[1..];
+    flags.ends_with('F')
+        && flags[..flags.len() - 1]
+            .chars()
+            .all(|c| matches!(c, 'a' | 's' | 'v' | 'q' | 'n' | 'e'))
+}
+
+/// Inspect a `Bash` command across segments:
+/// - Returns `None` when no segment is a publish command.
+/// - Tracks working-directory changes from `cd`/`pushd` across segments and
+///   per-command `git -C` / `--work-tree` overrides so relative body files
+///   resolve to the exact file the shell will read (BLK-1).
+/// - Strips local filesystem paths passed to `cd`/`pushd`/`git -C`/`--git-dir`/
+///   `--work-tree` and `--body-file`/`-F` flags from the scanned command text
+///   so clean files under operator/server `TMPDIR` paths pass (BLK-3), while
+///   reading and scanning every referenced body file / heredoc / redirected
+///   input file and failing closed on stdin (`-`) or unquoted command
+///   substitutions.
+fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, Vec<String>)> {
+    let parsed = parse_shell(cmd);
+    let mut segments: Vec<Vec<ShellTok>> = Vec::new();
+    let mut cur_seg: Vec<ShellTok> = Vec::new();
+    for tok in parsed.toks {
+        if let ShellTok::Op(ref op) = tok {
+            if is_separator_op(op) {
+                if !cur_seg.is_empty() {
+                    segments.push(std::mem::take(&mut cur_seg));
+                }
+                continue;
+            }
+        }
+        cur_seg.push(tok);
+    }
+    if !cur_seg.is_empty() {
+        segments.push(cur_seg);
+    }
+
+    let seg_is_pub: Vec<bool> = segments
+        .iter()
+        .map(|seg| {
+            let words: Vec<&str> = seg
+                .iter()
+                .filter_map(|t| match t {
+                    ShellTok::Word(w) => Some(w.as_str()),
+                    _ => None,
+                })
+                .collect();
+            segment_is_publish(&words)
+        })
+        .collect();
+
+    if !seg_is_pub.iter().any(|&b| b) {
+        return None;
+    }
+
+    let mut texts: Vec<String> = Vec::new();
+    let mut hits: Vec<String> = Vec::new();
+    let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
+
+    if parsed.unclosed_quote || parsed.unquoted_subst {
+        hits.push(
+            "publish command body via stdin/command substitution cannot be inspected (fail closed)"
+                .to_string(),
+        );
+    }
+
+    let mut shell_cwd = base_cwd.to_path_buf();
+    let mut shell_cwd_known = true;
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        let words_only: Vec<&str> = seg
+            .iter()
+            .filter_map(|t| match t {
+                ShellTok::Word(w) => Some(w.as_str()),
+                _ => None,
+            })
+            .collect();
+        let cmd_start = find_cmd_start(&words_only);
+        let prog = words_only
+            .get(cmd_start)
+            .copied()
+            .map(command_basename)
+            .unwrap_or("");
+
+        // Track `cd` / `pushd` working-directory updates for subsequent segments.
+        if matches!(prog, "cd" | "pushd") {
+            let mut arg_idx = cmd_start + 1;
+            while arg_idx < words_only.len() && words_only[arg_idx].starts_with('-') {
+                if words_only[arg_idx] == "-" || words_only[arg_idx] == "--" {
+                    break;
+                }
+                arg_idx += 1;
+            }
+            if words_only.get(arg_idx) == Some(&"--") {
+                arg_idx += 1;
+            }
+            match words_only.get(arg_idx).copied() {
+                None => {
+                    if prog == "cd" && home.is_absolute() {
+                        shell_cwd = home.to_path_buf();
+                    } else {
+                        shell_cwd_known = false;
+                    }
+                }
+                Some("-") => {
+                    shell_cwd_known = false;
+                }
+                Some(target) => match expand_path(target, &shell_cwd, home, shell_cwd_known) {
+                    Ok(p) => {
+                        shell_cwd = p;
+                    }
+                    Err(_) => {
+                        shell_cwd_known = false;
+                    }
+                },
+            }
+            continue;
+        }
+
+        if !seg_is_pub[seg_idx] {
+            // Capture inline variable assignments (excluding standard local env
+            // path variables) so `SECRET=... && gh pr comment -b "$SECRET"` is
+            // still scanned without false-blocking local directory commands.
+            for w in &words_only[..cmd_start.min(words_only.len())] {
+                if let Some((k, v)) = w.split_once('=') {
+                    if !matches!(
+                        k,
+                        "PATH"
+                            | "HOME"
+                            | "TMPDIR"
+                            | "PWD"
+                            | "OLDPWD"
+                            | "CARGO_TARGET_DIR"
+                            | "GIT_DIR"
+                            | "GIT_WORK_TREE"
+                    ) {
+                        texts.push(v.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+
+        let is_git = prog == "git";
+        let mut eff_cwd = shell_cwd.clone();
+        let mut eff_cwd_known = shell_cwd_known;
+        let mut kept: Vec<String> = Vec::new();
+        let mut i = 0usize;
+
+        while i < seg.len() {
+            match &seg[i] {
+                ShellTok::Heredoc { body, .. } => {
+                    texts.push(body.clone());
+                    i += 1;
+                }
+                ShellTok::Op(op) => {
+                    if op == "<" {
+                        match seg.get(i + 1) {
+                            Some(ShellTok::Word(target)) => {
+                                files.push((
+                                    target.clone(),
+                                    eff_cwd.clone(),
+                                    eff_cwd_known,
+                                ));
+                                i += 2;
+                                continue;
+                            }
+                            _ => {
+                                hits.push(
+                                    "publish command input redirection missing file path (fail closed)"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    } else if matches!(op.as_str(), ">" | ">>" | ">|") {
+                        // Skip local output-redirection log file path.
+                        if matches!(seg.get(i + 1), Some(ShellTok::Word(_))) {
+                            i += 2;
+                            continue;
+                        }
+                    } else if matches!(op.as_str(), "<<" | "<<-") {
+                        // Skip the heredoc delimiter word; body is in ShellTok::Heredoc.
+                        if matches!(seg.get(i + 1), Some(ShellTok::Word(_))) {
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                ShellTok::Word(w) => {
+                    let t = w.as_str();
+                    let nxt_word = match seg.get(i + 1) {
+                        Some(ShellTok::Word(nw)) => Some(nw.as_str()),
+                        _ => None,
+                    };
+
+                    // Strip `git -C` / `--work-tree` / `--git-dir` local paths while updating `eff_cwd`.
+                    if is_git && (t == "-C" || t == "--work-tree") {
+                        if let Some(dir) = nxt_word {
+                            match expand_path(dir, &eff_cwd, home, eff_cwd_known) {
+                                Ok(p) => eff_cwd = p,
+                                Err(_) => eff_cwd_known = false,
+                            }
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    if is_git && t == "--git-dir" && nxt_word.is_some() {
+                        i += 2;
+                        continue;
+                    }
+                    if is_git {
+                        if let Some(dir) = t
+                            .strip_prefix("-C")
+                            .filter(|r| !r.is_empty())
+                            .or_else(|| t.strip_prefix("--work-tree="))
+                        {
+                            match expand_path(dir, &eff_cwd, home, eff_cwd_known) {
+                                Ok(p) => eff_cwd = p,
+                                Err(_) => eff_cwd_known = false,
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        if t.starts_with("--git-dir=") {
+                            i += 1;
+                            continue;
+                        }
+                    }
+
+                    // `--body-file <path>` / `--notes-file <path>` / `--file <path>` / `--input <path>`
+                    // plus `git commit -aF <path>` combined short flags.
+                    if FILE_FLAGS.contains(&t) || is_short_git_f_cluster(t, is_git) {
+                        if let Some(fp) = nxt_word {
+                            files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            i += 2;
+                        } else {
+                            hits.push(
+                                "publish command body-file flag missing path (fail closed)"
+                                    .to_string(),
+                            );
+                            i += 1;
+                        }
+                        continue;
+                    }
+
+                    // `-F` / `-f` / `--field` / `--raw-field`
+                    if FIELD_FLAGS.contains(&t) {
+                        if let Some(nxt) = nxt_word {
+                            if let Some((k, v)) = nxt.split_once('=') {
+                                if let Some(fp) = v.strip_prefix('@') {
+                                    files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    kept.push(k.to_string());
+                                } else {
+                                    kept.push(nxt.to_string());
+                                }
+                            } else if t == "-F" {
+                                // Both `gh pr/issue/release/gist/discussion -F <file|-` and
+                                // `git commit/tag/notes -F <file|-` pass a bare path or `-` without `@`.
+                                let fp = nxt.strip_prefix('@').unwrap_or(nxt);
+                                files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            } else if let Some(fp) = nxt.strip_prefix('@') {
+                                files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            } else {
+                                kept.push(nxt.to_string());
+                            }
+                            i += 2;
+                        } else if t == "-F" {
+                            hits.push(
+                                "publish command -F flag missing path (fail closed)".to_string(),
+                            );
+                            i += 1;
+                        } else {
+                            kept.push(t.to_string());
+                            i += 1;
+                        }
+                        continue;
+                    }
+
+                    // `--flag=value` spellings
+                    if let Some((flag, val)) = t.split_once('=') {
+                        if FILE_FLAGS.contains(&flag) {
+                            files.push((val.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            i += 1;
+                            continue;
+                        }
+                        if FIELD_FLAGS.contains(&flag) {
+                            if let Some((k, v)) = val.split_once('=') {
+                                if let Some(fp) = v.strip_prefix('@') {
+                                    files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    kept.push(k.to_string());
+                                } else {
+                                    kept.push(val.to_string());
+                                }
+                            } else if let Some(fp) = val.strip_prefix('@') {
+                                files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            } else if flag == "-F" {
+                                files.push((val.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            } else {
+                                kept.push(t.to_string());
+                            }
+                            i += 1;
+                            continue;
+                        }
+                    }
+
+                    // Attached `-F<file>`, `-F-`, `-Fkey=@file`, `-fbody=@file`
+                    if let Some(rest) = t.strip_prefix("-F").filter(|r| !r.is_empty()) {
+                        if let Some((k, v)) = rest.split_once('=') {
+                            if let Some(fp) = v.strip_prefix('@') {
+                                files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                kept.push(k.to_string());
+                            } else {
+                                kept.push(rest.to_string());
+                            }
+                        } else {
+                            files.push((
+                                rest.strip_prefix('@').unwrap_or(rest).to_string(),
+                                eff_cwd.clone(),
+                                eff_cwd_known,
+                            ));
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(rest) = t.strip_prefix("-f").filter(|r| !r.is_empty()) {
+                        if let Some((k, v)) = rest.split_once('=') {
+                            if let Some(fp) = v.strip_prefix('@') {
+                                files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                kept.push(k.to_string());
+                                i += 1;
+                                continue;
+                            }
+                        }
+                    }
+
+                    kept.push(t.to_string());
+                    i += 1;
+                }
+            }
+        }
+
+        if !kept.is_empty() {
+            texts.push(kept.join(" "));
+        }
+    }
+
+    for (f, f_cwd, f_cwd_known) in files {
+        let (content, err_hit) = read_file_checked(&f, &f_cwd, home, f_cwd_known);
+        if let Some(text) = content {
+            texts.push(text);
+        }
+        if let Some(reason) = err_hit {
+            if !hits.contains(&reason) {
+                hits.push(reason);
+            }
+        }
+    }
+
+    Some((texts, hits))
+}
+
+fn resolve_envelope_base_cwd(val: &Value) -> PathBuf {
+    let proc_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match val.get("cwd").and_then(Value::as_str) {
+        Some(c) if !c.trim().is_empty() => {
+            let p = Path::new(c);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                proc_cwd.join(p)
+            }
+        }
+        _ => proc_cwd,
+    }
+}
+
+/// Guard decision over a decoded hook envelope. Scans only `Bash` publish
+/// commands (with body-file/stdin/cwd resolution) and GitHub MCP tool inputs
+/// (`tool_name` containing `"github"`, case-insensitively).
 fn guard_hits(val: &Value, home: &Path, explicit: Option<&Path>) -> Vec<String> {
     let tool_name = val.get("tool_name").and_then(Value::as_str).unwrap_or("");
     let tool_input = val.get("tool_input").cloned().unwrap_or(Value::Null);
-    let mut texts = Vec::new();
     if tool_name == "Bash" {
         let cmd = tool_input
             .get("command")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if !is_publish_command(cmd) {
+        let base_cwd = resolve_envelope_base_cwd(val);
+        let Some((texts, mut hits)) = bash_texts(cmd, &base_cwd, home) else {
             return Vec::new();
-        }
-        texts.push(cmd.to_string());
-        let (files, fail_closed) = bash_body_files(cmd);
-        let mut hits = Vec::new();
-        if fail_closed {
-            hits.push(
-                "publish command body via stdin/command substitution cannot be inspected (fail closed)"
-                    .to_string(),
-            );
-        }
-        for f in files {
-            match fs::read_to_string(&f) {
-                Ok(content) => texts.push(content),
-                Err(_) => hits.push(format!(
-                    "publish command body file unreadable (fail closed): {f}"
-                )),
-            }
-        }
+        };
         for t in &texts {
             hits.extend(scan_text_with(t, home, explicit));
         }
         return hits;
     }
+    if !tool_name.to_ascii_lowercase().contains("github") {
+        return Vec::new();
+    }
+    let mut texts = Vec::new();
     collect_strings(&tool_input, &mut texts);
     let mut hits = Vec::new();
     for t in &texts {
@@ -563,21 +1457,11 @@ mod tests {
         dir
     }
 
-    /// Temp dir addressed by a relative path: tests that embed the
-    /// path in a scanned publish command must not depend on TMPDIR
-    /// (an operator TMPDIR under a server data path would itself
-    /// trip the scanner and fail the clean case).
     fn relative_temp_dir(tag: &str) -> PathBuf {
         let dir = PathBuf::from(format!("target/klaw_gov_sg_{tag}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    fn env_patterns_set() -> bool {
-        std::env::var("KLAW_SENSITIVE_PATTERNS")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
     }
 
     #[test]
@@ -600,9 +1484,10 @@ mod tests {
 
     #[test]
     fn local_patterns_block_matching_text_and_pass_clean_text() {
-        // INV-10 pair: a configured local pattern blocks matching text
-        // (case-insensitively, without echoing the matched string) while
-        // clean text still passes; comments/blank lines are ignored.
+        // Non-vacuous INV-10 pair (validNB-2 / M3): calls `scan_text_with_env`
+        // with `env_patterns = None` (and empty `Some("")`) so assertions
+        // execute unconditionally even when `KLAW_SENSITIVE_PATTERNS` is set
+        // in the outer shell environment.
         let home = temp_dir("local_block");
         let cfg = home.join(".config/klaw");
         fs::create_dir_all(&cfg).unwrap();
@@ -612,11 +1497,13 @@ mod tests {
         )
         .unwrap();
 
-        // When KLAW_SENSITIVE_PATTERNS is set it takes precedence over the
-        // passed home's default file, so only assert the home-file
-        // behaviour when it is unset (same guard as klaw-lean4 #984).
-        if !env_patterns_set() {
-            let hits = scan_text_with("deploy to INTERNAL-HOST-EXAMPLE now", &home, None);
+        for env_override in [None, Some(OsStr::new(""))] {
+            let hits = scan_text_with_env(
+                "deploy to INTERNAL-HOST-EXAMPLE now",
+                &home,
+                env_override,
+                None,
+            );
             assert_eq!(hits.len(), 1, "local pattern must block: {hits:?}");
             assert!(
                 hits[0].contains("local-pattern") && hits[0].contains("redacted"),
@@ -627,25 +1514,43 @@ mod tests {
                 "hit must not echo the matched string: {hits:?}"
             );
             assert!(
-                scan_text_with("deploy to the build host now", &home, None).is_empty(),
+                scan_text_with_env("deploy to the build host now", &home, env_override, None)
+                    .is_empty(),
                 "clean text must pass with local patterns configured"
             );
         }
+
+        // Configured KLAW_SENSITIVE_PATTERNS takes precedence over default HOME file.
+        let env_file = home.join("override-patterns.txt");
+        fs::write(&env_file, "override-only-token\n").unwrap();
+        assert!(
+            !scan_text_with_env(
+                "see override-only-token",
+                &home,
+                Some(env_file.as_os_str()),
+                None
+            )
+            .is_empty()
+        );
+        assert!(
+            scan_text_with_env(
+                "deploy to INTERNAL-HOST-EXAMPLE now",
+                &home,
+                Some(env_file.as_os_str()),
+                None
+            )
+            .is_empty()
+        );
 
         let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
     fn scan_uses_passed_home_not_env_and_respects_explicit_patterns() {
-        // klaw-lean4 #984 regression, INV-10 pair: a broken pattern file
-        // under the passed home (or given explicitly) blocks even clean
-        // text, while test isolation ignores the home/env file so unit
-        // tests stay independent of the operator's machine.
         let home = temp_dir("home_iso");
         let cfg = home.join(".config/klaw");
         fs::create_dir_all(&cfg).unwrap();
         let bad_file = cfg.join("sensitive-patterns.txt");
-        // Python re accepts look-behind; Rust regex rejects it.
         fs::write(&bad_file, "(?<![\\w-])example-user@\n").unwrap();
 
         let explicit_hits = scan_text_with("clean text", &home, Some(&bad_file));
@@ -654,13 +1559,11 @@ mod tests {
             "explicit invalid regex must be reported: {explicit_hits:?}"
         );
 
-        if !env_patterns_set() {
-            let passed_home_hits = scan_text_with("clean text", &home, None);
-            assert!(
-                passed_home_hits.iter().any(|h| h.contains("regex error")),
-                "scan must read the pattern file from the passed home: {passed_home_hits:?}"
-            );
-        }
+        let passed_home_hits = scan_text_with_env("clean text", &home, None, None);
+        assert!(
+            passed_home_hits.iter().any(|h| h.contains("regex error")),
+            "scan must read the pattern file from the passed home: {passed_home_hits:?}"
+        );
 
         let isolated_hits =
             with_isolated_local_patterns(|| scan_text_with("clean text", &home, None));
@@ -669,7 +1572,6 @@ mod tests {
             "isolated scan must ignore env/home pattern file: {isolated_hits:?}"
         );
 
-        // Explicit patterns still apply under isolation.
         let good_file = home.join("good-patterns.txt");
         fs::write(&good_file, "internal-host-example\n").unwrap();
         let explicit_block = with_isolated_local_patterns(|| {
@@ -692,8 +1594,6 @@ mod tests {
 
     #[test]
     fn check_patterns_reports_broken_and_missing_configured_files() {
-        // INV-10 pair for --check-patterns: valid and unconfigured-absent
-        // pass; broken and configured-but-missing fail.
         let home = temp_dir("check_patterns");
         let good = home.join("good.txt");
         fs::write(&good, "# comment\ninternal-host-example\n").unwrap();
@@ -706,20 +1606,14 @@ mod tests {
         let missing = home.join("missing.txt");
         assert_eq!(check_patterns_in(Some(&missing), &home), 1);
 
-        if !env_patterns_set() {
-            // No default file under this home: unconfigured, not an error.
-            assert_eq!(check_patterns_in(None, &home), 0);
-        }
+        let (_, unconfigured_errs) = local_patterns_from(None, None, &home);
+        assert!(unconfigured_errs.is_empty());
 
         let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
     fn claude_settings_matcher_covers_mixed_case_github_tools_and_blank_attribution() {
-        // klaw-lean4 #994, INV-10 pair: the PreToolUse matcher must catch
-        // mixed-case GitHub tool names (otherwise the guard never runs)
-        // without catching unrelated tools, and attribution must stay
-        // blank for both commit and pr.
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(|p| p.parent())
@@ -757,8 +1651,6 @@ mod tests {
 
     #[test]
     fn guard_scans_decoded_multiline_and_ignores_envelope_metadata() {
-        // BLK-1/BLK-2 INV-10 pair: multiline/tab bodies block, clean
-        // multiline passes, envelope cwd never blocks local commands.
         with_isolated_local_patterns(|| {
             let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
             let home = Path::new("/nonexistent-home-example");
@@ -769,7 +1661,7 @@ mod tests {
             });
             assert!(!guard_hits(&blocked, home, None).is_empty());
             let tabbed = serde_json::json!({
-                "tool_name": "mcp__github__create_issue",
+                "tool_name": "mcp__GitHub__create_issue",
                 "tool_input": {"body": format!("\t{tok}")}
             });
             assert!(!guard_hits(&tabbed, home, None).is_empty());
@@ -780,6 +1672,14 @@ mod tests {
                 "tool_input": {"command": "cargo test --locked --workspace"}
             });
             assert!(guard_hits(&clean, home, None).is_empty());
+            let non_github_tool = serde_json::json!({
+                "tool_name": "Read",
+                "tool_input": {"file_path": &["", "data", "example", "file.rs"].join("/")}
+            });
+            assert!(
+                guard_hits(&non_github_tool, home, None).is_empty(),
+                "non-GitHub tools must not be blocked on local paths"
+            );
             let clean_body = serde_json::json!({
                 "tool_name": "mcp__github__create_issue",
                 "tool_input": {"body": "header\nclean second line"}
@@ -790,8 +1690,6 @@ mod tests {
 
     #[test]
     fn guard_publish_body_file_inspected_and_stdin_fails_closed() {
-        // BLK-2 INV-10 pair: --body-file contents block, clean file
-        // passes, stdin/substitution bodies fail closed.
         with_isolated_local_patterns(|| {
             let dir = relative_temp_dir("body_file");
             let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
@@ -800,7 +1698,8 @@ mod tests {
             let clean = dir.join("clean.md");
             fs::write(&clean, "intro\nclean\n").unwrap();
             let home = Path::new("/nonexistent-home-example");
-            let mk = |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            let mk =
+                |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
             assert!(!guard_hits(
                 &mk(format!(
                     "gh issue create --title t --body-file {}",
@@ -834,9 +1733,118 @@ mod tests {
     }
 
     #[test]
+    fn guard_short_f_heredoc_redirection_and_cwd_cd_resolution() {
+        // BLK-1 (B1a..1f, B2a..2b) + BLK-3 (B4a..4c) INV-10 pairs.
+        with_isolated_local_patterns(|| {
+            let root = temp_dir("blk1_blk3");
+            let sub = root.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
+
+            let leak = root.join("leak.md");
+            fs::write(&leak, format!("secret {tok}\n")).unwrap();
+            let clean = root.join("clean.md");
+            fs::write(&clean, "completely clean body\n").unwrap();
+
+            // Decoy clean `m.md` in root, leaking `m.md` in `sub`, plus `only_in_scwd.md` in `sub`.
+            fs::write(root.join("m.md"), "clean decoy in parent\n").unwrap();
+            fs::write(sub.join("m.md"), format!("leaking in sub {tok}\n")).unwrap();
+            fs::write(sub.join("only_in_scwd.md"), "clean in sub only\n").unwrap();
+
+            let home = Path::new("/nonexistent-home-example");
+            let mk = |cwd: &Path, cmd: String| {
+                serde_json::json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": cmd}
+                })
+            };
+
+            // B1a..1f: bare `-F <file>`, `-F<file>`, `git commit -F`, `-F -` pipe/heredoc/redirection
+            for blocked_cmd in [
+                format!("gh pr comment 33 -F {}", leak.display()),
+                format!("gh pr comment 33 -F{}", leak.display()),
+                format!("git commit -F {}", leak.display()),
+                format!("git commit -aF {}", leak.display()),
+                format!("cat {} | gh pr comment 33 -F -", leak.display()),
+                "gh pr comment 33 -F - << 'EOF'\nclean\nEOF".to_string(),
+                format!("gh pr comment 33 -F - < {}", leak.display()),
+                format!("gh pr comment 33 --body 'ok' << 'EOF'\n{tok}\nEOF"),
+            ] {
+                assert!(
+                    !guard_hits(&mk(&root, blocked_cmd.clone()), home, None).is_empty(),
+                    "must block: {blocked_cmd}"
+                );
+            }
+
+            // Positive clean counterparts for `-F`, `; echo ok` (B4b), single-quoted backticks (B4c),
+            // and body-file under simulated `/data/...` local path (B4a).
+            for allowed_cmd in [
+                format!("gh pr comment 33 -F {}", clean.display()),
+                format!("gh pr comment 33 -F{}", clean.display()),
+                format!("git commit -F {}", clean.display()),
+                format!("gh pr comment 33 --body-file {}; echo ok", clean.display()),
+                "git commit -m 'fix: update `klaw-gov` flag'".to_string(),
+                "# don't desync on comment apostrophe\ngit commit -m 'clean `code` span'"
+                    .to_string(),
+            ] {
+                let hits = guard_hits(&mk(&root, allowed_cmd.clone()), home, None);
+                assert!(hits.is_empty(), "must pass ({allowed_cmd}): {hits:?}");
+            }
+
+            // B4a: a clean body file whose path itself matches local-pattern / `/data/...`
+            // must pass because the local path argument is not published to GitHub.
+            let op_pat = root.join("op-patterns.txt");
+            fs::write(
+                &op_pat,
+                format!("{}\n", regex::escape(&root.to_string_lossy())),
+            )
+            .unwrap();
+            let b4a = mk(
+                &root,
+                format!("gh pr comment 33 --body-file {}", clean.display()),
+            );
+            let b4a_hits = guard_hits(&b4a, home, Some(&op_pat));
+            assert!(
+                b4a_hits.is_empty(),
+                "clean body-file under operator path must pass: {b4a_hits:?}"
+            );
+            let b4a_inline_leak = mk(
+                &root,
+                format!("gh pr comment 33 --body 'leaking {}'", root.display()),
+            );
+            assert!(
+                !guard_hits(&b4a_inline_leak, home, Some(&op_pat)).is_empty(),
+                "inline body leaking operator path must still block"
+            );
+
+            // B2a: `cd sub && gh pr comment 33 --body-file m.md` must read `sub/m.md` (leak), not `root/m.md`.
+            let b2a = mk(
+                &root,
+                "cd sub && gh pr comment 33 --body-file m.md".to_string(),
+            );
+            assert!(
+                !guard_hits(&b2a, home, None).is_empty(),
+                "cd sub must resolve sub/m.md and block"
+            );
+
+            // B2b: envelope `cwd = sub` resolves `only_in_scwd.md` cleanly.
+            let b2b = mk(
+                &sub,
+                "gh pr comment 33 --body-file only_in_scwd.md".to_string(),
+            );
+            let b2b_hits = guard_hits(&b2b, home, None);
+            assert!(
+                b2b_hits.is_empty(),
+                "envelope cwd relative body file must pass: {b2b_hits:?}"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
     fn diff_added_lines_strip_plus_marker() {
-        // BLK-3 INV-10 pair: line-start path and anchored local pattern
-        // match after stripping '+', clean added lines pass.
         with_isolated_local_patterns(|| {
             let diff = format!(
                 "+++ b/f.txt\n+{}/example/secret\n+clean line\n",
@@ -861,7 +1869,6 @@ mod tests {
 
     #[test]
     fn cli_rejects_unknown_and_extra_args() {
-        // validNB-1: exact arg shapes only.
         assert_eq!(run_guard(&["--foo".into(), "--check-patterns".into()]), 2);
         assert_eq!(
             run_guard(&["--check-patterns".into(), "x.txt".into(), "--extra".into()]),
@@ -877,7 +1884,6 @@ mod tests {
 
     #[test]
     fn pattern_file_bom_empty_and_error_redaction() {
-        // validNB-3/4/5 INV-10 pairs.
         let dir = temp_dir("bom_empty");
         let bom = dir.join("bom.txt");
         fs::write(&bom, "\u{feff}bom-host-example\nsecond-host-example\n").unwrap();
@@ -902,9 +1908,6 @@ mod tests {
 
     #[test]
     fn diff_child_failure_fails_closed_not_empty_diff() {
-        // BLK-1 INV-10 pair: a failing `git diff` (rc 129, empty
-        // stdout) is an error, never an empty/clean diff; a successful
-        // child (empty or not) yields its stdout.
         assert!(diff_output_text(false, Some(129), b"").is_err());
         assert!(diff_output_text(false, None, b"partial").is_err());
         assert_eq!(diff_output_text(true, Some(0), b"").unwrap(), "");
@@ -916,9 +1919,6 @@ mod tests {
 
     #[test]
     fn guard_gh_api_field_file_bodies_inspected() {
-        // BLK-2 INV-10 pair: --field/--raw-field `@file` bodies block
-        // on a leak in every spelling, clean files pass, stdin fails
-        // closed.
         with_isolated_local_patterns(|| {
             let dir = relative_temp_dir("field_file");
             let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
@@ -927,7 +1927,8 @@ mod tests {
             let clean = dir.join("clean.md");
             fs::write(&clean, "intro\nclean\n").unwrap();
             let home = Path::new("/nonexistent-home-example");
-            let mk = |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            let mk =
+                |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
             for cmd in [
                 format!("gh api repos/o/r/issues --field body=@{}", leak.display()),
                 format!("gh api repos/o/r/issues --field=body=@{}", leak.display()),
@@ -936,6 +1937,7 @@ mod tests {
                     leak.display()
                 ),
                 format!("gh api repos/o/r/issues -F body=@{}", leak.display()),
+                format!("gh api repos/o/r/issues -Fbody=@{}", leak.display()),
             ] {
                 assert!(
                     !guard_hits(&mk(cmd.clone()), home, None).is_empty(),
@@ -971,45 +1973,67 @@ mod tests {
     }
 
     #[test]
-    fn publish_command_global_options_do_not_bypass() {
-        // BLK-3 INV-10 pair: git/gh global options before the publish
-        // subcommand still gate; non-publish subcommands stay ungated.
+    fn publish_command_global_options_and_readonly_subactions() {
+        // BLK-2 (B3a..3b) + validNB-4 (NB1) INV-10 pairs:
+        // `gh -H`, quoted paths with spaces in `git -C "..."`, and write actions
+        // must gate, while read-only `gh pr/issue view|list|status|checks|diff`
+        // pipelines stay ungated.
         for cmd in [
             "git commit -m x",
             "git -C /tmp/example commit -m x",
             "git -C/tmp/example commit -m x",
+            "git -C \"/tmp/my repo\" commit -m x",
+            "git --git-dir=\"/tmp/my repo/.git\" commit -m x",
             "git -c user.name=example commit -m x",
             "git --git-dir=/tmp/example/.git commit -m x",
             "git --work-tree /tmp/example tag v1",
             "git --no-pager -C /tmp/example notes add -m x",
             "gh -R o/r issue create --title t",
+            "gh -H github.com issue create -t t -b x",
+            "gh -Hgithub.com -Ro/r pr comment 1 --body x",
+            "gh --hostname=github.com pr review 1 --comment -b x",
             "gh --repo=o/r pr comment 1 --body x",
+            "gh pr -R o/r create --title t --body x",
+            "gh repo create o/r --description x",
         ] {
             assert!(is_publish_command(cmd), "must gate: {cmd}");
         }
         for cmd in [
             "git -C /tmp/example status",
-            "git -C /tmp/example log --oneline",
+            "git -C \"/tmp/my repo\" log --oneline",
             "git diff --cached",
             "gh -R o/r run list",
+            "gh pr view 33 --json body | grep '/example'",
+            "gh -R o/r pr list --state all",
+            "gh pr checks 33",
+            "gh pr diff 33",
+            "gh issue view 6 --comments",
+            "gh issue list -R o/r",
+            "gh repo view o/r",
             "cargo test --locked --workspace",
         ] {
             assert!(!is_publish_command(cmd), "must not gate: {cmd}");
         }
-        // End to end: a leak in a `git -C ... commit` message blocks,
-        // a clean one passes.
         with_isolated_local_patterns(|| {
             let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
+            let srv = ["", "data", "example", "probe"].join("/");
             let home = Path::new("/nonexistent-home-example");
-            let mk = |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            let mk =
+                |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
             assert!(!guard_hits(
-                &mk(format!("git -C /tmp/example commit -m {tok}")),
+                &mk(format!("gh -H github.com issue create -t t -b \"{tok}\"")),
+                home,
+                None
+            )
+            .is_empty());
+            assert!(!guard_hits(
+                &mk(format!("git -C \"/tmp/my repo\" commit -m \"{tok}\"")),
                 home,
                 None
             )
             .is_empty());
             assert!(guard_hits(
-                &mk("git -C /tmp/example commit -m clean".to_string()),
+                &mk(format!("gh pr view 33 --json body | grep '{srv}'")),
                 home,
                 None
             )
@@ -1019,10 +2043,6 @@ mod tests {
 
     #[test]
     fn guard_scans_nested_cwd_and_transcript_path_in_tool_input() {
-        // validNB-1 INV-10 pair: envelope cwd/transcript_path are
-        // excluded by the caller, but same-named keys nested inside
-        // tool_input are tool arguments and must block on a leak
-        // while clean nested values pass.
         with_isolated_local_patterns(|| {
             let home = Path::new("/nonexistent-home-example");
             let leak = ["", "data", "example", "secret"].join("/");
@@ -1049,12 +2069,67 @@ mod tests {
         });
     }
 
+    const CHILD_TRAP_MARKER_ENV: &str = "KLAW_GOV_TEST_CHILD_TRAP_HOME";
+
     #[test]
-    fn empty_home_never_reads_cwd_relative_patterns() {
-        // validNB-2: empty home is unconfigured, not cwd-relative.
-        if !env_patterns_set() {
-            let hits = scan_text_with("clean text", Path::new(""), None);
-            assert!(hits.is_empty(), "empty HOME must be unconfigured: {hits:?}");
+    fn empty_or_relative_home_never_reads_cwd_relative_patterns() {
+        // Non-vacuous INV-10 pair (validNB-2 / M2 + validNB-3 / NB2):
+        // Spawns this test binary inside a trap working directory that actually
+        // contains `.config/klaw/sensitive-patterns.txt` matching `"clean"`.
+        // Removing the `!home.is_absolute()` guard causes the child running in
+        // `trap_cwd` to load that trap file and fail this test (`exit != 0`).
+        if let Ok(mode) = std::env::var(CHILD_TRAP_MARKER_ENV) {
+            let home = PathBuf::from(&mode);
+            let hits = local_patterns_from(None, None, &home);
+            assert!(
+                hits.0.is_empty() && hits.1.is_empty(),
+                "non-absolute HOME={mode:?} must not load CWD trap patterns: {hits:?}"
+            );
+            return;
         }
+
+        let trap_cwd = temp_dir("cwd_trap");
+        let trap_cfg = trap_cwd.join(".config/klaw");
+        fs::create_dir_all(&trap_cfg).unwrap();
+        let trap_file = trap_cfg.join("sensitive-patterns.txt");
+        fs::write(&trap_file, "clean\n").unwrap();
+
+        // Positive control: when `trap_cwd` is an absolute HOME, the trap file IS loaded and blocks `"clean text"`.
+        assert!(
+            !scan_text_with_env("clean text", &trap_cwd, None, None).is_empty(),
+            "positive control: absolute trap dir must load pattern file"
+        );
+
+        // Negative controls in real `trap_cwd` subprocess for `HOME=""`, `HOME="."`, and `HOME="sub"`.
+        fs::create_dir_all(trap_cwd.join("sub/.config/klaw")).unwrap();
+        fs::write(
+            trap_cwd.join("sub/.config/klaw/sensitive-patterns.txt"),
+            "clean\n",
+        )
+        .unwrap();
+
+        let exe = std::env::current_exe().expect("test binary path");
+        for bad_home in ["", ".", "sub"] {
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "sensitive_scan::tests::empty_or_relative_home_never_reads_cwd_relative_patterns",
+                    "--nocapture",
+                ])
+                .current_dir(&trap_cwd)
+                .env(CHILD_TRAP_MARKER_ENV, bad_home)
+                .env("HOME", bad_home)
+                .env_remove("KLAW_SENSITIVE_PATTERNS")
+                .output()
+                .expect("spawn child test");
+            assert!(
+                out.status.success(),
+                "HOME={bad_home:?} loaded CWD-relative patterns: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&trap_cwd);
     }
 }
