@@ -434,8 +434,29 @@ fn collect_strings(val: &Value, out: &mut Vec<String>) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellWord {
+    text: String,
+    has_var: bool,
+    unquoted_var: bool,
+    has_cmd_subst: bool,
+    has_glob: bool,
+}
+
+impl ShellWord {
+    fn literal(s: String) -> Self {
+        Self {
+            text: s,
+            has_var: false,
+            unquoted_var: false,
+            has_cmd_subst: false,
+            has_glob: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ShellTok {
-    Word(String),
+    Word(ShellWord),
     Op(String),
     Heredoc { body: String, quoted_delim: bool },
 }
@@ -446,6 +467,163 @@ struct ParsedShell {
     unclosed_quote: bool,
     unquoted_subst: bool,
 }
+
+const GIT_KNOWN_NON_PUBLISH: &[&str] = &[
+    "add",
+    "am",
+    "apply",
+    "archive",
+    "bisect",
+    "blame",
+    "branch",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "check-ref-format",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "column",
+    "config",
+    "count-objects",
+    "credential",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "difftool",
+    "fast-export",
+    "fast-import",
+    "fetch",
+    "fetch-pack",
+    "filter-branch",
+    "fmt-merge-msg",
+    "for-each-ref",
+    "format-patch",
+    "fsck",
+    "gc",
+    "get-tar-commit-id",
+    "grep",
+    "hash-object",
+    "help",
+    "index-pack",
+    "init",
+    "init-db",
+    "instaweb",
+    "interpret-trailers",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "mailinfo",
+    "mailsplit",
+    "maintenance",
+    "merge",
+    "merge-base",
+    "merge-file",
+    "merge-index",
+    "merge-one-file",
+    "merge-tree",
+    "mergetool",
+    "mktag",
+    "mktree",
+    "multi-pack-index",
+    "mv",
+    "name-rev",
+    "pack-objects",
+    "pack-refs",
+    "patch-id",
+    "prune",
+    "prune-packed",
+    "pull",
+    "push",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "reflog",
+    "remote",
+    "repack",
+    "replace",
+    "request-pull",
+    "rerere",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "send-pack",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-index",
+    "show-ref",
+    "sparse-checkout",
+    "stage",
+    "stash",
+    "status",
+    "stripspace",
+    "submodule",
+    "switch",
+    "symbolic-ref",
+    "unpack-file",
+    "unpack-objects",
+    "update-index",
+    "update-ref",
+    "update-server-info",
+    "var",
+    "verify-commit",
+    "verify-pack",
+    "verify-tag",
+    "version",
+    "whatchanged",
+    "worktree",
+    "write-tree",
+    "-v",
+    "--version",
+    "-h",
+    "--help",
+];
+
+const GH_KNOWN_NON_PUBLISH: &[&str] = &[
+    "accessibility",
+    "agent-task",
+    "attestation",
+    "auth",
+    "browse",
+    "cache",
+    "codespace",
+    "co-pilot",
+    "completion",
+    "config",
+    "copilot",
+    "ext",
+    "extension",
+    "gpg-key",
+    "help",
+    "org",
+    "preview",
+    "project",
+    "ruleset",
+    "run",
+    "search",
+    "secret",
+    "ssh-key",
+    "status",
+    "variable",
+    "version",
+    "workflow",
+    "-v",
+    "--version",
+    "-h",
+    "--help",
+];
 
 fn has_unquoted_subst_in_heredoc(body: &str) -> bool {
     let mut chars = body.chars().peekable();
@@ -460,6 +638,266 @@ fn has_unquoted_subst_in_heredoc(body: &str) -> bool {
         }
     }
     false
+}
+
+fn try_parse_static_cat_heredoc(s: &str) -> Option<(String, usize)> {
+    if !s.starts_with("$(") {
+        return None;
+    }
+    let rest = &s[2..];
+    let nl_pos = rest.find('\n')?;
+    let header = &rest[..nl_pos];
+    let trimmed = header.trim_start_matches([' ', '\t']);
+    let after_cat = trimmed
+        .strip_prefix("cat")
+        .or_else(|| trimmed.strip_prefix("/bin/cat"))
+        .or_else(|| trimmed.strip_prefix("/usr/bin/cat"))?;
+    if !after_cat.starts_with([' ', '\t', '<']) {
+        return None;
+    }
+    let after_cat = after_cat.trim_start_matches([' ', '\t']);
+    let (strip_tabs, after_op) = if let Some(r) = after_cat.strip_prefix("<<-") {
+        (true, r)
+    } else {
+        let r = after_cat.strip_prefix("<<")?;
+        if r.starts_with('<') {
+            return None;
+        }
+        (false, r)
+    };
+    let after_op = after_op.trim_start_matches([' ', '\t']);
+    if after_op.is_empty() {
+        return None;
+    }
+    let mut chars = after_op.chars().peekable();
+    let mut delim = String::new();
+    let mut delim_quoted = false;
+    let mut dq: Option<char> = None;
+    while let Some(&dc) = chars.peek() {
+        match dq {
+            Some(qch) => {
+                chars.next();
+                if dc == qch {
+                    dq = None;
+                } else if qch == '"' && dc == '\\' {
+                    let esc = chars.next()?;
+                    delim.push(esc);
+                } else {
+                    delim.push(dc);
+                }
+            }
+            None => {
+                if dc == ' ' || dc == '\t' {
+                    break;
+                }
+                if matches!(dc, ';' | '&' | '|' | '<' | '>' | '(' | ')') {
+                    return None;
+                }
+                chars.next();
+                if dc == '$' && matches!(chars.peek(), Some(&'\'') | Some(&'"')) {
+                    let qnext = chars.next()?;
+                    delim_quoted = true;
+                    dq = Some(qnext);
+                } else if dc == '\'' || dc == '"' {
+                    delim_quoted = true;
+                    dq = Some(dc);
+                } else if dc == '\\' {
+                    let esc = chars.next()?;
+                    delim_quoted = true;
+                    delim.push(esc);
+                } else {
+                    delim.push(dc);
+                }
+            }
+        }
+    }
+    if dq.is_some() || !delim_quoted || delim.is_empty() {
+        return None;
+    }
+    for rem in chars {
+        if rem != ' ' && rem != '\t' {
+            return None;
+        }
+    }
+
+    let mut pos = 2 + nl_pos + 1;
+    let mut body_lines = Vec::new();
+    let bytes = s.as_bytes();
+    while pos <= s.len() {
+        let line_end = s[pos..].find('\n').map(|o| pos + o).unwrap_or(s.len());
+        let line = &s[pos..line_end];
+        let cmp = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if cmp == delim {
+            let mut close_pos = line_end;
+            while close_pos < bytes.len()
+                && matches!(bytes[close_pos], b' ' | b'\t' | b'\n' | b'\r')
+            {
+                close_pos += 1;
+            }
+            if close_pos < bytes.len() && bytes[close_pos] == b')' {
+                return Some((body_lines.join("\n"), close_pos + 1));
+            }
+            return None;
+        }
+        if line_end == s.len() {
+            if let Some(before_paren) = cmp.strip_suffix(')') {
+                if !before_paren.is_empty() && before_paren == delim {
+                    return Some((body_lines.join("\n"), s.len()));
+                }
+            }
+            return None;
+        }
+        body_lines.push(line);
+        pos = line_end + 1;
+    }
+    None
+}
+
+fn single_quote_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Fold statically deterministic quoted-delimiter `$(cat <<'EOF'\n...\nEOF\n)`
+/// substitutions into literal text (validNB-2), while leaving dynamic
+/// `$(date)` and unquoted `$(cat <<EOF ...)` untouched so they continue to
+/// trigger `unquoted_subst` fail-closed inspection.
+fn fold_static_quoted_heredoc_subst(cmd: &str) -> String {
+    if !cmd.contains("$(") || !cmd.contains("<<") {
+        return cmd.to_string();
+    }
+    let mut out = String::with_capacity(cmd.len());
+    let mut idx = 0usize;
+    let mut quote: Option<ShellQuote> = None;
+    let mut word_started = false;
+    while idx < cmd.len() {
+        let ch = cmd[idx..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        match quote {
+            Some(ShellQuote::Single) => {
+                if ch == '\'' {
+                    quote = None;
+                }
+                out.push(ch);
+                idx += ch_len;
+            }
+            Some(ShellQuote::AnsiC) => {
+                out.push(ch);
+                idx += ch_len;
+                if ch == '\'' {
+                    quote = None;
+                } else if ch == '\\' && idx < cmd.len() {
+                    let esc = cmd[idx..].chars().next().unwrap();
+                    out.push(esc);
+                    idx += esc.len_utf8();
+                }
+            }
+            Some(ShellQuote::Double) => {
+                if ch == '"' {
+                    quote = None;
+                    out.push(ch);
+                    idx += ch_len;
+                } else if ch == '\\' {
+                    out.push(ch);
+                    idx += ch_len;
+                    if idx < cmd.len() {
+                        let esc = cmd[idx..].chars().next().unwrap();
+                        out.push(esc);
+                        idx += esc.len_utf8();
+                    }
+                } else if cmd[idx..].starts_with("$(") {
+                    if let Some((body, consumed)) = try_parse_static_cat_heredoc(&cmd[idx..]) {
+                        for bc in body.chars() {
+                            if matches!(bc, '\\' | '"' | '$' | '`') {
+                                out.push('\\');
+                            }
+                            out.push(bc);
+                        }
+                        idx += consumed;
+                    } else {
+                        out.push(ch);
+                        idx += ch_len;
+                    }
+                } else {
+                    out.push(ch);
+                    idx += ch_len;
+                }
+            }
+            None => {
+                if ch == '#' && !word_started {
+                    let line_end = cmd[idx..].find('\n').map(|o| idx + o).unwrap_or(cmd.len());
+                    out.push_str(&cmd[idx..line_end]);
+                    idx = line_end;
+                } else if ch == '\'' {
+                    word_started = true;
+                    quote = Some(ShellQuote::Single);
+                    out.push(ch);
+                    idx += ch_len;
+                } else if ch == '"' {
+                    word_started = true;
+                    quote = Some(ShellQuote::Double);
+                    out.push(ch);
+                    idx += ch_len;
+                } else if cmd[idx..].starts_with("$'") {
+                    word_started = true;
+                    quote = Some(ShellQuote::AnsiC);
+                    out.push_str("$'");
+                    idx += 2;
+                } else if cmd[idx..].starts_with("$\"") {
+                    word_started = true;
+                    quote = Some(ShellQuote::Double);
+                    out.push_str("$\"");
+                    idx += 2;
+                } else if ch == '\\' {
+                    out.push(ch);
+                    idx += ch_len;
+                    if idx < cmd.len() {
+                        let esc = cmd[idx..].chars().next().unwrap();
+                        if esc != '\n' {
+                            word_started = true;
+                        }
+                        out.push(esc);
+                        idx += esc.len_utf8();
+                    }
+                } else if cmd[idx..].starts_with("$(") {
+                    if let Some((body, consumed)) = try_parse_static_cat_heredoc(&cmd[idx..]) {
+                        if !body.contains(['*', '?', '[']) {
+                            let parts: Vec<String> =
+                                body.split_whitespace().map(single_quote_escape).collect();
+                            if !parts.is_empty() {
+                                word_started = true;
+                                out.push_str(&parts.join(" "));
+                            }
+                            idx += consumed;
+                            continue;
+                        }
+                    }
+                    word_started = true;
+                    out.push(ch);
+                    idx += ch_len;
+                } else {
+                    word_started =
+                        !(ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>'));
+                    out.push(ch);
+                    idx += ch_len;
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,26 +917,39 @@ fn flush_ansi_bytes(ansi_bytes: &mut Vec<u8>, ansi_nul_seen: bool, cur: &mut Str
     ansi_bytes.clear();
 }
 
-/// Quote-, comment-, operator-, ANSI-C (`$'...'`), line-continuation (`\<newline>`),
-/// and heredoc-aware POSIX/Bash shell tokenizer.
-///
-/// Propagated and hardened from `klaw-lean4` `sensitive_guard` (#719/#984/#994):
-/// - Single-quoted text (`'...'`) never triggers command-substitution checks,
-///   so markdown backticks like `git commit -m 'fix \`klaw-gov\`'` pass cleanly.
-/// - ANSI-C quoted strings (`$'...'`) decode `\xHH`, `\NNN`, `\uHHHH`, `\UHHHHHHHH`,
-///   `\cX`, and standard C escapes (matching Bash `ansiexpand` NUL truncation) so
-///   hex/octal-encoded markers or flags cannot evade inspection.
-/// - Unquoted and double-quoted `\<newline>` continuations fold tokens across lines
-///   instead of splitting segments prematurely.
-/// - Double-quoted apostrophes (`"don't $(...)"`) and word-initial `#` comments
-///   do not desynchronize quote tracking.
-/// - Unquoted `;`, `&`, `|`, `(`, `)`, `\n`, and redirections (`<`, `>`, `<<`,
-///   `<<-`, `<<<`) are split as `ShellTok::Op` tokens so `--body-file clean.md; echo ok`
-///   and `gh pr comment 33 -F - < leak.md` parse accurately.
-fn parse_shell(cmd: &str) -> ParsedShell {
+fn finish_word(
+    cur: &mut String,
+    word_started: &mut bool,
+    has_var: &mut bool,
+    unquoted_var: &mut bool,
+    has_cmd_subst: &mut bool,
+    has_glob: &mut bool,
+) -> ShellTok {
+    let tok = ShellTok::Word(ShellWord {
+        text: std::mem::take(cur),
+        has_var: *has_var,
+        unquoted_var: *unquoted_var,
+        has_cmd_subst: *has_cmd_subst,
+        has_glob: *has_glob,
+    });
+    *word_started = false;
+    *has_var = false;
+    *unquoted_var = false;
+    *has_cmd_subst = false;
+    *has_glob = false;
+    tok
+}
+
+fn parse_shell(raw_cmd: &str) -> ParsedShell {
+    let folded = fold_static_quoted_heredoc_subst(raw_cmd);
+    let cmd = folded.as_str();
     let mut toks = Vec::new();
     let mut cur = String::new();
     let mut word_started = false;
+    let mut has_var = false;
+    let mut unquoted_var = false;
+    let mut has_cmd_subst = false;
+    let mut has_glob = false;
     let mut quote: Option<ShellQuote> = None;
     let mut ansi_bytes: Vec<u8> = Vec::new();
     let mut ansi_nul_seen = false;
@@ -666,13 +1117,19 @@ fn parse_shell(cmd: &str) -> ParsedShell {
                     } else {
                         if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
                             unquoted_subst = true;
+                            has_cmd_subst = true;
+                        } else if c == '$'
+                            && chars
+                                .peek()
+                                .is_some_and(|&nc| nc != '"' && !nc.is_whitespace())
+                        {
+                            has_var = true;
                         }
                         cur.push(c);
                     }
                 }
                 None => {
                     if c == '#' && !word_started {
-                        // Unquoted word-initial `#` begins a comment through end of line.
                         break;
                     } else if c == '\'' {
                         word_started = true;
@@ -698,33 +1155,57 @@ fn parse_shell(cmd: &str) -> ParsedShell {
                         }
                     } else if c.is_whitespace() {
                         if word_started {
-                            toks.push(ShellTok::Word(std::mem::take(&mut cur)));
-                            word_started = false;
+                            toks.push(finish_word(
+                                &mut cur,
+                                &mut word_started,
+                                &mut has_var,
+                                &mut unquoted_var,
+                                &mut has_cmd_subst,
+                                &mut has_glob,
+                            ));
                         }
                     } else if matches!(c, ';' | '&' | '|' | '(' | ')') {
                         if word_started {
-                            toks.push(ShellTok::Word(std::mem::take(&mut cur)));
-                            word_started = false;
+                            toks.push(finish_word(
+                                &mut cur,
+                                &mut word_started,
+                                &mut has_var,
+                                &mut unquoted_var,
+                                &mut has_cmd_subst,
+                                &mut has_glob,
+                            ));
                         }
                         let mut op = String::from(c);
-                        if matches!(c, '&' | '|') {
+                        if c == '|' && chars.peek() == Some(&'&') {
+                            op.push(chars.next().unwrap());
+                        } else if matches!(c, '&' | '|') {
                             while chars.peek() == Some(&c) {
                                 op.push(chars.next().unwrap());
                             }
                         }
                         toks.push(ShellTok::Op(op));
                     } else if c == '<' || c == '>' {
-                        // Leading numeric fd (e.g. `2>&1`, `0<file`) belongs to the redirection.
                         if word_started {
-                            if !cur.is_empty() && cur.bytes().all(|b| b.is_ascii_digit()) {
+                            if !cur.is_empty()
+                                && !has_var
+                                && !has_cmd_subst
+                                && !has_glob
+                                && cur.bytes().all(|b| b.is_ascii_digit())
+                            {
                                 cur.clear();
+                                word_started = false;
                             } else {
-                                toks.push(ShellTok::Word(std::mem::take(&mut cur)));
+                                toks.push(finish_word(
+                                    &mut cur,
+                                    &mut word_started,
+                                    &mut has_var,
+                                    &mut unquoted_var,
+                                    &mut has_cmd_subst,
+                                    &mut has_glob,
+                                ));
                             }
-                            word_started = false;
                         }
                         if chars.peek() == Some(&'(') {
-                            // Process substitution `<(...)` / `>(...)` cannot be inspected statically.
                             chars.next();
                             unquoted_subst = true;
                             toks.push(ShellTok::Op(format!("{c}(")));
@@ -745,7 +1226,6 @@ fn parse_shell(cmd: &str) -> ParsedShell {
                                 false
                             };
                             toks.push(ShellTok::Op(op));
-                            // Parse heredoc delimiter word on the same line.
                             while let Some(&ws) = chars.peek() {
                                 if ws == ' ' || ws == '\t' {
                                     chars.next();
@@ -777,7 +1257,9 @@ fn parse_shell(cmd: &str) -> ParsedShell {
                                             break;
                                         }
                                         chars.next();
-                                        if dc == '$' && matches!(chars.peek(), Some(&'\'') | Some(&'"')) {
+                                        if dc == '$'
+                                            && matches!(chars.peek(), Some(&'\'') | Some(&'"'))
+                                        {
                                             let qnext = chars.next().unwrap();
                                             delim_quoted = true;
                                             dq = Some(qnext);
@@ -798,7 +1280,7 @@ fn parse_shell(cmd: &str) -> ParsedShell {
                             if dq.is_some() {
                                 unquoted_subst = true;
                             }
-                            toks.push(ShellTok::Word(delim.clone()));
+                            toks.push(ShellTok::Word(ShellWord::literal(delim.clone())));
                             if !delim.is_empty() {
                                 pending_heredocs.push((delim, delim_quoted, strip_tabs));
                             }
@@ -814,6 +1296,16 @@ fn parse_shell(cmd: &str) -> ParsedShell {
                         word_started = true;
                         if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
                             unquoted_subst = true;
+                            has_cmd_subst = true;
+                        } else if c == '$'
+                            && chars.peek().is_some_and(|&nc| {
+                                !nc.is_whitespace() && !matches!(nc, ';' | '&' | '|' | ')')
+                            })
+                        {
+                            has_var = true;
+                            unquoted_var = true;
+                        } else if matches!(c, '*' | '?' | '[') {
+                            has_glob = true;
                         }
                         cur.push(c);
                     }
@@ -823,7 +1315,7 @@ fn parse_shell(cmd: &str) -> ParsedShell {
 
         if line_idx + 1 < lines.len() {
             if line_continued {
-                // POSIX `\<newline>` continuation outside `'...'` / `$'...'`: fold directly into next line.
+                // POSIX `\<newline>` continuation
             } else if let Some(qmode) = quote {
                 if qmode == ShellQuote::AnsiC {
                     flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
@@ -835,8 +1327,14 @@ fn parse_shell(cmd: &str) -> ParsedShell {
                 }
             } else {
                 if word_started {
-                    toks.push(ShellTok::Word(std::mem::take(&mut cur)));
-                    word_started = false;
+                    toks.push(finish_word(
+                        &mut cur,
+                        &mut word_started,
+                        &mut has_var,
+                        &mut unquoted_var,
+                        &mut has_cmd_subst,
+                        &mut has_glob,
+                    ));
                 }
                 if !pending_heredocs.is_empty() {
                     let heredocs = std::mem::take(&mut pending_heredocs);
@@ -877,7 +1375,14 @@ fn parse_shell(cmd: &str) -> ParsedShell {
         flush_ansi_bytes(&mut ansi_bytes, ansi_nul_seen, &mut cur);
     }
     if word_started {
-        toks.push(ShellTok::Word(cur));
+        toks.push(finish_word(
+            &mut cur,
+            &mut word_started,
+            &mut has_var,
+            &mut unquoted_var,
+            &mut has_cmd_subst,
+            &mut has_glob,
+        ));
     }
     if !pending_heredocs.is_empty() {
         unquoted_subst = true;
@@ -903,15 +1408,22 @@ fn is_valid_shell_ident(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn split_shell_assignment(tok: &str) -> Option<(&str, &str)> {
+fn split_shell_assignment_ext(tok: &str) -> Option<(&str, bool, &str)> {
     let (raw_name, val) = tok.split_once('=')?;
-    let base = raw_name.strip_suffix('+').unwrap_or(raw_name);
+    let (base, is_append) = match raw_name.strip_suffix('+') {
+        Some(b) => (b, true),
+        None => (raw_name, false),
+    };
     let ident = match base.split_once('[') {
         Some((id, rest)) if rest.ends_with(']') => id,
         Some(_) => return None,
         None => base,
     };
-    is_valid_shell_ident(ident).then_some((ident, val))
+    is_valid_shell_ident(ident).then_some((ident, is_append, val))
+}
+
+fn split_shell_assignment(tok: &str) -> Option<(&str, &str)> {
+    split_shell_assignment_ext(tok).map(|(id, _, v)| (id, v))
 }
 
 fn is_env_assignment(tok: &str) -> bool {
@@ -933,19 +1445,185 @@ fn is_local_path_env_var(name: &str) -> bool {
             | "CARGO_TARGET_DIR"
             | "GIT_DIR"
             | "GIT_WORK_TREE"
+            | "GH_CONFIG_DIR"
+            | "XDG_CONFIG_HOME"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_SYSTEM"
     )
 }
 
-fn record_var_assignment(
-    tok: &str,
-    texts: &mut Vec<String>,
-    assigned_vals: &mut Vec<String>,
-) {
-    if let Some((ident, val)) = split_shell_assignment(tok) {
-        if !is_local_path_env_var(ident) {
-            texts.push(val.to_string());
-            assigned_vals.push(val.to_string());
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VarVal {
+    Literal(String),
+    KnownBasename(String),
+    Dynamic,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedWord {
+    seg_idx: usize,
+    text: String,
+    dynamic_prog: bool,
+    known_basename: Option<String>,
+    has_glob: bool,
+}
+
+impl ResolvedWord {
+    fn prog_basename(&self) -> Option<&str> {
+        if self.dynamic_prog {
+            self.known_basename.as_deref()
+        } else {
+            Some(command_basename(&self.text))
         }
+    }
+}
+
+fn static_tail_basename(s: &str) -> Option<String> {
+    let (_, tail) = s.rsplit_once('/')?;
+    if tail.is_empty() || tail.contains(['$', '`', '*', '?', '[']) {
+        None
+    } else {
+        Some(tail.to_string())
+    }
+}
+
+fn expand_var_string(
+    raw: &str,
+    var_env: &std::collections::BTreeMap<String, VarVal>,
+) -> Result<String, Option<String>> {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = raw[i..].chars().next().unwrap();
+        if ch != '$' {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            out.push('$');
+            break;
+        }
+        if bytes[i] == b'{' {
+            let Some(close_rel) = raw[i + 1..].find('}') else {
+                return Err(static_tail_basename(raw));
+            };
+            let expr = &raw[i + 1..i + 1 + close_rel];
+            i += 1 + close_rel + 1;
+            let (ident, fallback_opt) = if let Some((id, def)) = expr.split_once(":-") {
+                (id, Some((true, def)))
+            } else if let Some((id, def)) = expr.split_once('-') {
+                (id, Some((false, def)))
+            } else {
+                (expr, None)
+            };
+            if !is_valid_shell_ident(ident) {
+                return Err(static_tail_basename(raw));
+            }
+            match var_env.get(ident) {
+                Some(VarVal::Literal(v)) => {
+                    if let Some((colon_nonempty, def)) = fallback_opt {
+                        if colon_nonempty && v.is_empty() {
+                            match expand_var_string(def, var_env) {
+                                Ok(dv) => out.push_str(&dv),
+                                Err(_) => return Err(static_tail_basename(raw)),
+                            }
+                        } else {
+                            out.push_str(v);
+                        }
+                    } else {
+                        out.push_str(v);
+                    }
+                }
+                None if fallback_opt.is_some() => {
+                    let (_, def) = fallback_opt.unwrap();
+                    match expand_var_string(def, var_env) {
+                        Ok(dv) => out.push_str(&dv),
+                        Err(_) => return Err(static_tail_basename(raw)),
+                    }
+                }
+                Some(VarVal::KnownBasename(b)) if i == bytes.len() => {
+                    return Err(Some(b.clone()));
+                }
+                _ => return Err(static_tail_basename(raw)),
+            }
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                && (i > start || !bytes[i].is_ascii_digit())
+            {
+                i += 1;
+            }
+            if i == start {
+                return Err(static_tail_basename(raw));
+            }
+            let ident = &raw[start..i];
+            match var_env.get(ident) {
+                Some(VarVal::Literal(v)) => out.push_str(v),
+                Some(VarVal::KnownBasename(b)) if i == bytes.len() => {
+                    return Err(Some(b.clone()));
+                }
+                _ => return Err(static_tail_basename(raw)),
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn evaluate_rhs_var_val(
+    rhs: &str,
+    sw: &ShellWord,
+    var_env: &std::collections::BTreeMap<String, VarVal>,
+) -> VarVal {
+    if sw.has_cmd_subst {
+        return match static_tail_basename(rhs) {
+            Some(b) => VarVal::KnownBasename(b),
+            None => VarVal::Dynamic,
+        };
+    }
+    if !sw.has_var {
+        return VarVal::Literal(rhs.to_string());
+    }
+    match expand_var_string(rhs, var_env) {
+        Ok(v) => VarVal::Literal(v),
+        Err(Some(b)) => VarVal::KnownBasename(b),
+        Err(None) => VarVal::Dynamic,
+    }
+}
+
+fn apply_var_val(
+    var_env: &mut std::collections::BTreeMap<String, VarVal>,
+    ident: &str,
+    is_append: bool,
+    is_array_elem: bool,
+    new_val: VarVal,
+) {
+    if is_array_elem {
+        var_env.insert(ident.to_string(), VarVal::Dynamic);
+        return;
+    }
+    if is_append {
+        match (var_env.get(ident), new_val) {
+            (Some(VarVal::Literal(prev)), VarVal::Literal(add)) => {
+                let mut s = prev.clone();
+                s.push_str(&add);
+                var_env.insert(ident.to_string(), VarVal::Literal(s));
+            }
+            (None, VarVal::Literal(add)) => {
+                var_env.insert(ident.to_string(), VarVal::Literal(add));
+            }
+            (_, VarVal::KnownBasename(b)) => {
+                var_env.insert(ident.to_string(), VarVal::KnownBasename(b));
+            }
+            _ => {
+                var_env.insert(ident.to_string(), VarVal::Dynamic);
+            }
+        }
+    } else {
+        var_env.insert(ident.to_string(), new_val);
     }
 }
 
@@ -960,11 +1638,7 @@ fn is_redirection_op(op: &str) -> bool {
     )
 }
 
-/// Extract command-argument words from a shell segment together with their
-/// indices in `seg`, skipping redirection operators and their target words so
-/// leading redirections (e.g. `</dev/null gh pr comment ...`) cannot disguise
-/// a publish command.
-fn segment_command_words(seg: &[ShellTok]) -> Vec<(usize, &str)> {
+fn segment_raw_command_words(seg: &[ShellTok]) -> Vec<(usize, &ShellWord)> {
     let mut out = Vec::new();
     let mut idx = 0usize;
     while idx < seg.len() {
@@ -977,7 +1651,7 @@ fn segment_command_words(seg: &[ShellTok]) -> Vec<(usize, &str)> {
                 }
             }
             ShellTok::Word(w) => {
-                out.push((idx, w.as_str()));
+                out.push((idx, w));
                 idx += 1;
             }
             _ => {
@@ -988,8 +1662,127 @@ fn segment_command_words(seg: &[ShellTok]) -> Vec<(usize, &str)> {
     out
 }
 
-/// Skip `gh` persistent global options (`-R`/`--repo`/`-H`/`--hostname` in
-/// separate, `=`, or attached short-flag spellings).
+type LeadingAssign = (usize, String, bool, bool, String, VarVal);
+type ResolvedSegmentWords = (
+    Vec<ResolvedWord>,
+    std::collections::BTreeMap<String, VarVal>,
+    Vec<LeadingAssign>,
+);
+
+fn resolve_segment_words(
+    raw_words: &[(usize, &ShellWord)],
+    base_env: &std::collections::BTreeMap<String, VarVal>,
+) -> ResolvedSegmentWords {
+    let mut seg_env = base_env.clone();
+    let mut resolved = Vec::new();
+    let mut leading_assigns = Vec::new();
+    let mut still_in_prefix_assigns = true;
+
+    for &(seg_idx, sw) in raw_words {
+        if still_in_prefix_assigns {
+            if let Some((ident, is_append, rhs)) = split_shell_assignment_ext(&sw.text) {
+                let is_arr = sw.text.split_once('=').is_some_and(|(l, _)| l.contains('['));
+                let vval = evaluate_rhs_var_val(rhs, sw, &seg_env);
+                let recorded_str = match &vval {
+                    VarVal::Literal(s) => s.clone(),
+                    _ => rhs.to_string(),
+                };
+                apply_var_val(&mut seg_env, ident, is_append, is_arr, vval.clone());
+                leading_assigns.push((
+                    seg_idx,
+                    ident.to_string(),
+                    is_append,
+                    is_arr,
+                    recorded_str.clone(),
+                    vval,
+                ));
+                resolved.push(ResolvedWord {
+                    seg_idx,
+                    text: format!("{ident}={recorded_str}"),
+                    dynamic_prog: false,
+                    known_basename: None,
+                    has_glob: false,
+                });
+                continue;
+            }
+        }
+
+        if sw.has_cmd_subst {
+            still_in_prefix_assigns = false;
+            resolved.push(ResolvedWord {
+                seg_idx,
+                text: sw.text.clone(),
+                dynamic_prog: true,
+                known_basename: static_tail_basename(&sw.text),
+                has_glob: sw.has_glob,
+            });
+            continue;
+        }
+
+        if !sw.has_var {
+            if !matches!(
+                command_basename(&sw.text),
+                "env" | "{" | "}" | "!" | "then" | "do" | "else" | "if" | "elif" | "while" | "until"
+            ) {
+                still_in_prefix_assigns = false;
+            }
+            resolved.push(ResolvedWord {
+                seg_idx,
+                text: sw.text.clone(),
+                dynamic_prog: sw.has_glob,
+                known_basename: if sw.has_glob {
+                    static_tail_basename(&sw.text)
+                } else {
+                    None
+                },
+                has_glob: sw.has_glob,
+            });
+            continue;
+        }
+
+        still_in_prefix_assigns = false;
+        match expand_var_string(&sw.text, &seg_env) {
+            Ok(expanded) => {
+                if sw.unquoted_var {
+                    for part in expanded.split_whitespace() {
+                        let part_glob = sw.has_glob && part.contains(['*', '?', '[']);
+                        resolved.push(ResolvedWord {
+                            seg_idx,
+                            text: part.to_string(),
+                            dynamic_prog: part_glob,
+                            known_basename: if part_glob {
+                                static_tail_basename(part)
+                            } else {
+                                None
+                            },
+                            has_glob: part_glob,
+                        });
+                    }
+                } else {
+                    resolved.push(ResolvedWord {
+                        seg_idx,
+                        text: expanded,
+                        dynamic_prog: false,
+                        known_basename: None,
+                        has_glob: false,
+                    });
+                }
+            }
+            Err(known_base) => {
+                resolved.push(ResolvedWord {
+                    seg_idx,
+                    text: sw.text.clone(),
+                    dynamic_prog: true,
+                    known_basename: known_base,
+                    has_glob: sw.has_glob,
+                });
+            }
+        }
+    }
+
+    (resolved, seg_env, leading_assigns)
+}
+
 fn skip_gh_global_opts(words: &[&str], mut j: usize) -> usize {
     while j < words.len() {
         let w = words[j];
@@ -1008,9 +1801,6 @@ fn skip_gh_global_opts(words: &[&str], mut j: usize) -> usize {
     j
 }
 
-/// Skip `git` global options before the subcommand (`-C <dir>`, `-C<dir>`,
-/// `-c <k=v>`, `-c<k=v>`, `--git-dir`, `--work-tree`, `--namespace`,
-/// `--exec-path`, `--config-env`, and boolean flags).
 fn skip_git_global_opts(words: &[&str], mut j: usize) -> usize {
     while j < words.len() {
         let w = words[j];
@@ -1060,32 +1850,66 @@ fn skip_git_global_opts(words: &[&str], mut j: usize) -> usize {
 }
 
 #[derive(Debug, Default)]
-struct PrefixScan<'a> {
+struct PrefixScan {
     cmd_start: usize,
-    chdir_ops: Vec<(usize, Option<usize>, &'a str)>,
-    assign_indices: Vec<(usize, &'a str, &'a str)>,
+    chdir_ops: Vec<(usize, Option<usize>, String)>,
+    assign_indices: Vec<(usize, String, String)>,
     wrapper_strip_indices: Vec<usize>,
     uses_xargs: bool,
+    dynamic_cmd_fail: bool,
+    env_split_script: Option<String>,
+    defined_fn_name: Option<String>,
 }
 
-/// Walk compound-command prefixes (`{`, `}`, `!`, `if`, `then`, `elif`, `else`,
-/// `while`, `until`, `do`, `function f {`, `coproc`), inline `K=V`/`K+=V`
-/// assignments, and command wrappers (`env`, `sudo`, `timeout`, `nice`,
-/// `command`, `builtin`, `exec`, `nohup`, `time`, `stdbuf`, `setsid`, `ionice`,
-/// `xargs`) to locate the real invoked program and record wrapper directory /
-/// environment effects.
-fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
+fn extract_env_short_split(tok: &str) -> Option<&str> {
+    if !tok.starts_with('-') || tok.starts_with("--") || tok.len() < 2 {
+        return None;
+    }
+    let flags = &tok[1..];
+    for (bidx, ch) in flags.char_indices() {
+        match ch {
+            'i' | '0' | 'v' => continue,
+            'S' => return Some(&flags[bidx + 1..]),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn build_env_split_command(split_str: &str, trailing: &[ResolvedWord]) -> String {
+    let mut cmd = split_str.to_string();
+    for rw in trailing {
+        cmd.push(' ');
+        cmd.push_str(&single_quote_escape(&rw.text));
+    }
+    cmd
+}
+
+fn scan_cmd_prefix(
+    cmd_words: &[ResolvedWord],
+    defined_fns: &std::collections::BTreeSet<String>,
+) -> PrefixScan {
     let mut out = PrefixScan::default();
     let mut i = 0usize;
     while i < cmd_words.len() {
-        let (seg_i, w) = cmd_words[i];
-        if is_env_assignment(w) {
+        let rw = &cmd_words[i];
+        let seg_i = rw.seg_idx;
+        let w = rw.text.as_str();
+
+        if !rw.dynamic_prog && is_env_assignment(w) {
             if let Some((k, v)) = split_shell_assignment(w) {
-                out.assign_indices.push((seg_i, k, v));
+                out.assign_indices.push((seg_i, k.to_string(), v.to_string()));
             }
             i += 1;
             continue;
         }
+
+        let Some(base) = rw.prog_basename() else {
+            out.dynamic_cmd_fail = true;
+            out.cmd_start = i;
+            return out;
+        };
+
         if matches!(
             w,
             "{" | "}" | "!" | "then" | "do" | "else" | "if" | "elif" | "while" | "until"
@@ -1095,38 +1919,45 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
             continue;
         }
         if w == "function" {
-            if cmd_words.get(i + 2).is_some_and(|&(_, t)| t == "{") {
+            if cmd_words.get(i + 2).is_some_and(|t| t.text == "{") {
+                out.defined_fn_name = Some(cmd_words[i + 1].text.clone());
                 out.wrapper_strip_indices.push(seg_i);
-                out.wrapper_strip_indices.push(cmd_words[i + 1].0);
-                out.wrapper_strip_indices.push(cmd_words[i + 2].0);
+                out.wrapper_strip_indices.push(cmd_words[i + 1].seg_idx);
+                out.wrapper_strip_indices.push(cmd_words[i + 2].seg_idx);
                 i += 3;
                 continue;
             }
-            if cmd_words.get(i + 1).is_some_and(|&(_, t)| t == "{") {
+            if cmd_words.get(i + 1).is_some_and(|t| t.text == "{") {
                 out.wrapper_strip_indices.push(seg_i);
-                out.wrapper_strip_indices.push(cmd_words[i + 1].0);
+                out.wrapper_strip_indices.push(cmd_words[i + 1].seg_idx);
                 i += 2;
                 continue;
             }
         }
         if w == "coproc" {
             out.wrapper_strip_indices.push(seg_i);
-            if cmd_words.get(i + 2).is_some_and(|&(_, t)| t == "{") {
-                out.wrapper_strip_indices.push(cmd_words[i + 1].0);
-                out.wrapper_strip_indices.push(cmd_words[i + 2].0);
+            if cmd_words.get(i + 2).is_some_and(|t| t.text == "{") {
+                out.wrapper_strip_indices.push(cmd_words[i + 1].seg_idx);
+                out.wrapper_strip_indices.push(cmd_words[i + 2].seg_idx);
                 i += 3;
             } else {
                 i += 1;
             }
             continue;
         }
-        match command_basename(w) {
+        if defined_fns.contains(base) && i + 1 < cmd_words.len() {
+            out.wrapper_strip_indices.push(seg_i);
+            i += 1;
+            continue;
+        }
+
+        match base {
             "command" | "builtin" | "nohup" | "time" | "setsid" => {
                 out.wrapper_strip_indices.push(seg_i);
                 i += 1;
-                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
-                    let flag_seg = cmd_words[i].0;
-                    let flag = cmd_words[i].1;
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let flag_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.as_str();
                     out.wrapper_strip_indices.push(flag_seg);
                     i += 1;
                     if flag == "--" {
@@ -1137,16 +1968,17 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
             "exec" => {
                 out.wrapper_strip_indices.push(seg_i);
                 i += 1;
-                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
-                    let (f_seg, flag) = cmd_words[i];
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.as_str();
                     out.wrapper_strip_indices.push(f_seg);
                     if flag == "--" {
                         i += 1;
                         break;
                     }
                     if flag == "-a" {
-                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
-                            out.wrapper_strip_indices.push(n_seg);
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
                         }
                         i += 2;
                     } else {
@@ -1158,25 +1990,76 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
                 out.wrapper_strip_indices.push(seg_i);
                 i += 1;
                 while i < cmd_words.len() {
-                    let (f_seg, tok) = cmd_words[i];
+                    let f_seg = cmd_words[i].seg_idx;
+                    let tok = cmd_words[i].text.as_str();
                     if tok == "--" {
                         out.wrapper_strip_indices.push(f_seg);
                         i += 1;
                         break;
                     }
-                    if matches!(tok, "-u" | "--unset" | "-S" | "--split-string" | "-a" | "--argv0")
+                    if matches!(tok, "-S" | "--split-string") {
+                        out.wrapper_strip_indices.push(f_seg);
+                        if let Some(arg_w) = cmd_words.get(i + 1) {
+                            if arg_w.dynamic_prog {
+                                out.dynamic_cmd_fail = true;
+                            } else {
+                                let rest = if i + 2 <= cmd_words.len() {
+                                    &cmd_words[i + 2..]
+                                } else {
+                                    &[]
+                                };
+                                out.env_split_script =
+                                    Some(build_env_split_command(&arg_w.text, rest));
+                            }
+                        } else {
+                            out.dynamic_cmd_fail = true;
+                        }
+                        out.cmd_start = cmd_words.len();
+                        return out;
+                    }
+                    if let Some(attached) = tok
+                        .strip_prefix("--split-string=")
+                        .or_else(|| extract_env_short_split(tok))
                     {
                         out.wrapper_strip_indices.push(f_seg);
-                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
-                            out.wrapper_strip_indices.push(n_seg);
+                        if attached.is_empty() {
+                            if let Some(arg_w) = cmd_words.get(i + 1) {
+                                if arg_w.dynamic_prog {
+                                    out.dynamic_cmd_fail = true;
+                                } else {
+                                    let rest = if i + 2 <= cmd_words.len() {
+                                        &cmd_words[i + 2..]
+                                    } else {
+                                        &[]
+                                    };
+                                    out.env_split_script =
+                                        Some(build_env_split_command(&arg_w.text, rest));
+                                }
+                            } else {
+                                out.dynamic_cmd_fail = true;
+                            }
+                        } else if cmd_words[i].dynamic_prog {
+                            out.dynamic_cmd_fail = true;
+                        } else {
+                            let rest = &cmd_words[i + 1..];
+                            out.env_split_script =
+                                Some(build_env_split_command(attached, rest));
+                        }
+                        out.cmd_start = cmd_words.len();
+                        return out;
+                    }
+                    if matches!(tok, "-u" | "--unset" | "-a" | "--argv0") {
+                        out.wrapper_strip_indices.push(f_seg);
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
                         }
                         i += 2;
                     } else if matches!(tok, "-C" | "--chdir") {
-                        let nxt = cmd_words.get(i + 1).copied();
+                        let nxt = cmd_words.get(i + 1);
                         out.chdir_ops.push((
                             f_seg,
-                            nxt.map(|(ns, _)| ns),
-                            nxt.map(|(_, d)| d).unwrap_or(""),
+                            nxt.map(|n| n.seg_idx),
+                            nxt.map(|n| n.text.clone()).unwrap_or_default(),
                         ));
                         i += 2;
                     } else if let Some(dir) = tok
@@ -1184,11 +2067,11 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
                         .filter(|r| !r.is_empty())
                         .or_else(|| tok.strip_prefix("--chdir="))
                     {
-                        out.chdir_ops.push((f_seg, None, dir));
+                        out.chdir_ops.push((f_seg, None, dir.to_string()));
                         i += 1;
-                    } else if is_env_assignment(tok) {
+                    } else if !cmd_words[i].dynamic_prog && is_env_assignment(tok) {
                         if let Some((k, v)) = split_shell_assignment(tok) {
-                            out.assign_indices.push((f_seg, k, v));
+                            out.assign_indices.push((f_seg, k.to_string(), v.to_string()));
                         }
                         i += 1;
                     } else if tok.starts_with('-') {
@@ -1202,19 +2085,20 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
             "sudo" => {
                 out.wrapper_strip_indices.push(seg_i);
                 i += 1;
-                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
-                    let (f_seg, flag) = cmd_words[i];
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.as_str();
                     if flag == "--" {
                         out.wrapper_strip_indices.push(f_seg);
                         i += 1;
                         break;
                     }
                     if matches!(flag, "-D" | "--chdir") {
-                        let nxt = cmd_words.get(i + 1).copied();
+                        let nxt = cmd_words.get(i + 1);
                         out.chdir_ops.push((
                             f_seg,
-                            nxt.map(|(ns, _)| ns),
-                            nxt.map(|(_, d)| d).unwrap_or(""),
+                            nxt.map(|n| n.seg_idx),
+                            nxt.map(|n| n.text.clone()).unwrap_or_default(),
                         ));
                         i += 2;
                     } else if let Some(dir) = flag
@@ -1222,7 +2106,7 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
                         .filter(|r| !r.is_empty())
                         .or_else(|| flag.strip_prefix("--chdir="))
                     {
-                        out.chdir_ops.push((f_seg, None, dir));
+                        out.chdir_ops.push((f_seg, None, dir.to_string()));
                         i += 1;
                     } else if matches!(
                         flag,
@@ -1248,8 +2132,8 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
                             | "--command-timeout"
                     ) {
                         out.wrapper_strip_indices.push(f_seg);
-                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
-                            out.wrapper_strip_indices.push(n_seg);
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
                         }
                         i += 2;
                     } else {
@@ -1261,41 +2145,42 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
             "timeout" => {
                 out.wrapper_strip_indices.push(seg_i);
                 i += 1;
-                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
-                    let (f_seg, flag) = cmd_words[i];
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.as_str();
                     out.wrapper_strip_indices.push(f_seg);
                     if flag == "--" {
                         i += 1;
                         break;
                     }
                     if matches!(flag, "-s" | "--signal" | "-k" | "--kill-after") {
-                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
-                            out.wrapper_strip_indices.push(n_seg);
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
                         }
                         i += 2;
                     } else {
                         i += 1;
                     }
                 }
-                // Consume mandatory DURATION operand before COMMAND.
-                if let Some(&(dur_seg, _)) = cmd_words.get(i) {
-                    out.wrapper_strip_indices.push(dur_seg);
+                if let Some(dur) = cmd_words.get(i) {
+                    out.wrapper_strip_indices.push(dur.seg_idx);
                     i += 1;
                 }
             }
             "nice" => {
                 out.wrapper_strip_indices.push(seg_i);
                 i += 1;
-                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
-                    let (f_seg, flag) = cmd_words[i];
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.as_str();
                     out.wrapper_strip_indices.push(f_seg);
                     if flag == "--" {
                         i += 1;
                         break;
                     }
                     if matches!(flag, "-n" | "--adjustment") {
-                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
-                            out.wrapper_strip_indices.push(n_seg);
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
                         }
                         i += 2;
                     } else {
@@ -1306,16 +2191,17 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
             "stdbuf" => {
                 out.wrapper_strip_indices.push(seg_i);
                 i += 1;
-                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
-                    let (f_seg, flag) = cmd_words[i];
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.as_str();
                     out.wrapper_strip_indices.push(f_seg);
                     if flag == "--" {
                         i += 1;
                         break;
                     }
                     if matches!(flag, "-i" | "--input" | "-o" | "--output" | "-e" | "--error") {
-                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
-                            out.wrapper_strip_indices.push(n_seg);
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
                         }
                         i += 2;
                     } else {
@@ -1326,16 +2212,17 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
             "ionice" => {
                 out.wrapper_strip_indices.push(seg_i);
                 i += 1;
-                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
-                    let (f_seg, flag) = cmd_words[i];
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.as_str();
                     out.wrapper_strip_indices.push(f_seg);
                     if flag == "--" {
                         i += 1;
                         break;
                     }
                     if matches!(flag, "-c" | "--class" | "-n" | "--classdata" | "-p" | "--pid") {
-                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
-                            out.wrapper_strip_indices.push(n_seg);
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
                         }
                         i += 2;
                     } else {
@@ -1347,8 +2234,9 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
                 out.uses_xargs = true;
                 out.wrapper_strip_indices.push(seg_i);
                 i += 1;
-                while i < cmd_words.len() && cmd_words[i].1.starts_with('-') {
-                    let (f_seg, flag) = cmd_words[i];
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.as_str();
                     out.wrapper_strip_indices.push(f_seg);
                     if flag == "--" {
                         i += 1;
@@ -1372,8 +2260,8 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
                             | "--max-lines"
                             | "--replace"
                     ) {
-                        if let Some(&(n_seg, _)) = cmd_words.get(i + 1) {
-                            out.wrapper_strip_indices.push(n_seg);
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
                         }
                         i += 2;
                     } else {
@@ -1388,135 +2276,140 @@ fn scan_cmd_prefix<'a>(cmd_words: &[(usize, &'a str)]) -> PrefixScan<'a> {
     out
 }
 
-fn find_cmd_start(words: &[&str]) -> usize {
-    let pairs: Vec<(usize, &str)> = words.iter().copied().enumerate().collect();
-    scan_cmd_prefix(&pairs).cmd_start
+#[derive(Debug)]
+enum NestedShellTarget {
+    InlineScript(String),
+    ScriptFile { path: String, source_in_place: bool },
+    Stdin,
+    DynamicFail,
 }
 
-/// Extract the inline command string when a segment invokes `eval <args...>` or
-/// `sh`/`bash`/`dash`/`zsh` `-c <script>` so nested publish invocations cannot
-/// hide inside a subshell wrapper.
-fn extract_nested_shell_script(words: &[&str], cmd_start: usize) -> Option<String> {
-    let prog = command_basename(words.get(cmd_start)?);
+/// Inspect shell/source invocations (`eval`, `.`, `source`, `sh`/`bash`/`dash`/`zsh`/`ksh`
+/// with `-c`, `-o`/`+o`, `-O`/`+O`, positional script files, or stdin).
+fn classify_shell_invocation(
+    cmd_words: &[ResolvedWord],
+    cmd_start: usize,
+) -> Option<NestedShellTarget> {
+    let prog_rw = cmd_words.get(cmd_start)?;
+    let prog = prog_rw.prog_basename()?;
     if prog == "eval" {
-        let rest = &words[cmd_start + 1..];
-        let rest = rest.strip_prefix(&["--"]).unwrap_or(rest);
+        let mut rest = &cmd_words[cmd_start + 1..];
+        if rest.first().is_some_and(|w| w.text == "--") {
+            rest = &rest[1..];
+        }
         if rest.is_empty() {
             return None;
         }
-        return Some(rest.join(" "));
+        if rest.iter().any(|w| w.dynamic_prog) {
+            return Some(NestedShellTarget::DynamicFail);
+        }
+        let joined = rest
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(NestedShellTarget::InlineScript(joined));
     }
-    if matches!(prog, "sh" | "bash" | "dash" | "zsh") {
+    if matches!(prog, "." | "source") {
         let mut j = cmd_start + 1;
-        while j < words.len() {
-            let w = words[j];
+        if cmd_words.get(j).is_some_and(|w| w.text == "--") {
+            j += 1;
+        }
+        let Some(target) = cmd_words.get(j) else {
+            return Some(NestedShellTarget::DynamicFail);
+        };
+        if target.dynamic_prog {
+            return Some(NestedShellTarget::DynamicFail);
+        }
+        return Some(NestedShellTarget::ScriptFile {
+            path: target.text.clone(),
+            source_in_place: true,
+        });
+    }
+    if matches!(prog, "sh" | "bash" | "dash" | "zsh" | "ksh") {
+        let mut j = cmd_start + 1;
+        let mut stdin_flag = false;
+        while j < cmd_words.len() {
+            let rw = &cmd_words[j];
+            let w = rw.text.as_str();
             if w == "--" {
+                j += 1;
                 break;
             }
-            if matches!(w, "-o" | "+o" | "--rcfile" | "--init-file") {
+            if matches!(w, "--rcfile" | "--init-file") {
                 j += 2;
                 continue;
             }
             if w == "-c" {
-                return words.get(j + 1).map(|s| (*s).to_string());
+                let Some(scr) = cmd_words.get(j + 1) else {
+                    return Some(NestedShellTarget::DynamicFail);
+                };
+                if scr.dynamic_prog {
+                    return Some(NestedShellTarget::DynamicFail);
+                }
+                return Some(NestedShellTarget::InlineScript(scr.text.clone()));
             }
-            if w.starts_with('-') && !w.starts_with("--") && w.len() > 1 {
+            if (w.starts_with('-') || w.starts_with('+')) && !w.starts_with("--") && w.len() > 1 {
+                let is_minus = w.starts_with('-');
                 let bytes = w.as_bytes();
                 let mut k = 1usize;
                 while k < bytes.len() {
-                    if bytes[k] == b'o' {
+                    if bytes[k] == b'o' || bytes[k] == b'O' {
                         if k + 1 == bytes.len() {
                             j += 1;
                         }
                         break;
                     }
-                    if bytes[k] == b'c' {
-                        if k + 1 < bytes.len() {
-                            return Some(w[k + 1..].to_string());
+                    if is_minus && bytes[k] == b'c' {
+                        if rw.dynamic_prog {
+                            return Some(NestedShellTarget::DynamicFail);
                         }
-                        return words.get(j + 1).map(|s| (*s).to_string());
+                        if k + 1 < bytes.len() {
+                            return Some(NestedShellTarget::InlineScript(w[k + 1..].to_string()));
+                        }
+                        let Some(scr) = cmd_words.get(j + 1) else {
+                            return Some(NestedShellTarget::DynamicFail);
+                        };
+                        if scr.dynamic_prog {
+                            return Some(NestedShellTarget::DynamicFail);
+                        }
+                        return Some(NestedShellTarget::InlineScript(scr.text.clone()));
+                    }
+                    if is_minus && bytes[k] == b's' {
+                        stdin_flag = true;
                     }
                     k += 1;
                 }
                 j += 1;
                 continue;
             }
-            if w.starts_with('+') || w.starts_with("--") {
+            if w.starts_with("--") {
                 j += 1;
                 continue;
             }
             break;
         }
+        if !stdin_flag {
+            if let Some(script_rw) = cmd_words.get(j) {
+                if script_rw.text != "-" {
+                    if script_rw.dynamic_prog {
+                        return Some(NestedShellTarget::DynamicFail);
+                    }
+                    return Some(NestedShellTarget::ScriptFile {
+                        path: script_rw.text.clone(),
+                        source_in_place: false,
+                    });
+                }
+            }
+        }
+        return Some(NestedShellTarget::Stdin);
     }
     None
 }
 
-fn segment_is_publish_depth(words: &[&str], depth: usize) -> bool {
-    let i = find_cmd_start(words);
-    let Some(&prog) = words.get(i) else {
-        return false;
-    };
-    match command_basename(prog) {
-        "gh" => {
-            let j = skip_gh_global_opts(words, i + 1);
-            let Some(&sub) = words.get(j) else {
-                return false;
-            };
-            if sub == "api" {
-                return true;
-            }
-            if GH_SCOPED_RESOURCES.contains(&sub) {
-                let k = skip_gh_global_opts(words, j + 1);
-                let Some(&act) = words.get(k) else {
-                    return false;
-                };
-                if matches!(act, "-h" | "--help") || GH_READONLY_ACTIONS.contains(&act) {
-                    return false;
-                }
-                return true;
-            }
-            false
-        }
-        "git" => {
-            let j = skip_git_global_opts(words, i + 1);
-            words
-                .get(j)
-                .is_some_and(|sub| GIT_PUBLISH.contains(sub))
-        }
-        _ if depth < 4 => extract_nested_shell_script(words, i)
-            .is_some_and(|inner| command_has_publish_depth(&inner, depth + 1)),
-        _ => false,
-    }
-}
-
-fn command_has_publish_depth(cmd: &str, depth: usize) -> bool {
-    if depth > 4 {
-        return false;
-    }
-    let parsed = parse_shell(cmd);
-    let mut cur_seg: Vec<ShellTok> = Vec::new();
-    for tok in parsed.toks {
-        if let ShellTok::Op(ref op) = tok {
-            if is_separator_op(op) {
-                let cmd_words = segment_command_words(&cur_seg);
-                let words: Vec<&str> = cmd_words.iter().map(|&(_, w)| w).collect();
-                if segment_is_publish_depth(&words, depth) {
-                    return true;
-                }
-                cur_seg.clear();
-                continue;
-            }
-        }
-        cur_seg.push(tok);
-    }
-    let cmd_words = segment_command_words(&cur_seg);
-    let words: Vec<&str> = cmd_words.iter().map(|&(_, w)| w).collect();
-    segment_is_publish_depth(&words, depth)
-}
-
 #[cfg(test)]
 fn is_publish_command(cmd: &str) -> bool {
-    command_has_publish_depth(cmd, 0)
+    bash_texts(cmd, Path::new("/"), Path::new("/")).is_some()
 }
 
 fn expand_path(path: &str, cwd: &Path, home: &Path, cwd_known: bool) -> Result<PathBuf, String> {
@@ -1537,6 +2430,11 @@ fn expand_path(path: &str, cwd: &Path, home: &Path, cwd_known: bool) -> Result<P
         return Err(
             "publish command body path via command substitution cannot be inspected (fail closed)"
                 .to_string(),
+        );
+    }
+    if p.contains(['*', '?', '[']) {
+        return Err(
+            "publish command body path uses wildcard pattern (fail closed)".to_string(),
         );
     }
     let expanded: PathBuf = if let Some(rest) = p.strip_prefix("~/") {
@@ -1584,11 +2482,18 @@ fn expand_path(path: &str, cwd: &Path, home: &Path, cwd_known: bool) -> Result<P
     }
 }
 
-fn read_file_checked(
+#[derive(Clone, Debug)]
+enum StagedFile {
+    Known(String),
+    Unknown,
+}
+
+fn read_file_with_staged(
     path: &str,
     cwd: &Path,
     home: &Path,
     cwd_known: bool,
+    staged: &std::collections::BTreeMap<PathBuf, StagedFile>,
 ) -> (Option<String>, Option<String>) {
     let full = match expand_path(path, cwd, home, cwd_known) {
         Ok(p) => p,
@@ -1596,6 +2501,15 @@ fn read_file_checked(
     };
     if full == Path::new("/dev/null") {
         return (None, None);
+    }
+    if let Some(st) = staged.get(&full) {
+        return match st {
+            StagedFile::Known(s) => (Some(s.clone()), None),
+            StagedFile::Unknown => (
+                None,
+                Some("publish command body file comes from dynamic staged output (fail closed)".to_string()),
+            ),
+        };
     }
     let meta = match fs::metadata(&full) {
         Ok(m) => m,
@@ -1635,9 +2549,6 @@ fn read_file_checked(
     (Some(text), extra)
 }
 
-/// Recognize file-reading flags including Git `parse_options()` prefix
-/// abbreviations (`--f`, `--fi`, `--fil`, `--file` across `commit`/`tag`/`notes`,
-/// plus `-t` / `--te`..`--template` on `git commit`).
 fn is_file_flag(flag: &str, is_git: bool, git_subcmd: &str) -> bool {
     if FILE_FLAGS.contains(&flag) {
         return true;
@@ -1654,9 +2565,6 @@ fn is_file_flag(flag: &str, is_git: bool, git_subcmd: &str) -> bool {
     false
 }
 
-/// Parse combined short Git options ending in or containing `-F` (or `-t` on
-/// `git commit`), returning `Some(None)` when the file path is in the next
-/// token (`-aF msg.txt`) and `Some(Some(rest))` when attached (`-aFmsg.txt`).
 fn split_short_git_file_cluster<'a>(
     tok: &'a str,
     is_git: bool,
@@ -1868,40 +2776,713 @@ fn apply_git_work_tree(cmd_cwd: &Path, cmd_cwd_known: bool, wt: &Path) -> (PathB
     }
 }
 
-/// Inspect a `Bash` command across segments:
-/// - Returns `None` when no segment is a publish command.
-/// - Tracks working-directory changes from `cd`/`pushd`/`popd` across segments,
-///   wrapper `env -C`/`--chdir`, and `git` global `-C` / `--work-tree` /
-///   `--git-dir` / `-c core.worktree` / `GIT_DIR` / `GIT_WORK_TREE` overrides
-///   (strictly before the `git` subcommand, matching Git's `setup_work_tree`
-///   prefix preservation for `commit` vs no-worktree `tag`/`notes`) so relative
-///   body files and shell `<` input redirections resolve to the exact file the
-///   runtime will open (BLK-1).
-/// - Strips local filesystem paths passed to `cd`/`pushd`/`env -C`/`git -C`/
-///   `--git-dir`/`--work-tree` and `--body-file`/`-F` flags from the scanned
-///   command text so clean files under operator/server `TMPDIR` paths pass
-///   (BLK-3), while reading and scanning every referenced body file / heredoc /
-///   here-string / redirected input file and failing closed on stdin (`-`) or
-///   unquoted command substitutions.
-fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, Vec<String>)> {
-    bash_texts_inner(cmd, base_cwd, home, true, 0)
+fn parse_git_config_aliases(content: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut in_alias = false;
+    for raw_line in content.lines() {
+        let mut rest = raw_line.trim();
+        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix('[') {
+            let Some((hdr, tail)) = after_open.split_once(']') else {
+                break;
+            };
+            in_alias = hdr.trim().eq_ignore_ascii_case("alias");
+            rest = tail.trim();
+            if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+                continue;
+            }
+        }
+        if !in_alias {
+            continue;
+        }
+        if let Some((k, v)) = rest.split_once('=') {
+            if let Ok(parsed) = parse_git_config_value(v) {
+                let key = k.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    out.insert(key, parsed);
+                }
+            }
+        }
+    }
+    out
 }
 
-fn bash_texts_inner(
-    cmd: &str,
-    base_cwd: &Path,
+fn load_disk_git_aliases(
+    git_dir: Option<&Path>,
     home: &Path,
-    initial_cwd_known: bool,
+    var_env: &std::collections::BTreeMap<String, VarVal>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut candidates = Vec::new();
+    if home.is_absolute() {
+        candidates.push(home.join(".config/git/config"));
+        candidates.push(home.join(".gitconfig"));
+    }
+    if let Some(VarVal::Literal(glob_cfg)) = var_env.get("GIT_CONFIG_GLOBAL") {
+        let p = PathBuf::from(glob_cfg);
+        if p.is_absolute() {
+            candidates.push(p);
+        }
+    }
+    if let Some(gd) = git_dir {
+        if let Ok(real_gd) = resolve_git_dir_entry(gd) {
+            let commondir_file = real_gd.join("commondir");
+            if let Ok(raw_common) = fs::read_to_string(&commondir_file) {
+                let trimmed = raw_common.trim();
+                if !trimmed.is_empty() {
+                    let common_gd = if Path::new(trimmed).is_absolute() {
+                        PathBuf::from(trimmed)
+                    } else {
+                        real_gd.join(trimmed)
+                    };
+                    candidates.push(common_gd.join("config"));
+                }
+            }
+            candidates.push(real_gd.join("config"));
+        }
+    }
+    for cfg_path in candidates {
+        if let Ok(content) = fs::read_to_string(&cfg_path) {
+            out.extend(parse_git_config_aliases(&content));
+        }
+    }
+    out
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        return t[1..t.len() - 1].replace("''", "'");
+    }
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let mut out = String::new();
+        let mut chars = t[1..t.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    t.to_string()
+}
+
+fn parse_gh_config_aliases(content: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut in_aliases = false;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+        if !indented {
+            in_aliases = trimmed == "aliases:" || trimmed.starts_with("aliases: #");
+            continue;
+        }
+        if !in_aliases {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = unquote_yaml_scalar(k);
+            let val = unquote_yaml_scalar(v);
+            if !key.is_empty() && !val.is_empty() {
+                out.insert(key, val);
+            }
+        }
+    }
+    out
+}
+
+fn load_disk_gh_aliases(
+    home: &Path,
+    seg_env: &std::collections::BTreeMap<String, VarVal>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut cfg_dirs = Vec::new();
+    if let Some(VarVal::Literal(d)) = seg_env.get("GH_CONFIG_DIR") {
+        if !d.is_empty() {
+            cfg_dirs.push(PathBuf::from(d));
+        }
+    }
+    if cfg_dirs.is_empty() {
+        if let Ok(env_d) = std::env::var("GH_CONFIG_DIR") {
+            if !env_d.is_empty() {
+                cfg_dirs.push(PathBuf::from(env_d));
+            }
+        }
+    }
+    if let Some(VarVal::Literal(xdg)) = seg_env.get("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            cfg_dirs.push(PathBuf::from(xdg).join("gh"));
+        }
+    }
+    if home.is_absolute() {
+        cfg_dirs.push(home.join(".config/gh"));
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for dir in cfg_dirs.into_iter().rev() {
+        let p = dir.join("config.yml");
+        if let Ok(content) = fs::read_to_string(&p) {
+            out.extend(parse_gh_config_aliases(&content));
+        }
+    }
+    out
+}
+
+fn decode_backslash_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some('0') => {
+                let mut val = 0u32;
+                for _ in 0..3 {
+                    if let Some(&nd) = chars.peek() {
+                        if ('0'..='7').contains(&nd) {
+                            chars.next();
+                            val = (val << 3) | (nd as u32 - '0' as u32);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if val != 0 {
+                    out.push(char::from_u32(val & 0xff).unwrap_or('\u{FFFD}'));
+                }
+            }
+            Some('x') => {
+                let mut val = 0u32;
+                let mut cnt = 0;
+                for _ in 0..2 {
+                    if let Some(&nh) = chars.peek() {
+                        if let Some(d) = nh.to_digit(16) {
+                            chars.next();
+                            val = (val << 4) | d;
+                            cnt += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if cnt > 0 && val != 0 {
+                    out.push((val as u8) as char);
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn format_shell_printf(fmt: &str, args: &[&str]) -> Option<String> {
+    let mut out = String::new();
+    let mut arg_idx = 0usize;
+    loop {
+        let start_arg_idx = arg_idx;
+        let mut chars = fmt.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else if c == '%' {
+                match chars.next() {
+                    Some('%') => out.push('%'),
+                    Some('s') => {
+                        if let Some(&a) = args.get(arg_idx) {
+                            out.push_str(a);
+                            arg_idx += 1;
+                        }
+                    }
+                    Some('b') => {
+                        if let Some(&a) = args.get(arg_idx) {
+                            out.push_str(&decode_backslash_escapes(a));
+                            arg_idx += 1;
+                        }
+                    }
+                    _ => return None,
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        if arg_idx >= args.len() || arg_idx == start_arg_idx {
+            break;
+        }
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_static_segment_stdout(
+    seg: &[ShellTok],
+    cmd_words: &[ResolvedWord],
+    cmd_start: usize,
+    shell_cwd: &Path,
+    home: &Path,
+    shell_cwd_known: bool,
+    staged: &std::collections::BTreeMap<PathBuf, StagedFile>,
+    incoming_pipe: Option<&Option<String>>,
+) -> Option<String> {
+    let prog = cmd_words.get(cmd_start)?.prog_basename()?;
+    if cmd_words[cmd_start..].iter().any(|w| w.dynamic_prog) {
+        return None;
+    }
+    match prog {
+        "echo" => {
+            let mut j = cmd_start + 1;
+            let mut newline = true;
+            let mut escapes = false;
+            while let Some(rw) = cmd_words.get(j) {
+                let w = rw.text.as_str();
+                if w.starts_with('-') && w.len() > 1 && w[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
+                    for c in w[1..].chars() {
+                        match c {
+                            'n' => newline = false,
+                            'e' => escapes = true,
+                            'E' => escapes = false,
+                            _ => {}
+                        }
+                    }
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let joined = cmd_words[j..]
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut out = if escapes {
+                decode_backslash_escapes(&joined)
+            } else {
+                joined
+            };
+            if newline {
+                out.push('\n');
+            }
+            Some(out)
+        }
+        "printf" => {
+            let mut j = cmd_start + 1;
+            if cmd_words.get(j).is_some_and(|w| w.text == "-v") {
+                return None;
+            }
+            if cmd_words.get(j).is_some_and(|w| w.text == "--") {
+                j += 1;
+            }
+            let fmt = cmd_words.get(j)?.text.as_str();
+            let args: Vec<&str> = cmd_words[j + 1..].iter().map(|w| w.text.as_str()).collect();
+            format_shell_printf(fmt, &args)
+        }
+        "cat" => {
+            let mut j = cmd_start + 1;
+            if cmd_words.get(j).is_some_and(|w| w.text == "--") {
+                j += 1;
+            }
+            let pos_args = &cmd_words[j..];
+            if pos_args.iter().any(|w| w.text.starts_with('-') && w.text != "-") {
+                return None;
+            }
+            if !pos_args.is_empty() {
+                let mut acc = String::new();
+                for rw in pos_args {
+                    if rw.text == "-" {
+                        let Some(Some(piped)) = incoming_pipe else {
+                            return None;
+                        };
+                        acc.push_str(piped);
+                    } else {
+                        let (content, err) = read_file_with_staged(
+                            &rw.text,
+                            shell_cwd,
+                            home,
+                            shell_cwd_known,
+                            staged,
+                        );
+                        if err.is_some() {
+                            return None;
+                        }
+                        acc.push_str(&content?);
+                    }
+                }
+                return Some(acc);
+            }
+            let mut si = 0usize;
+            let mut redir_out = String::new();
+            let mut saw_redir = false;
+            while si < seg.len() {
+                match &seg[si] {
+                    ShellTok::Heredoc { body, quoted_delim } => {
+                        if !quoted_delim && has_unquoted_subst_in_heredoc(body) {
+                            return None;
+                        }
+                        saw_redir = true;
+                        redir_out.push_str(body);
+                    }
+                    ShellTok::Op(op) if op == "<<<" => {
+                        if let Some(ShellTok::Word(sw)) = seg.get(si + 1) {
+                            if sw.has_cmd_subst || sw.has_var {
+                                return None;
+                            }
+                            saw_redir = true;
+                            redir_out.push_str(&sw.text);
+                            redir_out.push('\n');
+                            si += 2;
+                            continue;
+                        }
+                    }
+                    ShellTok::Op(op) if op == "<" => {
+                        if let Some(ShellTok::Word(sw)) = seg.get(si + 1) {
+                            let (content, err) = read_file_with_staged(
+                                &sw.text,
+                                shell_cwd,
+                                home,
+                                shell_cwd_known,
+                                staged,
+                            );
+                            if err.is_some() {
+                                return None;
+                            }
+                            saw_redir = true;
+                            redir_out.push_str(&content?);
+                            si += 2;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                si += 1;
+            }
+            if saw_redir {
+                Some(redir_out)
+            } else if let Some(Some(piped)) = incoming_pipe {
+                Some(piped.clone())
+            } else {
+                None
+            }
+        }
+        "tee" => {
+            if let Some(Some(piped)) = incoming_pipe {
+                Some(piped.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_output_redirections(
+    seg: &[ShellTok],
+    cmd_words: &[ResolvedWord],
+    cmd_start: usize,
+    shell_cwd: &Path,
+    home: &Path,
+    shell_cwd_known: bool,
+    static_stdout: &Option<String>,
+    staged: &mut std::collections::BTreeMap<PathBuf, StagedFile>,
+) {
+    let mut si = 0usize;
+    while si < seg.len() {
+        if let ShellTok::Op(op) = &seg[si] {
+            if matches!(op.as_str(), ">" | ">|" | ">>") {
+                let is_append = op == ">>";
+                if let Some(ShellTok::Word(target)) = seg.get(si + 1) {
+                    if let Ok(full) = expand_path(&target.text, shell_cwd, home, shell_cwd_known) {
+                        if full != Path::new("/dev/null") {
+                            let entry = match static_stdout {
+                                Some(s) if !is_append => StagedFile::Known(s.clone()),
+                                Some(s) => match staged.get(&full) {
+                                    Some(StagedFile::Known(prev)) => {
+                                        let mut combined = prev.clone();
+                                        combined.push_str(s);
+                                        StagedFile::Known(combined)
+                                    }
+                                    Some(StagedFile::Unknown) => StagedFile::Unknown,
+                                    None => {
+                                        if let Ok(existing) = fs::read_to_string(&full) {
+                                            let mut combined = existing;
+                                            combined.push_str(s);
+                                            StagedFile::Known(combined)
+                                        } else {
+                                            StagedFile::Known(s.clone())
+                                        }
+                                    }
+                                },
+                                None => StagedFile::Unknown,
+                            };
+                            staged.insert(full, entry);
+                        }
+                    }
+                    si += 2;
+                    continue;
+                }
+            }
+        }
+        si += 1;
+    }
+
+    if let Some(prog_rw) = cmd_words.get(cmd_start) {
+        if prog_rw.prog_basename() == Some("tee") {
+            let mut append = false;
+            let mut j = cmd_start + 1;
+            while let Some(rw) = cmd_words.get(j) {
+                if rw.text == "--" {
+                    j += 1;
+                    break;
+                }
+                if rw.text == "-a" || rw.text == "--append" {
+                    append = true;
+                    j += 1;
+                } else if rw.text.starts_with('-') {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            for rw in &cmd_words[j..] {
+                if let Ok(full) = expand_path(&rw.text, shell_cwd, home, shell_cwd_known) {
+                    if full != Path::new("/dev/null") {
+                        let entry = match static_stdout {
+                            Some(s) if !append => StagedFile::Known(s.clone()),
+                            Some(s) => match staged.get(&full) {
+                                Some(StagedFile::Known(prev)) => {
+                                    let mut combined = prev.clone();
+                                    combined.push_str(s);
+                                    StagedFile::Known(combined)
+                                }
+                                _ => StagedFile::Known(s.clone()),
+                            },
+                            None => StagedFile::Unknown,
+                        };
+                        staged.insert(full, entry);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ShellEvalState {
+    shell_cwd: PathBuf,
+    shell_cwd_known: bool,
+    var_env: std::collections::BTreeMap<String, VarVal>,
+    defined_fns: std::collections::BTreeSet<String>,
+    git_aliases: std::collections::BTreeMap<String, String>,
+    gh_aliases: std::collections::BTreeMap<String, String>,
+    staged_files: std::collections::BTreeMap<PathBuf, StagedFile>,
+    var_texts: Vec<String>,
+    assigned_vals: Vec<String>,
+    texts: Vec<String>,
+    hits: Vec<String>,
+    files: Vec<(String, PathBuf, bool)>,
+    saw_publish: bool,
+}
+
+impl ShellEvalState {
+    fn push_hit(&mut self, msg: impl Into<String>) {
+        self.saw_publish = true;
+        let m = msg.into();
+        if !self.hits.contains(&m) {
+            self.hits.push(m);
+        }
+    }
+
+    fn record_assignment_text(&mut self, ident: &str, val: &str) {
+        if !is_local_path_env_var(ident) {
+            self.var_texts.push(val.to_string());
+            self.assigned_vals.push(val.to_string());
+        }
+    }
+}
+
+fn splice_tokens_at_word(
+    seg: &[ShellTok],
+    target_seg_idx: usize,
+    replacement_words: &[String],
+) -> Vec<ShellTok> {
+    let mut out = Vec::with_capacity(seg.len() + replacement_words.len());
+    for (idx, tok) in seg.iter().enumerate() {
+        if idx == target_seg_idx {
+            for rw in replacement_words {
+                out.push(ShellTok::Word(ShellWord::literal(rw.clone())));
+            }
+        } else {
+            out.push(tok.clone());
+        }
+    }
+    out
+}
+
+fn parse_alias_expansion_words(expansion: &str) -> Option<Vec<String>> {
+    let p = parse_shell(expansion);
+    if p.unclosed_quote || p.unquoted_subst {
+        return None;
+    }
+    let mut out = Vec::new();
+    for t in p.toks {
+        match t {
+            ShellTok::Word(sw) if !sw.has_cmd_subst && !sw.has_var && !sw.has_glob => {
+                out.push(sw.text);
+            }
+            _ => return None,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn is_gh_positional_file_command(sub: &str, act: &str) -> bool {
+    (sub == "gist" && matches!(act, "create" | "new" | "edit"))
+        || (sub == "release" && matches!(act, "create" | "new" | "upload"))
+}
+
+fn gh_flag_takes_value(sub: &str, act: &str, flag: &str) -> Option<bool> {
+    // Returns Some(is_file_path) when `flag` consumes the next word, None when boolean/unknown.
+    if matches!(flag, "-R" | "--repo" | "-H" | "--hostname") {
+        return Some(false);
+    }
+    match (sub, act) {
+        ("gist", "create" | "new") => match flag {
+            "-d" | "--desc" | "-f" | "--filename" => Some(false),
+            _ => None,
+        },
+        ("gist", "edit") => match flag {
+            "-a" | "--add" => Some(true),
+            "-d" | "--desc" | "-f" | "--filename" | "-r" | "--remove" => Some(false),
+            _ => None,
+        },
+        ("release", "create" | "new") => match flag {
+            "--discussion-category"
+            | "-n"
+            | "--notes"
+            | "--notes-start-tag"
+            | "--target"
+            | "-t"
+            | "--title" => Some(false),
+            _ => None,
+        },
+        ("release", "upload") => None,
+        _ => None,
+    }
+}
+
+fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, Vec<String>)> {
+    let mut state = ShellEvalState {
+        shell_cwd: base_cwd.to_path_buf(),
+        shell_cwd_known: true,
+        ..Default::default()
+    };
+    eval_shell_into(cmd, home, &mut state, 0);
+    if !state.saw_publish {
+        return None;
+    }
+    let mut texts = state.var_texts;
+    texts.extend(state.texts);
+    if state.assigned_vals.len() >= 2 {
+        let mut concat = String::new();
+        for val in &state.assigned_vals {
+            if concat.len() + val.len() <= 65_536 {
+                concat.push_str(val);
+            }
+        }
+        if !concat.is_empty() {
+            texts.push(concat);
+        }
+    }
+    for (f, f_cwd, f_cwd_known) in state.files {
+        let (content, err_hit) =
+            read_file_with_staged(&f, &f_cwd, home, f_cwd_known, &state.staged_files);
+        if let Some(text) = content {
+            texts.push(text);
+        }
+        if let Some(reason) = err_hit {
+            if !state.hits.contains(&reason) {
+                state.hits.push(reason);
+            }
+        }
+    }
+    Some((texts, state.hits))
+}
+
+fn run_nested_child_script(
+    script: &str,
+    child_cwd: &Path,
+    child_cwd_known: bool,
+    source_in_place: bool,
+    home: &Path,
+    parent: &mut ShellEvalState,
     depth: usize,
-) -> Option<(Vec<String>, Vec<String>)> {
-    if depth > 4 {
-        return Some((
-            Vec::new(),
-            vec![
-                "publish command nesting depth exceeded static inspection limit (fail closed)"
-                    .to_string(),
-            ],
-        ));
+) {
+    if source_in_place {
+        parent.shell_cwd = child_cwd.to_path_buf();
+        parent.shell_cwd_known = child_cwd_known;
+        eval_shell_into(script, home, parent, depth + 1);
+    } else {
+        let mut child = ShellEvalState {
+            shell_cwd: child_cwd.to_path_buf(),
+            shell_cwd_known: child_cwd_known,
+            var_env: parent.var_env.clone(),
+            defined_fns: parent.defined_fns.clone(),
+            git_aliases: parent.git_aliases.clone(),
+            gh_aliases: parent.gh_aliases.clone(),
+            staged_files: parent.staged_files.clone(),
+            ..Default::default()
+        };
+        eval_shell_into(script, home, &mut child, depth + 1);
+        parent.staged_files = child.staged_files;
+        if child.saw_publish {
+            parent.saw_publish = true;
+            parent.var_texts.extend(child.var_texts);
+            parent.assigned_vals.extend(child.assigned_vals);
+            parent.texts.extend(child.texts);
+            parent.files.extend(child.files);
+            for h in child.hits {
+                parent.push_hit(h);
+            }
+        }
+    }
+}
+
+fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: usize) {
+    if depth > 5 {
+        state.push_hit(
+            "publish command nesting depth exceeded static inspection limit (fail closed)",
+        );
+        return;
     }
     let parsed = parse_shell(cmd);
     let mut segments: Vec<(Vec<ShellTok>, Option<String>)> = Vec::new();
@@ -1909,9 +3490,7 @@ fn bash_texts_inner(
     for tok in parsed.toks {
         if let ShellTok::Op(ref op) = tok {
             if is_separator_op(op) {
-                if !cur_seg.is_empty() {
-                    segments.push((std::mem::take(&mut cur_seg), Some(op.clone())));
-                }
+                segments.push((std::mem::take(&mut cur_seg), Some(op.clone())));
                 continue;
             }
         }
@@ -1921,54 +3500,55 @@ fn bash_texts_inner(
         segments.push((cur_seg, None));
     }
 
-    let seg_cmd_words: Vec<Vec<(usize, &str)>> = segments
-        .iter()
-        .map(|(seg, _)| segment_command_words(seg))
-        .collect();
-
-    let seg_is_pub: Vec<bool> = seg_cmd_words
-        .iter()
-        .map(|cw| {
-            let words: Vec<&str> = cw.iter().map(|&(_, w)| w).collect();
-            segment_is_publish_depth(&words, depth)
-        })
-        .collect();
-
-    if !seg_is_pub.iter().any(|&b| b) {
-        return None;
-    }
-
-    let mut texts: Vec<String> = Vec::new();
-    let mut assigned_vals: Vec<String> = Vec::new();
-    let mut hits: Vec<String> = Vec::new();
-    let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
-
-    if parsed.unclosed_quote || parsed.unquoted_subst {
-        hits.push(
-            "publish command body via stdin/command substitution cannot be inspected (fail closed)"
-                .to_string(),
-        );
-    }
-
-    let mut shell_cwd = base_cwd.to_path_buf();
-    let mut shell_cwd_known = initial_cwd_known;
+    type SubshellSnapshot = (
+        std::collections::BTreeMap<String, VarVal>,
+        PathBuf,
+        bool,
+        std::collections::BTreeMap<String, String>,
+        std::collections::BTreeMap<String, String>,
+    );
+    let mut subshell_stack: Vec<SubshellSnapshot> = Vec::new();
     let mut in_array_assign = false;
+    let mut prev_pipe_stdout: Option<Option<String>> = None;
 
-    for (seg_idx, (seg, trailing_op)) in segments.iter().enumerate() {
-        let cmd_words = &seg_cmd_words[seg_idx];
-        let words_only: Vec<&str> = cmd_words.iter().map(|&(_, w)| w).collect();
-        let prefix = scan_cmd_prefix(cmd_words);
-        let cmd_start = prefix.cmd_start;
-        let prog = words_only
-            .get(cmd_start)
-            .copied()
-            .map(command_basename)
-            .unwrap_or("");
+    for (orig_seg, trailing_op) in &segments {
+        let incoming_pipe = prev_pipe_stdout.take();
+
+        if orig_seg.is_empty() {
+            match trailing_op.as_deref() {
+                Some("(") if !in_array_assign => {
+                    subshell_stack.push((
+                        state.var_env.clone(),
+                        state.shell_cwd.clone(),
+                        state.shell_cwd_known,
+                        state.git_aliases.clone(),
+                        state.gh_aliases.clone(),
+                    ));
+                }
+                Some(")") => {
+                    if in_array_assign {
+                        in_array_assign = false;
+                    } else if let Some((ve, sc, sk, ga, gha)) = subshell_stack.pop() {
+                        state.var_env = ve;
+                        state.shell_cwd = sc;
+                        state.shell_cwd_known = sk;
+                        state.git_aliases = ga;
+                        state.gh_aliases = gha;
+                    }
+                }
+                Some("|" | "|&") => {
+                    prev_pipe_stdout = Some(None);
+                }
+                _ => {}
+            }
+            continue;
+        }
 
         if in_array_assign {
-            for &(_, w) in cmd_words {
-                texts.push(w.to_string());
-                assigned_vals.push(w.to_string());
+            let raw_words = segment_raw_command_words(orig_seg);
+            for &(_, sw) in &raw_words {
+                state.var_texts.push(sw.text.clone());
+                state.assigned_vals.push(sw.text.clone());
             }
             if trailing_op.as_deref() == Some(")") {
                 in_array_assign = false;
@@ -1976,93 +3556,1154 @@ fn bash_texts_inner(
             continue;
         }
 
-        // Track `cd` / `pushd` / `popd` working-directory updates for subsequent segments.
-        if prog == "popd" {
-            shell_cwd_known = false;
-            continue;
+        // Check `f() { ...` POSIX function definition syntax: segment ending in `(` with single ident word
+        if trailing_op.as_deref() == Some("(") {
+            let raw_w = segment_raw_command_words(orig_seg);
+            if raw_w.len() == 1 && is_valid_shell_ident(&raw_w[0].1.text) {
+                state.defined_fns.insert(raw_w[0].1.text.clone());
+                continue;
+            }
+            if raw_w
+                .last()
+                .is_some_and(|(_, sw)| sw.text.ends_with('=') && split_shell_assignment(&sw.text).is_some())
+            {
+                for (_, sw) in &raw_w {
+                    if let Some((id, _)) = split_shell_assignment(&sw.text) {
+                        state.var_env.insert(id.to_string(), VarVal::Dynamic);
+                    }
+                }
+                in_array_assign = true;
+                continue;
+            }
         }
-        if matches!(prog, "cd" | "pushd") {
-            let mut arg_idx = cmd_start + 1;
-            while arg_idx < words_only.len() && words_only[arg_idx].starts_with('-') {
-                if words_only[arg_idx] == "-" || words_only[arg_idx] == "--" {
-                    break;
-                }
-                arg_idx += 1;
+
+        let mut active_seg: Vec<ShellTok> = orig_seg.clone();
+        let mut alias_iter = 0usize;
+        let mut handled_by_nested = false;
+
+        let (
+            cmd_words,
+            seg_env,
+            leading_assigns,
+            prefix,
+            is_git,
+            is_gh,
+            git_subcmd,
+            git_subcmd_pos,
+            gh_subcmd,
+            gh_act,
+            gh_act_pos,
+            seg_is_publish,
+        ) = loop {
+            let raw_words = segment_raw_command_words(&active_seg);
+            let (resolved_words, seg_env, leading_assigns) =
+                resolve_segment_words(&raw_words, &state.var_env);
+            let mut prefix = scan_cmd_prefix(&resolved_words, &state.defined_fns);
+            if let Some(ref fn_name) = prefix.defined_fn_name {
+                state.defined_fns.insert(fn_name.clone());
             }
-            if words_only.get(arg_idx) == Some(&"--") {
-                arg_idx += 1;
+
+            // Compute wrapper working directory so nested shells / aliases see `env -C` / `sudo -D`
+            let mut pre_cwd = state.shell_cwd.clone();
+            let mut pre_cwd_known = state.shell_cwd_known;
+            for (_, nxt_opt, dir) in &prefix.chdir_ops {
+                if dir.is_empty() && nxt_opt.is_none() {
+                    pre_cwd_known = false;
+                } else {
+                    match expand_path(dir, &pre_cwd, home, pre_cwd_known) {
+                        Ok(p) => pre_cwd = p,
+                        Err(_) => pre_cwd_known = false,
+                    }
+                }
             }
-            match words_only.get(arg_idx).copied() {
-                None => {
-                    if prog == "cd" && home.is_absolute() {
-                        shell_cwd = home.to_path_buf();
-                    } else {
-                        shell_cwd_known = false;
+
+            if prefix.dynamic_cmd_fail {
+                state.push_hit(
+                    "command name uses dynamic substitution, unresolved variable, or glob (fail closed)",
+                );
+                break (
+                    resolved_words,
+                    seg_env,
+                    leading_assigns,
+                    prefix,
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                    String::new(),
+                    String::new(),
+                    0,
+                    true,
+                );
+            }
+
+            if let Some(ref env_script) = prefix.env_split_script {
+                let mut env_child_state = state.clone();
+                env_child_state.var_env = seg_env.clone();
+                for (_, k, v) in &prefix.assign_indices {
+                    env_child_state
+                        .var_env
+                        .insert(k.clone(), VarVal::Literal(v.clone()));
+                    state.record_assignment_text(k, v);
+                }
+                run_nested_child_script(
+                    env_script,
+                    &pre_cwd,
+                    pre_cwd_known,
+                    false,
+                    home,
+                    state,
+                    depth,
+                );
+                handled_by_nested = true;
+                break (
+                    resolved_words,
+                    seg_env,
+                    leading_assigns,
+                    prefix,
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                    String::new(),
+                    String::new(),
+                    0,
+                    false,
+                );
+            }
+
+            let cmd_start = prefix.cmd_start;
+            let Some(prog_rw) = resolved_words.get(cmd_start) else {
+                break (
+                    resolved_words,
+                    seg_env,
+                    leading_assigns,
+                    prefix,
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                    String::new(),
+                    String::new(),
+                    0,
+                    false,
+                );
+            };
+            let Some(prog) = prog_rw.prog_basename().map(str::to_string) else {
+                state.push_hit(
+                    "command name uses dynamic substitution, unresolved variable, or glob (fail closed)",
+                );
+                break (
+                    resolved_words,
+                    seg_env,
+                    leading_assigns,
+                    prefix,
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                    String::new(),
+                    String::new(),
+                    0,
+                    true,
+                );
+            };
+
+            // Nested shell / `.` / `source` / `eval` handling (BLK-2)
+            if let Some(shell_target) = classify_shell_invocation(&resolved_words, cmd_start) {
+                for (_, k, v) in &prefix.assign_indices {
+                    state.record_assignment_text(k, v);
+                }
+                match shell_target {
+                    NestedShellTarget::DynamicFail => {
+                        state.push_hit(
+                            "nested shell script uses dynamic substitution or missing argument (fail closed)",
+                        );
+                    }
+                    NestedShellTarget::InlineScript(inner) => {
+                        run_nested_child_script(
+                            &inner,
+                            &pre_cwd,
+                            pre_cwd_known,
+                            false,
+                            home,
+                            state,
+                            depth,
+                        );
+                    }
+                    NestedShellTarget::ScriptFile {
+                        path,
+                        source_in_place,
+                    } => {
+                        let (content, err_hit) = read_file_with_staged(
+                            &path,
+                            &pre_cwd,
+                            home,
+                            pre_cwd_known,
+                            &state.staged_files,
+                        );
+                        if let Some(err) = err_hit {
+                            state.push_hit(err);
+                        }
+                        if let Some(script_text) = content {
+                            run_nested_child_script(
+                                &script_text,
+                                &pre_cwd,
+                                pre_cwd_known,
+                                source_in_place,
+                                home,
+                                state,
+                                depth,
+                            );
+                        }
+                    }
+                    NestedShellTarget::Stdin => {
+                        let mut found_stdin_script = false;
+                        let mut si = 0usize;
+                        while si < active_seg.len() {
+                            match &active_seg[si] {
+                                ShellTok::Heredoc { body, quoted_delim } => {
+                                    found_stdin_script = true;
+                                    if !quoted_delim && has_unquoted_subst_in_heredoc(body) {
+                                        state.push_hit(
+                                            "unquoted heredoc script into shell contains dynamic substitution (fail closed)",
+                                        );
+                                    }
+                                    run_nested_child_script(
+                                        body,
+                                        &pre_cwd,
+                                        pre_cwd_known,
+                                        false,
+                                        home,
+                                        state,
+                                        depth,
+                                    );
+                                }
+                                ShellTok::Op(op) if op == "<<<" => {
+                                    found_stdin_script = true;
+                                    if let Some(ShellTok::Word(sw)) = active_seg.get(si + 1) {
+                                        if sw.has_cmd_subst {
+                                            state.push_hit(
+                                                "here-string script into shell contains command substitution (fail closed)",
+                                            );
+                                        } else if sw.has_var {
+                                            match expand_var_string(&sw.text, &seg_env) {
+                                                Ok(s) => run_nested_child_script(
+                                                    &s,
+                                                    &pre_cwd,
+                                                    pre_cwd_known,
+                                                    false,
+                                                    home,
+                                                    state,
+                                                    depth,
+                                                ),
+                                                Err(_) => state.push_hit(
+                                                    "here-string script into shell uses unresolved variable (fail closed)",
+                                                ),
+                                            }
+                                        } else {
+                                            run_nested_child_script(
+                                                &sw.text,
+                                                &pre_cwd,
+                                                pre_cwd_known,
+                                                false,
+                                                home,
+                                                state,
+                                                depth,
+                                            );
+                                        }
+                                        si += 2;
+                                        continue;
+                                    } else {
+                                        state.push_hit(
+                                            "here-string into shell missing operand (fail closed)",
+                                        );
+                                    }
+                                }
+                                ShellTok::Op(op) if op == "<" => {
+                                    found_stdin_script = true;
+                                    if let Some(ShellTok::Word(sw)) = active_seg.get(si + 1) {
+                                        let (content, err_hit) = read_file_with_staged(
+                                            &sw.text,
+                                            &state.shell_cwd,
+                                            home,
+                                            state.shell_cwd_known,
+                                            &state.staged_files,
+                                        );
+                                        if let Some(err) = err_hit {
+                                            state.push_hit(err);
+                                        }
+                                        if let Some(script_text) = content {
+                                            run_nested_child_script(
+                                                &script_text,
+                                                &pre_cwd,
+                                                pre_cwd_known,
+                                                false,
+                                                home,
+                                                state,
+                                                depth,
+                                            );
+                                        }
+                                        si += 2;
+                                        continue;
+                                    } else {
+                                        state.push_hit(
+                                            "input redirection into shell missing path (fail closed)",
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                            si += 1;
+                        }
+                        if !found_stdin_script {
+                            if let Some(ref piped_opt) = incoming_pipe {
+                                match piped_opt {
+                                    Some(static_scr) => run_nested_child_script(
+                                        static_scr,
+                                        &pre_cwd,
+                                        pre_cwd_known,
+                                        false,
+                                        home,
+                                        state,
+                                        depth,
+                                    ),
+                                    None => state.push_hit(
+                                        "piped dynamic command output into shell cannot be statically inspected (fail closed)",
+                                    ),
+                                }
+                            }
+                        }
                     }
                 }
-                Some("-") => {
-                    shell_cwd_known = false;
+                handled_by_nested = true;
+                break (
+                    resolved_words,
+                    seg_env,
+                    leading_assigns,
+                    prefix,
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                    String::new(),
+                    String::new(),
+                    0,
+                    false,
+                );
+            }
+
+            let words_str: Vec<&str> = resolved_words.iter().map(|w| w.text.as_str()).collect();
+
+            if prog == "git" {
+                let g_pos = skip_git_global_opts(&words_str, cmd_start + 1);
+                // Collect inline `-c alias.<name>=<val>` and effective `-C` / `--git-dir` before subcommand
+                let mut inline_git_aliases = std::collections::BTreeMap::new();
+                let mut tmp_cwd = pre_cwd.clone();
+                let mut tmp_known = pre_cwd_known;
+                let mut tmp_gd: Option<&str> = None;
+                let global_end = g_pos.min(resolved_words.len());
+                let mut gw = cmd_start + 1;
+                while gw < global_end {
+                    let w = resolved_words[gw].text.as_str();
+                    if w == "-C" {
+                        if let Some(dir_w) = resolved_words.get(gw + 1) {
+                            match expand_path(&dir_w.text, &tmp_cwd, home, tmp_known) {
+                                Ok(p) => tmp_cwd = p,
+                                Err(_) => tmp_known = false,
+                            }
+                        }
+                        gw += 2;
+                        continue;
+                    }
+                    if w == "--git-dir" {
+                        if let Some(gd_w) = resolved_words.get(gw + 1) {
+                            tmp_gd = Some(gd_w.text.as_str());
+                        }
+                        gw += 2;
+                        continue;
+                    }
+                    if w == "-c" {
+                        if let Some(kv_w) = resolved_words.get(gw + 1) {
+                            if let Some((k, v)) = kv_w.text.split_once('=') {
+                                let kt = k.trim();
+                                if kt.len() > 6 && kt[..6].eq_ignore_ascii_case("alias.") {
+                                    inline_git_aliases
+                                        .insert(kt[6..].to_ascii_lowercase(), v.to_string());
+                                    prefix.wrapper_strip_indices.push(resolved_words[gw].seg_idx);
+                                    prefix.wrapper_strip_indices.push(kv_w.seg_idx);
+                                }
+                            }
+                        }
+                        gw += 2;
+                        continue;
+                    }
+                    if matches!(w, "--work-tree" | "--namespace" | "--config-env") {
+                        gw += 2;
+                        continue;
+                    }
+                    if w == "--exec-path"
+                        && resolved_words
+                            .get(gw + 1)
+                            .is_some_and(|n| n.text.starts_with('/') || n.text.starts_with('.'))
+                    {
+                        gw += 2;
+                        continue;
+                    }
+                    if let Some(dir) = w.strip_prefix("-C").filter(|r| !r.is_empty()) {
+                        match expand_path(dir, &tmp_cwd, home, tmp_known) {
+                            Ok(p) => tmp_cwd = p,
+                            Err(_) => tmp_known = false,
+                        }
+                    } else if let Some(gd) = w.strip_prefix("--git-dir=") {
+                        tmp_gd = Some(gd);
+                    } else if let Some(kv) = w.strip_prefix("-c").filter(|r| !r.is_empty()) {
+                        if let Some((k, v)) = kv.split_once('=') {
+                            let kt = k.trim();
+                            if kt.len() > 6 && kt[..6].eq_ignore_ascii_case("alias.") {
+                                inline_git_aliases
+                                    .insert(kt[6..].to_ascii_lowercase(), v.to_string());
+                                prefix.wrapper_strip_indices.push(resolved_words[gw].seg_idx);
+                            }
+                        }
+                    }
+                    gw += 1;
                 }
-                Some(target) => match expand_path(target, &shell_cwd, home, shell_cwd_known) {
-                    Ok(p) => {
-                        shell_cwd = p;
+                // Also support GIT_CONFIG_COUNT / GIT_CONFIG_KEY_N / GIT_CONFIG_VALUE_N
+                for idx_n in 0..8 {
+                    let kname = format!("GIT_CONFIG_KEY_{idx_n}");
+                    let vname = format!("GIT_CONFIG_VALUE_{idx_n}");
+                    if let (Some(VarVal::Literal(k)), Some(VarVal::Literal(v))) =
+                        (seg_env.get(&kname), seg_env.get(&vname))
+                    {
+                        let kt = k.trim();
+                        if kt.len() > 6 && kt[..6].eq_ignore_ascii_case("alias.") {
+                            inline_git_aliases.insert(kt[6..].to_ascii_lowercase(), v.clone());
+                        }
                     }
-                    Err(_) => {
-                        shell_cwd_known = false;
+                }
+
+                let Some(sub_rw) = resolved_words.get(g_pos).cloned() else {
+                    break (
+                        resolved_words,
+                        seg_env,
+                        leading_assigns,
+                        prefix,
+                        true,
+                        false,
+                        String::new(),
+                        g_pos,
+                        String::new(),
+                        String::new(),
+                        0,
+                        false,
+                    );
+                };
+                if sub_rw.dynamic_prog {
+                    state.push_hit(
+                        "git subcommand uses dynamic substitution, unresolved variable, or glob (fail closed)",
+                    );
+                    break (
+                        resolved_words,
+                        seg_env,
+                        leading_assigns,
+                        prefix,
+                        true,
+                        false,
+                        sub_rw.text.clone(),
+                        g_pos,
+                        String::new(),
+                        String::new(),
+                        0,
+                        true,
+                    );
+                }
+
+                let sub_lower = sub_rw.text.to_ascii_lowercase();
+                let gd_for_alias = tmp_gd
+                    .and_then(|raw| expand_path(raw, &tmp_cwd, home, tmp_known).ok())
+                    .or_else(|| tmp_known.then(|| discover_git_dir(&tmp_cwd)).flatten());
+                let disk_git_aliases =
+                    load_disk_git_aliases(gd_for_alias.as_deref(), home, &seg_env);
+                let alias_target = inline_git_aliases
+                    .get(&sub_lower)
+                    .or_else(|| state.git_aliases.get(&sub_lower))
+                    .or_else(|| disk_git_aliases.get(&sub_lower))
+                    .cloned();
+
+                if let Some(exp) = alias_target {
+                    if let Some(shell_body) = exp.strip_prefix('!') {
+                        let mut sh_cmd = shell_body.to_string();
+                        for extra in &resolved_words[g_pos + 1..] {
+                            sh_cmd.push(' ');
+                            sh_cmd.push_str(&single_quote_escape(&extra.text));
+                        }
+                        run_nested_child_script(
+                            &sh_cmd,
+                            &tmp_cwd,
+                            tmp_known,
+                            false,
+                            home,
+                            state,
+                            depth,
+                        );
+                        handled_by_nested = true;
+                        break (
+                            resolved_words,
+                            seg_env,
+                            leading_assigns,
+                            prefix,
+                            true,
+                            false,
+                            String::new(),
+                            g_pos,
+                            String::new(),
+                            String::new(),
+                            0,
+                            false,
+                        );
                     }
-                },
+                    if alias_iter < 4 {
+                        if let Some(rep_words) = parse_alias_expansion_words(&exp) {
+                            active_seg =
+                                splice_tokens_at_word(&active_seg, sub_rw.seg_idx, &rep_words);
+                            alias_iter += 1;
+                            continue;
+                        }
+                    }
+                    state.push_hit(
+                        "git alias expansion is recursive or dynamically unparseable (fail closed)",
+                    );
+                    break (
+                        resolved_words,
+                        seg_env,
+                        leading_assigns,
+                        prefix,
+                        true,
+                        false,
+                        sub_rw.text.clone(),
+                        g_pos,
+                        String::new(),
+                        String::new(),
+                        0,
+                        true,
+                    );
+                }
+
+                let sub = sub_rw.text.clone();
+                if sub == "config" {
+                    // Check if setting `alias.<name> <val>`
+                    let rest = &resolved_words[g_pos + 1..];
+                    let is_read_or_unset = rest.iter().any(|w| {
+                        matches!(
+                            w.text.as_str(),
+                            "--get"
+                                | "--get-all"
+                                | "--get-regexp"
+                                | "-l"
+                                | "--list"
+                                | "--unset"
+                                | "--unset-all"
+                        )
+                    });
+                    if !is_read_or_unset {
+                        let non_flags: Vec<&ResolvedWord> = rest
+                            .iter()
+                            .filter(|w| !w.text.starts_with('-'))
+                            .collect();
+                        if non_flags.len() >= 2 {
+                            let key = non_flags[non_flags.len() - 2].text.trim();
+                            let val = &non_flags[non_flags.len() - 1].text;
+                            if key.len() > 6 && key[..6].eq_ignore_ascii_case("alias.") {
+                                state
+                                    .git_aliases
+                                    .insert(key[6..].to_ascii_lowercase(), val.clone());
+                                state.saw_publish = true;
+                                state.texts.push(val.clone());
+                            }
+                        }
+                    }
+                    break (
+                        resolved_words,
+                        seg_env,
+                        leading_assigns,
+                        prefix,
+                        true,
+                        false,
+                        sub,
+                        g_pos,
+                        String::new(),
+                        String::new(),
+                        0,
+                        false,
+                    );
+                }
+
+                let is_pub = GIT_PUBLISH.contains(&sub.as_str())
+                    || !GIT_KNOWN_NON_PUBLISH.contains(&sub.as_str());
+                break (
+                    resolved_words,
+                    seg_env,
+                    leading_assigns,
+                    prefix,
+                    true,
+                    false,
+                    sub,
+                    g_pos,
+                    String::new(),
+                    String::new(),
+                    0,
+                    is_pub,
+                );
+            }
+
+            if prog == "gh" {
+                let j = skip_gh_global_opts(&words_str, cmd_start + 1);
+                let Some(sub_rw) = resolved_words.get(j).cloned() else {
+                    break (
+                        resolved_words,
+                        seg_env,
+                        leading_assigns,
+                        prefix,
+                        false,
+                        true,
+                        String::new(),
+                        0,
+                        String::new(),
+                        String::new(),
+                        0,
+                        false,
+                    );
+                };
+                if sub_rw.dynamic_prog {
+                    state.push_hit(
+                        "gh subcommand uses dynamic substitution, unresolved variable, or glob (fail closed)",
+                    );
+                    break (
+                        resolved_words,
+                        seg_env,
+                        leading_assigns,
+                        prefix,
+                        false,
+                        true,
+                        String::new(),
+                        0,
+                        sub_rw.text.clone(),
+                        String::new(),
+                        j,
+                        true,
+                    );
+                }
+
+                let sub = sub_rw.text.as_str();
+                if sub != "api"
+                    && sub != "alias"
+                    && !GH_SCOPED_RESOURCES.contains(&sub)
+                    && !GH_KNOWN_NON_PUBLISH.contains(&sub)
+                {
+                    let disk_gh_aliases = load_disk_gh_aliases(home, &seg_env);
+                    let alias_target = state
+                        .gh_aliases
+                        .get(sub)
+                        .or_else(|| disk_gh_aliases.get(sub))
+                        .cloned();
+                    if let Some(exp) = alias_target {
+                        if let Some(shell_body) = exp.strip_prefix('!') {
+                            let mut sh_cmd = shell_body.to_string();
+                            for extra in &resolved_words[j + 1..] {
+                                sh_cmd.push(' ');
+                                sh_cmd.push_str(&single_quote_escape(&extra.text));
+                            }
+                            run_nested_child_script(
+                                &sh_cmd,
+                                &pre_cwd,
+                                pre_cwd_known,
+                                false,
+                                home,
+                                state,
+                                depth,
+                            );
+                            handled_by_nested = true;
+                            break (
+                                resolved_words,
+                                seg_env,
+                                leading_assigns,
+                                prefix,
+                                false,
+                                true,
+                                String::new(),
+                                0,
+                                String::new(),
+                                String::new(),
+                                0,
+                                false,
+                            );
+                        }
+                        if alias_iter < 4 {
+                            if let Some(rep_words) = parse_alias_expansion_words(&exp) {
+                                active_seg = splice_tokens_at_word(
+                                    &active_seg,
+                                    sub_rw.seg_idx,
+                                    &rep_words,
+                                );
+                                alias_iter += 1;
+                                continue;
+                            }
+                        }
+                        state.push_hit(
+                            "gh alias expansion is recursive or dynamically unparseable (fail closed)",
+                        );
+                        break (
+                            resolved_words,
+                            seg_env,
+                            leading_assigns,
+                            prefix,
+                            false,
+                            true,
+                            String::new(),
+                            0,
+                            sub.to_string(),
+                            String::new(),
+                            j,
+                            true,
+                        );
+                    }
+                    // Unresolved custom `gh` alias/extension: treat as publish segment so body/file args are scanned.
+                    break (
+                        resolved_words,
+                        seg_env,
+                        leading_assigns,
+                        prefix,
+                        false,
+                        true,
+                        String::new(),
+                        0,
+                        sub.to_string(),
+                        String::new(),
+                        j,
+                        true,
+                    );
+                }
+
+                if sub == "alias" {
+                    let k = skip_gh_global_opts(&words_str, j + 1);
+                    let act_owned = resolved_words
+                        .get(k)
+                        .map(|w| w.text.clone())
+                        .unwrap_or_default();
+                    let act = act_owned.as_str();
+                    if act == "set" {
+                        let mut is_shell = false;
+                        let mut pos = Vec::new();
+                        let mut m = k + 1;
+                        let mut past_dd = false;
+                        while let Some(rw) = resolved_words.get(m) {
+                            let t = rw.text.as_str();
+                            if !past_dd && t == "--" {
+                                past_dd = true;
+                                m += 1;
+                                continue;
+                            }
+                            if !past_dd && (t == "-s" || t == "--shell") {
+                                is_shell = true;
+                                m += 1;
+                                continue;
+                            }
+                            if !past_dd && t.starts_with('-') {
+                                m += 1;
+                                continue;
+                            }
+                            pos.push(t);
+                            m += 1;
+                        }
+                        if pos.len() >= 2 {
+                            let name = pos[0].to_string();
+                            let exp = if is_shell && !pos[1].starts_with('!') {
+                                format!("!{}", pos[1])
+                            } else {
+                                pos[1].to_string()
+                            };
+                            state.gh_aliases.insert(name, exp.clone());
+                            state.saw_publish = true;
+                            state.texts.push(pos[1].to_string());
+                        }
+                        break (
+                            resolved_words,
+                            seg_env,
+                            leading_assigns,
+                            prefix,
+                            false,
+                            true,
+                            String::new(),
+                            0,
+                            "alias".to_string(),
+                            "set".to_string(),
+                            k,
+                            false,
+                        );
+                    }
+                    let is_pub = act == "import";
+                    break (
+                        resolved_words,
+                        seg_env,
+                        leading_assigns,
+                        prefix,
+                        false,
+                        true,
+                        String::new(),
+                        0,
+                        "alias".to_string(),
+                        act.to_string(),
+                        k,
+                        is_pub,
+                    );
+                }
+
+                if sub == "api" {
+                    break (
+                        resolved_words,
+                        seg_env,
+                        leading_assigns,
+                        prefix,
+                        false,
+                        true,
+                        String::new(),
+                        0,
+                        "api".to_string(),
+                        String::new(),
+                        j,
+                        true,
+                    );
+                }
+
+                if GH_SCOPED_RESOURCES.contains(&sub) {
+                    let k = skip_gh_global_opts(&words_str, j + 1);
+                    let Some(act_rw) = resolved_words.get(k).cloned() else {
+                        break (
+                            resolved_words,
+                            seg_env,
+                            leading_assigns,
+                            prefix,
+                            false,
+                            true,
+                            String::new(),
+                            0,
+                            sub.to_string(),
+                            String::new(),
+                            k,
+                            false,
+                        );
+                    };
+                    if act_rw.dynamic_prog {
+                        state.push_hit(
+                            "gh action uses dynamic substitution, unresolved variable, or glob (fail closed)",
+                        );
+                        break (
+                            resolved_words,
+                            seg_env,
+                            leading_assigns,
+                            prefix,
+                            false,
+                            true,
+                            String::new(),
+                            0,
+                            sub.to_string(),
+                            act_rw.text.clone(),
+                            k,
+                            true,
+                        );
+                    }
+                    let act = act_rw.text.as_str();
+                    let is_pub =
+                        !matches!(act, "-h" | "--help") && !GH_READONLY_ACTIONS.contains(&act);
+                    break (
+                        resolved_words,
+                        seg_env,
+                        leading_assigns,
+                        prefix,
+                        false,
+                        true,
+                        String::new(),
+                        0,
+                        sub.to_string(),
+                        act.to_string(),
+                        k,
+                        is_pub,
+                    );
+                }
+
+                break (
+                    resolved_words,
+                    seg_env,
+                    leading_assigns,
+                    prefix,
+                    false,
+                    true,
+                    String::new(),
+                    0,
+                    sub.to_string(),
+                    String::new(),
+                    j,
+                    false,
+                );
+            }
+
+            break (
+                resolved_words,
+                seg_env,
+                leading_assigns,
+                prefix,
+                false,
+                false,
+                String::new(),
+                0,
+                String::new(),
+                String::new(),
+                0,
+                false,
+            );
+        };
+
+        if handled_by_nested {
+            if parsed.unclosed_quote {
+                state.push_hit(
+                    "publish command body via stdin/command substitution cannot be inspected (fail closed)",
+                );
+            }
+            if matches!(trailing_op.as_deref(), Some("|" | "|&")) {
+                prev_pipe_stdout = Some(None);
+            }
+            if trailing_op.as_deref() == Some("(") {
+                subshell_stack.push((
+                    state.var_env.clone(),
+                    state.shell_cwd.clone(),
+                    state.shell_cwd_known,
+                    state.git_aliases.clone(),
+                    state.gh_aliases.clone(),
+                ));
+            } else if trailing_op.as_deref() == Some(")") {
+                if let Some((ve, sc, sk, ga, gha)) = subshell_stack.pop() {
+                    state.var_env = ve;
+                    state.shell_cwd = sc;
+                    state.shell_cwd_known = sk;
+                    state.git_aliases = ga;
+                    state.gh_aliases = gha;
+                }
             }
             continue;
         }
 
-        if !seg_is_pub[seg_idx] {
-            // Capture inline variable assignments (`K=V`, `K+=V`), declaration builtins
-            // (`export`, `declare`, `typeset`, `local`, `readonly`), `for`/`select` lists,
-            // `printf -v`, `read` heredocs/here-strings, and array literals `S=(...)`
-            // (excluding standard local env path variables) so indirect variable bodies
-            // cannot bypass scanning without false-blocking local directory commands.
-            for w in &words_only[..cmd_start.min(words_only.len())] {
-                record_var_assignment(w, &mut texts, &mut assigned_vals);
-            }
-            if matches!(prog, "export" | "declare" | "typeset" | "local" | "readonly") {
-                for w in &words_only[cmd_start + 1..] {
-                    record_var_assignment(w, &mut texts, &mut assigned_vals);
+        let cmd_start = prefix.cmd_start;
+        let prog = cmd_words
+            .get(cmd_start)
+            .and_then(|w| w.prog_basename())
+            .unwrap_or("");
+
+        // Compute static stdout and record `>` / `>>` / `tee` staged files for downstream segments
+        let seg_static_stdout = if !seg_is_publish {
+            extract_static_segment_stdout(
+                &active_seg,
+                &cmd_words,
+                cmd_start,
+                &state.shell_cwd,
+                home,
+                state.shell_cwd_known,
+                &state.staged_files,
+                incoming_pipe.as_ref(),
+            )
+        } else {
+            None
+        };
+        record_output_redirections(
+            &active_seg,
+            &cmd_words,
+            cmd_start,
+            &state.shell_cwd,
+            home,
+            state.shell_cwd_known,
+            &seg_static_stdout,
+            &mut state.staged_files,
+        );
+        if matches!(trailing_op.as_deref(), Some("|" | "|&")) {
+            prev_pipe_stdout = Some(seg_static_stdout);
+        }
+
+        // Track `cd` / `pushd` / `popd` working-directory updates
+        if prog == "popd" {
+            state.shell_cwd_known = false;
+            continue;
+        }
+        if matches!(prog, "cd" | "pushd") {
+            let mut arg_idx = cmd_start + 1;
+            while arg_idx < cmd_words.len() && cmd_words[arg_idx].text.starts_with('-') {
+                if cmd_words[arg_idx].text == "-" || cmd_words[arg_idx].text == "--" {
+                    break;
                 }
-            } else if matches!(prog, "for" | "select") {
-                if let Some(in_rel) = words_only[cmd_start + 1..].iter().position(|&w| w == "in") {
-                    for &item in &words_only[cmd_start + 1 + in_rel + 1..] {
-                        texts.push(item.to_string());
-                        assigned_vals.push(item.to_string());
+                arg_idx += 1;
+            }
+            if cmd_words.get(arg_idx).is_some_and(|w| w.text == "--") {
+                arg_idx += 1;
+            }
+            match cmd_words.get(arg_idx) {
+                None => {
+                    if prog == "cd" && home.is_absolute() {
+                        state.shell_cwd = home.to_path_buf();
+                    } else {
+                        state.shell_cwd_known = false;
                     }
                 }
-            } else if prog == "printf" && words_only[cmd_start + 1..].contains(&"-v") {
-                for &w in &words_only[cmd_start + 1..] {
-                    texts.push(w.to_string());
+                Some(w) if w.text == "-" || w.dynamic_prog => {
+                    state.shell_cwd_known = false;
+                }
+                Some(target) => {
+                    match expand_path(
+                        &target.text,
+                        &state.shell_cwd,
+                        home,
+                        state.shell_cwd_known,
+                    ) {
+                        Ok(p) => state.shell_cwd = p,
+                        Err(_) => state.shell_cwd_known = false,
+                    }
                 }
             }
+            if trailing_op.as_deref() == Some(")") {
+                if let Some((ve, sc, sk, ga, gha)) = subshell_stack.pop() {
+                    state.var_env = ve;
+                    state.shell_cwd = sc;
+                    state.shell_cwd_known = sk;
+                    state.git_aliases = ga;
+                    state.gh_aliases = gha;
+                }
+            }
+            continue;
+        }
+
+        if !seg_is_publish {
+            let raw_words_for_assign = segment_raw_command_words(&active_seg);
+            // Pure variable assignments (no command executed) persist in `state.var_env`
+            if cmd_start >= cmd_words.len() {
+                for (_, ident, is_append, is_arr, rec_str, vval) in &leading_assigns {
+                    apply_var_val(&mut state.var_env, ident, *is_append, *is_arr, vval.clone());
+                    state.record_assignment_text(ident, rec_str);
+                }
+            } else {
+                for (_, ident, _, _, rec_str, _) in &leading_assigns {
+                    state.record_assignment_text(ident, rec_str);
+                }
+            }
+
+            if matches!(prog, "export" | "declare" | "typeset" | "local" | "readonly") {
+                for &(_, sw) in &raw_words_for_assign {
+                    if let Some((ident, is_append, rhs)) = split_shell_assignment_ext(&sw.text) {
+                        let is_arr = sw.text.split_once('=').is_some_and(|(l, _)| l.contains('['));
+                        let vval = evaluate_rhs_var_val(rhs, sw, &state.var_env);
+                        let rec = match &vval {
+                            VarVal::Literal(s) => s.clone(),
+                            _ => rhs.to_string(),
+                        };
+                        apply_var_val(&mut state.var_env, ident, is_append, is_arr, vval);
+                        state.record_assignment_text(ident, &rec);
+                    }
+                }
+            } else if matches!(prog, "for" | "select") {
+                if let Some(vname) = cmd_words.get(cmd_start + 1) {
+                    if is_valid_shell_ident(&vname.text) {
+                        state.var_env.insert(vname.text.clone(), VarVal::Dynamic);
+                    }
+                }
+                if let Some(in_rel) = cmd_words[cmd_start + 1..]
+                    .iter()
+                    .position(|w| w.text == "in")
+                {
+                    for item in &cmd_words[cmd_start + 1 + in_rel + 1..] {
+                        state.var_texts.push(item.text.clone());
+                        state.assigned_vals.push(item.text.clone());
+                    }
+                }
+            } else if prog == "printf"
+                && cmd_words[cmd_start + 1..].iter().any(|w| w.text == "-v")
+            {
+                let after = &cmd_words[cmd_start + 1..];
+                if let Some(vpos) = after.iter().position(|w| w.text == "-v") {
+                    if let Some(var_rw) = after.get(vpos + 1) {
+                        let mut fmt_idx = vpos + 2;
+                        if after.get(fmt_idx).is_some_and(|w| w.text == "--") {
+                            fmt_idx += 1;
+                        }
+                        if let Some(fmt_rw) = after.get(fmt_idx) {
+                            let f_args: Vec<&str> = after[fmt_idx + 1..]
+                                .iter()
+                                .map(|w| w.text.as_str())
+                                .collect();
+                            if !after[fmt_idx..].iter().any(|w| w.dynamic_prog) {
+                                if let Some(formatted) =
+                                    format_shell_printf(&fmt_rw.text, &f_args)
+                                {
+                                    state
+                                        .var_env
+                                        .insert(var_rw.text.clone(), VarVal::Literal(formatted.clone()));
+                                    state.record_assignment_text(&var_rw.text, &formatted);
+                                } else {
+                                    state.var_env.insert(var_rw.text.clone(), VarVal::Dynamic);
+                                }
+                            } else {
+                                state.var_env.insert(var_rw.text.clone(), VarVal::Dynamic);
+                            }
+                        }
+                    }
+                }
+                for rw in &cmd_words[cmd_start + 1..] {
+                    state.var_texts.push(rw.text.clone());
+                }
+            }
+
             if matches!(prog, "read" | "mapfile" | "readarray" | "printf") {
+                let read_target_var = if prog == "read" {
+                    cmd_words[cmd_start + 1..]
+                        .iter()
+                        .rfind(|w| !w.text.starts_with('-') && is_valid_shell_ident(&w.text))
+                        .map(|w| w.text.clone())
+                } else {
+                    None
+                };
                 let mut si = 0usize;
-                while si < seg.len() {
-                    match &seg[si] {
+                while si < active_seg.len() {
+                    match &active_seg[si] {
                         ShellTok::Heredoc { body, .. } => {
-                            texts.push(body.clone());
-                            assigned_vals.push(body.clone());
+                            state.var_texts.push(body.clone());
+                            state.assigned_vals.push(body.clone());
+                            if let Some(ref vn) = read_target_var {
+                                let first_line = body.lines().next().unwrap_or("").to_string();
+                                state.var_env.insert(vn.clone(), VarVal::Literal(first_line));
+                            }
                         }
                         ShellTok::Op(op) if op == "<<<" => {
-                            if let Some(ShellTok::Word(target)) = seg.get(si + 1) {
-                                texts.push(target.clone());
-                                assigned_vals.push(target.clone());
+                            if let Some(ShellTok::Word(target)) = active_seg.get(si + 1) {
+                                state.var_texts.push(target.text.clone());
+                                state.assigned_vals.push(target.text.clone());
+                                if let Some(ref vn) = read_target_var {
+                                    let val = if !target.has_var && !target.has_cmd_subst {
+                                        VarVal::Literal(target.text.clone())
+                                    } else {
+                                        VarVal::Dynamic
+                                    };
+                                    state.var_env.insert(vn.clone(), val);
+                                }
                                 si += 2;
                                 continue;
                             }
                         }
                         ShellTok::Op(op) if op == "<" => {
-                            if let Some(ShellTok::Word(target)) = seg.get(si + 1) {
-                                files.push((
-                                    target.clone(),
-                                    shell_cwd.clone(),
-                                    shell_cwd_known,
+                            if let Some(ShellTok::Word(target)) = active_seg.get(si + 1) {
+                                state.files.push((
+                                    target.text.clone(),
+                                    state.shell_cwd.clone(),
+                                    state.shell_cwd_known,
                                 ));
+                                if let Some(ref vn) = read_target_var {
+                                    state.var_env.insert(vn.clone(), VarVal::Dynamic);
+                                }
                                 si += 2;
                                 continue;
                             }
@@ -2072,45 +4713,65 @@ fn bash_texts_inner(
                     si += 1;
                 }
             }
-            if trailing_op.as_deref() == Some("(")
-                && words_only
-                    .last()
-                    .is_some_and(|w| w.ends_with('=') && split_shell_assignment(w).is_some())
-            {
-                in_array_assign = true;
+
+            if trailing_op.as_deref() == Some("(") {
+                subshell_stack.push((
+                    state.var_env.clone(),
+                    state.shell_cwd.clone(),
+                    state.shell_cwd_known,
+                    state.git_aliases.clone(),
+                    state.gh_aliases.clone(),
+                ));
+            } else if trailing_op.as_deref() == Some(")") {
+                if let Some((ve, sc, sk, ga, gha)) = subshell_stack.pop() {
+                    state.var_env = ve;
+                    state.shell_cwd = sc;
+                    state.shell_cwd_known = sk;
+                    state.git_aliases = ga;
+                    state.gh_aliases = gha;
+                }
             }
             continue;
         }
 
-        let mut cmd_cwd = shell_cwd.clone();
-        let mut cmd_cwd_known = shell_cwd_known;
-        let mut stripped_seg_indices = std::collections::BTreeSet::new();
-        let mut git_dir_env: Option<&str> = None;
-        let mut git_wt_env: Option<&str> = None;
-        let mut git_dir_flag: Option<&str> = None;
-        let mut git_wt_flag: Option<&str> = None;
-        let mut git_cfg_wt: Option<&str> = None;
+        // Publish segment!
+        state.saw_publish = true;
+        if parsed.unclosed_quote || parsed.unquoted_subst {
+            state.push_hit(
+                "publish command body via stdin/command substitution cannot be inspected (fail closed)",
+            );
+        }
 
-        // Pass 1a: Apply prefix assignments, `env -C/--chdir`, `sudo -D/--chdir`, and `xargs`.
+        let mut cmd_cwd = state.shell_cwd.clone();
+        let mut cmd_cwd_known = state.shell_cwd_known;
+        let mut stripped_seg_indices = std::collections::BTreeSet::new();
+        let mut git_dir_env: Option<String> = match seg_env.get("GIT_DIR") {
+            Some(VarVal::Literal(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let mut git_wt_env: Option<String> = match seg_env.get("GIT_WORK_TREE") {
+            Some(VarVal::Literal(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let mut git_dir_flag: Option<String> = None;
+        let mut git_wt_flag: Option<String> = None;
+        let mut git_cfg_wt: Option<String> = None;
+
         for &strip_i in &prefix.wrapper_strip_indices {
             stripped_seg_indices.insert(strip_i);
         }
-        for &(seg_i, k, v) in &prefix.assign_indices {
-            match k {
-                "GIT_DIR" => git_dir_env = Some(v),
-                "GIT_WORK_TREE" => git_wt_env = Some(v),
-                _ if is_local_path_env_var(k) => {}
-                _ => {
-                    texts.push(v.to_string());
-                    assigned_vals.push(v.to_string());
-                }
+        for (seg_i, k, v) in &prefix.assign_indices {
+            match k.as_str() {
+                "GIT_DIR" => git_dir_env = Some(v.clone()),
+                "GIT_WORK_TREE" => git_wt_env = Some(v.clone()),
+                _ => state.record_assignment_text(k, v),
             }
-            stripped_seg_indices.insert(seg_i);
+            stripped_seg_indices.insert(*seg_i);
         }
-        for &(f_seg, nxt_seg_opt, dir) in &prefix.chdir_ops {
-            stripped_seg_indices.insert(f_seg);
+        for (f_seg, nxt_seg_opt, dir) in &prefix.chdir_ops {
+            stripped_seg_indices.insert(*f_seg);
             if let Some(ns) = nxt_seg_opt {
-                stripped_seg_indices.insert(ns);
+                stripped_seg_indices.insert(*ns);
             }
             if dir.is_empty() && nxt_seg_opt.is_none() {
                 cmd_cwd_known = false;
@@ -2122,85 +4783,27 @@ fn bash_texts_inner(
             }
         }
         if prefix.uses_xargs {
-            hits.push(
-                "publish command via xargs dynamic arguments cannot be inspected (fail closed)"
-                    .to_string(),
+            state.push_hit(
+                "publish command via xargs dynamic arguments cannot be inspected (fail closed)",
             );
         }
 
-        // If the publish segment is a nested shell invocation (`eval` or `sh`/`bash` `-c`),
-        // inspect the inner script recursively with the effective wrapper working directory.
-        if !matches!(prog, "gh" | "git") {
-            if let Some(inner_script) = extract_nested_shell_script(&words_only, cmd_start) {
-                if let Some((inner_texts, inner_hits)) =
-                    bash_texts_inner(&inner_script, &cmd_cwd, home, cmd_cwd_known, depth + 1)
-                {
-                    texts.extend(inner_texts);
-                    for h in inner_hits {
-                        if !hits.contains(&h) {
-                            hits.push(h);
-                        }
-                    }
-                }
-                // Also scan any redirections / heredocs attached directly to the outer shell command.
-                let mut si = 0usize;
-                while si < seg.len() {
-                    match &seg[si] {
-                        ShellTok::Heredoc { body, .. } => texts.push(body.clone()),
-                        ShellTok::Op(op) if op == "<" => {
-                            if let Some(ShellTok::Word(target)) = seg.get(si + 1) {
-                                files.push((
-                                    target.clone(),
-                                    shell_cwd.clone(),
-                                    shell_cwd_known,
-                                ));
-                                si += 2;
-                                continue;
-                            }
-                        }
-                        ShellTok::Op(op) if op == "<<<" => {
-                            if let Some(ShellTok::Word(target)) = seg.get(si + 1) {
-                                texts.push(target.clone());
-                                si += 2;
-                                continue;
-                            }
-                        }
-                        _ => {}
-                    }
-                    si += 1;
-                }
-                continue;
-            }
-        }
-
-        let is_git = prog == "git";
-        let git_subcmd_pos = if is_git {
-            skip_git_global_opts(&words_only, cmd_start + 1)
-        } else {
-            cmd_start
-        };
-        let git_subcmd = if is_git {
-            words_only.get(git_subcmd_pos).copied().unwrap_or("")
-        } else {
-            ""
-        };
         let cmd_start_seg_idx = cmd_words
             .get(cmd_start)
-            .map(|&(si, _)| si)
+            .map(|rw| rw.seg_idx)
             .unwrap_or(0);
 
-        // Pass 1b: Inspect `git` global options strictly before `git_subcmd_pos`
-        // so subcommand flags like `git commit -C <commit>` are never mistaken
-        // for `git -C <dir>`.
         if is_git {
             let global_end = git_subcmd_pos.min(cmd_words.len());
             let mut gw = cmd_start + 1;
             while gw < global_end {
-                let (seg_i, w) = cmd_words[gw];
+                let seg_i = cmd_words[gw].seg_idx;
+                let w = cmd_words[gw].text.as_str();
                 if w == "-C" {
                     stripped_seg_indices.insert(seg_i);
                     if gw + 1 < global_end {
-                        let (nxt_seg_i, dir) = cmd_words[gw + 1];
+                        let nxt_seg_i = cmd_words[gw + 1].seg_idx;
+                        let dir = cmd_words[gw + 1].text.as_str();
                         stripped_seg_indices.insert(nxt_seg_i);
                         match expand_path(dir, &cmd_cwd, home, cmd_cwd_known) {
                             Ok(p) => cmd_cwd = p,
@@ -2215,9 +4818,8 @@ fn bash_texts_inner(
                 if w == "--work-tree" {
                     stripped_seg_indices.insert(seg_i);
                     if gw + 1 < global_end {
-                        let (nxt_seg_i, dir) = cmd_words[gw + 1];
-                        stripped_seg_indices.insert(nxt_seg_i);
-                        git_wt_flag = Some(dir);
+                        stripped_seg_indices.insert(cmd_words[gw + 1].seg_idx);
+                        git_wt_flag = Some(cmd_words[gw + 1].text.clone());
                     } else {
                         cmd_cwd_known = false;
                     }
@@ -2227,9 +4829,8 @@ fn bash_texts_inner(
                 if w == "--git-dir" {
                     stripped_seg_indices.insert(seg_i);
                     if gw + 1 < global_end {
-                        let (nxt_seg_i, dir) = cmd_words[gw + 1];
-                        stripped_seg_indices.insert(nxt_seg_i);
-                        git_dir_flag = Some(dir);
+                        stripped_seg_indices.insert(cmd_words[gw + 1].seg_idx);
+                        git_dir_flag = Some(cmd_words[gw + 1].text.clone());
                     } else {
                         cmd_cwd_known = false;
                     }
@@ -2238,12 +4839,13 @@ fn bash_texts_inner(
                 }
                 if w == "-c" {
                     if gw + 1 < global_end {
-                        let (nxt_seg_i, kv) = cmd_words[gw + 1];
+                        let nxt_seg_i = cmd_words[gw + 1].seg_idx;
+                        let kv = cmd_words[gw + 1].text.as_str();
                         if let Some((k, v)) = kv.split_once('=') {
                             if k.trim().eq_ignore_ascii_case("core.worktree") {
                                 stripped_seg_indices.insert(seg_i);
                                 stripped_seg_indices.insert(nxt_seg_i);
-                                git_cfg_wt = Some(v);
+                                git_cfg_wt = Some(v.to_string());
                             }
                         }
                     }
@@ -2256,8 +4858,8 @@ fn bash_texts_inner(
                 }
                 if w == "--exec-path"
                     && gw + 1 < global_end
-                    && (cmd_words[gw + 1].1.starts_with('/')
-                        || cmd_words[gw + 1].1.starts_with('.'))
+                    && (cmd_words[gw + 1].text.starts_with('/')
+                        || cmd_words[gw + 1].text.starts_with('.'))
                 {
                     gw += 2;
                     continue;
@@ -2270,15 +4872,15 @@ fn bash_texts_inner(
                     }
                 } else if let Some(dir) = w.strip_prefix("--work-tree=") {
                     stripped_seg_indices.insert(seg_i);
-                    git_wt_flag = Some(dir);
+                    git_wt_flag = Some(dir.to_string());
                 } else if let Some(dir) = w.strip_prefix("--git-dir=") {
                     stripped_seg_indices.insert(seg_i);
-                    git_dir_flag = Some(dir);
+                    git_dir_flag = Some(dir.to_string());
                 } else if let Some(kv) = w.strip_prefix("-c").filter(|r| !r.is_empty()) {
                     if let Some((k, v)) = kv.split_once('=') {
                         if k.trim().eq_ignore_ascii_case("core.worktree") {
                             stripped_seg_indices.insert(seg_i);
-                            git_cfg_wt = Some(v);
+                            git_cfg_wt = Some(v.to_string());
                         }
                     }
                 }
@@ -2286,11 +4888,9 @@ fn bash_texts_inner(
             }
         }
 
-        // Compute effective working directory for command-level file flags (`-F`, `--file`, etc.).
-        // Note: `git commit` runs `setup_work_tree()`, whereas `git tag` and `git notes` do not.
         let (eff_cwd, eff_cwd_known) = if is_git && git_subcmd == "commit" {
             let mut known = cmd_cwd_known;
-            let resolved_gd = match git_dir_flag.or(git_dir_env) {
+            let resolved_gd = match git_dir_flag.as_deref().or(git_dir_env.as_deref()) {
                 Some(raw_gd) => match expand_path(raw_gd, &cmd_cwd, home, known) {
                     Ok(p) => Some(p),
                     Err(_) => {
@@ -2301,12 +4901,12 @@ fn bash_texts_inner(
                 None => None,
             };
 
-            if let Some(raw_wt) = git_wt_flag.or(git_wt_env) {
+            if let Some(raw_wt) = git_wt_flag.as_deref().or(git_wt_env.as_deref()) {
                 match expand_path(raw_wt, &cmd_cwd, home, known) {
                     Ok(wt) => apply_git_work_tree(&cmd_cwd, known, &wt),
                     Err(_) => (cmd_cwd.clone(), false),
                 }
-            } else if let Some(raw_cfg_wt) = git_cfg_wt {
+            } else if let Some(ref raw_cfg_wt) = git_cfg_wt {
                 let base_gd = resolved_gd
                     .clone()
                     .or_else(|| known.then(|| discover_git_dir(&cmd_cwd)).flatten());
@@ -2335,64 +4935,204 @@ fn bash_texts_inner(
             (cmd_cwd.clone(), cmd_cwd_known)
         };
 
+        // Positional file arguments for `gh gist create/new/edit` and `gh release create/new/upload` (BLK-3),
+        // plus `gh alias import [<file>|-]`.
+        if is_gh && gh_subcmd == "alias" && gh_act == "import" {
+            let mut pos_found = false;
+            for rw in cmd_words.iter().skip(gh_act_pos + 1) {
+                if rw.text == "--" {
+                    continue;
+                }
+                if rw.text == "-" || !rw.text.starts_with('-') {
+                    pos_found = true;
+                    state
+                        .files
+                        .push((rw.text.clone(), eff_cwd.clone(), eff_cwd_known));
+                    stripped_seg_indices.insert(rw.seg_idx);
+                }
+            }
+            if !pos_found {
+                state.push_hit("gh alias import from stdin cannot be inspected (fail closed)");
+            }
+        } else if is_gh && is_gh_positional_file_command(&gh_subcmd, &gh_act) {
+            let mut m = gh_act_pos + 1;
+            let mut past_dd = false;
+            let mut pos_idx = 0usize;
+            while m < cmd_words.len() {
+                let rw = &cmd_words[m];
+                let t = rw.text.as_str();
+                if !past_dd && t == "--" {
+                    past_dd = true;
+                    m += 1;
+                    continue;
+                }
+                if !past_dd && t != "-" && t.starts_with('-') {
+                    if is_file_flag(t, false, "") || t == "-F" || FIELD_FLAGS.contains(&t) {
+                        m += 2;
+                        continue;
+                    }
+                    if let Some((fl, val)) = t.split_once('=') {
+                        if gh_flag_takes_value(&gh_subcmd, &gh_act, fl) == Some(true) {
+                            state
+                                .files
+                                .push((val.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            stripped_seg_indices.insert(rw.seg_idx);
+                        }
+                        m += 1;
+                        continue;
+                    }
+                    if let Some(takes_file) = gh_flag_takes_value(&gh_subcmd, &gh_act, t) {
+                        if takes_file {
+                            if let Some(nxt) = cmd_words.get(m + 1) {
+                                state.files.push((
+                                    nxt.text.clone(),
+                                    eff_cwd.clone(),
+                                    eff_cwd_known,
+                                ));
+                                stripped_seg_indices.insert(rw.seg_idx);
+                                stripped_seg_indices.insert(nxt.seg_idx);
+                            } else {
+                                state.push_hit(
+                                    "publish command file flag missing path (fail closed)",
+                                );
+                            }
+                        }
+                        m += 2;
+                        continue;
+                    }
+                    if gh_subcmd == "gist" && gh_act == "edit" {
+                        if let Some(attached) = t.strip_prefix("-a").filter(|r| !r.is_empty()) {
+                            state.files.push((
+                                attached.to_string(),
+                                eff_cwd.clone(),
+                                eff_cwd_known,
+                            ));
+                            stripped_seg_indices.insert(rw.seg_idx);
+                            m += 1;
+                            continue;
+                        }
+                    }
+                    m += 1;
+                    continue;
+                }
+
+                // Positional operand!
+                let is_upload_file = match (gh_subcmd.as_str(), gh_act.as_str()) {
+                    ("gist", "create" | "new") => true,
+                    ("gist", "edit") => pos_idx >= 1,
+                    ("release", "create" | "new" | "upload") => pos_idx >= 1,
+                    _ => false,
+                };
+                if is_upload_file {
+                    if rw.dynamic_prog || rw.has_glob {
+                        state.push_hit(
+                            "publish command file operand uses dynamic expansion or glob (fail closed)",
+                        );
+                    } else if gh_subcmd == "release" {
+                        if let Some((fp, label)) = t.split_once('#') {
+                            state
+                                .files
+                                .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            if !label.is_empty() {
+                                state.texts.push(label.to_string());
+                            }
+                        } else {
+                            state
+                                .files
+                                .push((t.to_string(), eff_cwd.clone(), eff_cwd_known));
+                        }
+                        stripped_seg_indices.insert(rw.seg_idx);
+                    } else {
+                        state
+                            .files
+                            .push((t.to_string(), eff_cwd.clone(), eff_cwd_known));
+                        stripped_seg_indices.insert(rw.seg_idx);
+                    }
+                }
+                pos_idx += 1;
+                m += 1;
+            }
+
+            // `cat secret.txt | gh gist create` (0 positional files, reading stdin)
+            if gh_subcmd == "gist" && matches!(gh_act.as_str(), "create" | "new") && pos_idx == 0 {
+                let has_redir_stdin = active_seg.iter().any(|tk| {
+                    matches!(tk, ShellTok::Heredoc { .. })
+                        || matches!(tk, ShellTok::Op(op) if matches!(op.as_str(), "<" | "<<<"))
+                });
+                if !has_redir_stdin {
+                    if let Some(ref piped_opt) = incoming_pipe {
+                        match piped_opt {
+                            Some(s) => state.texts.push(s.clone()),
+                            None => state.push_hit(
+                                "gh gist create piped stdin cannot be statically inspected (fail closed)",
+                            ),
+                        }
+                    } else {
+                        state.push_hit(
+                            "gh gist create without file operands reads stdin (fail closed)",
+                        );
+                    }
+                }
+            }
+        }
+
         let mut kept: Vec<String> = Vec::new();
         let mut i = 0usize;
         let mut past_double_dash = false;
+        let git_sub_str = git_subcmd.as_str();
 
-        while i < seg.len() {
+        while i < active_seg.len() {
             if stripped_seg_indices.contains(&i) {
                 i += 1;
                 continue;
             }
-            match &seg[i] {
+            match &active_seg[i] {
                 ShellTok::Heredoc { body, .. } => {
-                    texts.push(body.clone());
+                    state.texts.push(body.clone());
                     i += 1;
                 }
                 ShellTok::Op(op) => {
                     if op == "<" {
-                        // Shell input redirections are opened by the parent shell in `shell_cwd`
-                        // before `env -C` or `git -C` executes.
-                        match seg.get(i + 1) {
+                        match active_seg.get(i + 1) {
                             Some(ShellTok::Word(target)) => {
-                                files.push((
-                                    target.clone(),
-                                    shell_cwd.clone(),
-                                    shell_cwd_known,
+                                state.files.push((
+                                    target.text.clone(),
+                                    state.shell_cwd.clone(),
+                                    state.shell_cwd_known,
                                 ));
                                 i += 2;
                                 continue;
                             }
                             _ => {
-                                hits.push(
-                                    "publish command input redirection missing file path (fail closed)"
-                                        .to_string(),
+                                state.push_hit(
+                                    "publish command input redirection missing file path (fail closed)",
                                 );
                             }
                         }
                     } else if op == "<<<" {
-                        if let Some(ShellTok::Word(target)) = seg.get(i + 1) {
-                            texts.push(target.clone());
+                        if let Some(ShellTok::Word(target)) = active_seg.get(i + 1) {
+                            state.texts.push(target.text.clone());
                             i += 2;
                             continue;
                         }
-                    } else if matches!(op.as_str(), ">" | ">>" | ">|" | ">&" | "<&") {
-                        // Skip local output-redirection log file path or fd target.
-                        if matches!(seg.get(i + 1), Some(ShellTok::Word(_))) {
-                            i += 2;
-                            continue;
-                        }
-                    } else if matches!(op.as_str(), "<<" | "<<-") {
-                        // Skip the heredoc delimiter word; body is in ShellTok::Heredoc.
-                        if matches!(seg.get(i + 1), Some(ShellTok::Word(_))) {
-                            i += 2;
-                            continue;
-                        }
+                    } else if matches!(
+                        op.as_str(),
+                        ">" | ">>" | ">|" | ">&" | "<&" | "<<" | "<<-"
+                    ) && matches!(active_seg.get(i + 1), Some(ShellTok::Word(_)))
+                    {
+                        i += 2;
+                        continue;
                     }
                     i += 1;
                 }
-                ShellTok::Word(w) => {
-                    let t = w.as_str();
+                ShellTok::Word(sw) => {
+                    let expanded_t = if sw.has_var && !sw.has_cmd_subst {
+                        expand_var_string(&sw.text, &seg_env).unwrap_or_else(|_| sw.text.clone())
+                    } else {
+                        sw.text.clone()
+                    };
+                    let t = expanded_t.as_str();
+
                     if past_double_dash {
                         kept.push(t.to_string());
                         i += 1;
@@ -2404,34 +5144,41 @@ fn bash_texts_inner(
                         i += 1;
                         continue;
                     }
-                    let nxt_word = match seg.get(i + 1) {
+                    let nxt_word_expanded = match active_seg.get(i + 1) {
                         Some(ShellTok::Word(nw)) if !stripped_seg_indices.contains(&(i + 1)) => {
-                            Some(nw.as_str())
+                            if nw.has_var && !nw.has_cmd_subst {
+                                match expand_var_string(&nw.text, &seg_env) {
+                                    Ok(s) => Some(s),
+                                    Err(_) => Some(nw.text.clone()),
+                                }
+                            } else {
+                                Some(nw.text.clone())
+                            }
                         }
                         _ => None,
                     };
+                    let nxt_word = nxt_word_expanded.as_deref();
 
-                    // `--body-file <path>` / `--notes-file <path>` / `--file <path>` / `--input <path>`,
-                    // Git `parse-options` abbreviations (`--f`, `--fi`, `--fil`), `git commit -t`/`--template`,
-                    // and combined short clusters (`git commit -aF <path>` / `-aF<path>`).
-                    if is_file_flag(t, is_git, git_subcmd) {
+                    if is_file_flag(t, is_git, git_sub_str) {
                         if let Some(fp) = nxt_word {
-                            files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            state
+                                .files
+                                .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
                             i += 2;
                         } else {
-                            hits.push(
-                                "publish command body-file flag missing path (fail closed)"
-                                    .to_string(),
+                            state.push_hit(
+                                "publish command body-file flag missing path (fail closed)",
                             );
                             i += 1;
                         }
                         continue;
                     }
-                    if let Some(attached_opt) = split_short_git_file_cluster(t, is_git, git_subcmd)
+                    if let Some(attached_opt) =
+                        split_short_git_file_cluster(t, is_git, git_sub_str)
                     {
                         match attached_opt {
                             Some(attached_path) => {
-                                files.push((
+                                state.files.push((
                                     attached_path.to_string(),
                                     eff_cwd.clone(),
                                     eff_cwd_known,
@@ -2440,12 +5187,13 @@ fn bash_texts_inner(
                             }
                             None => {
                                 if let Some(fp) = nxt_word {
-                                    files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    state
+                                        .files
+                                        .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
                                     i += 2;
                                 } else {
-                                    hits.push(
-                                        "publish command body-file flag missing path (fail closed)"
-                                            .to_string(),
+                                    state.push_hit(
+                                        "publish command body-file flag missing path (fail closed)",
                                     );
                                     i += 1;
                                 }
@@ -2454,38 +5202,41 @@ fn bash_texts_inner(
                         continue;
                     }
 
-                    // `-F` (both `gh` and `git`) and `gh`-only `-f` / `--field` / `--raw-field`
-                    // (in `git tag -f -F` / `git notes add -f -F`, `-f` is boolean `--force`
-                    // and must NOT consume the following `-F` token!).
                     if t == "-F" || (!is_git && FIELD_FLAGS.contains(&t)) {
                         if let Some(nxt) = nxt_word {
-                            if t != "-F" && !nxt.contains('=') && !nxt.starts_with('@') && nxt.starts_with('-') {
+                            if t != "-F"
+                                && !nxt.contains('=')
+                                && !nxt.starts_with('@')
+                                && nxt.starts_with('-')
+                            {
                                 kept.push(t.to_string());
                                 i += 1;
                                 continue;
                             }
                             if let Some((k, v)) = nxt.split_once('=') {
                                 if let Some(fp) = v.strip_prefix('@') {
-                                    files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    state
+                                        .files
+                                        .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
                                     kept.push(k.to_string());
                                 } else {
                                     kept.push(nxt.to_string());
                                 }
                             } else if t == "-F" {
-                                // Both `gh pr/issue/release/gist/discussion -F <file|-` and
-                                // `git commit/tag/notes -F <file|-` pass a bare path or `-` without `@`.
                                 let fp = nxt.strip_prefix('@').unwrap_or(nxt);
-                                files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                state
+                                    .files
+                                    .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
                             } else if let Some(fp) = nxt.strip_prefix('@') {
-                                files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                state
+                                    .files
+                                    .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
                             } else {
                                 kept.push(nxt.to_string());
                             }
                             i += 2;
                         } else if t == "-F" {
-                            hits.push(
-                                "publish command -F flag missing path (fail closed)".to_string(),
-                            );
+                            state.push_hit("publish command -F flag missing path (fail closed)");
                             i += 1;
                         } else {
                             kept.push(t.to_string());
@@ -2494,25 +5245,32 @@ fn bash_texts_inner(
                         continue;
                     }
 
-                    // `--flag=value` spellings (including Git `parse-options` abbreviated `--fil=...`)
                     if let Some((flag, val)) = t.split_once('=') {
-                        if is_file_flag(flag, is_git, git_subcmd) {
-                            files.push((val.to_string(), eff_cwd.clone(), eff_cwd_known));
+                        if is_file_flag(flag, is_git, git_sub_str) {
+                            state
+                                .files
+                                .push((val.to_string(), eff_cwd.clone(), eff_cwd_known));
                             i += 1;
                             continue;
                         }
                         if flag == "-F" || (!is_git && FIELD_FLAGS.contains(&flag)) {
                             if let Some((k, v)) = val.split_once('=') {
                                 if let Some(fp) = v.strip_prefix('@') {
-                                    files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    state
+                                        .files
+                                        .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
                                     kept.push(k.to_string());
                                 } else {
                                     kept.push(val.to_string());
                                 }
                             } else if let Some(fp) = val.strip_prefix('@') {
-                                files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                state
+                                    .files
+                                    .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
                             } else if flag == "-F" {
-                                files.push((val.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                state
+                                    .files
+                                    .push((val.to_string(), eff_cwd.clone(), eff_cwd_known));
                             } else {
                                 kept.push(t.to_string());
                             }
@@ -2521,10 +5279,11 @@ fn bash_texts_inner(
                         }
                     }
 
-                    // Attached `-F<file>`, `-F-`, `-Fkey=@file`, `-fbody=@file`, plus `git commit -t<file>`
-                    if is_git && git_subcmd == "commit" {
+                    if is_git && git_sub_str == "commit" {
                         if let Some(rest) = t.strip_prefix("-t").filter(|r| !r.is_empty()) {
-                            files.push((rest.to_string(), eff_cwd.clone(), eff_cwd_known));
+                            state
+                                .files
+                                .push((rest.to_string(), eff_cwd.clone(), eff_cwd_known));
                             i += 1;
                             continue;
                         }
@@ -2532,13 +5291,15 @@ fn bash_texts_inner(
                     if let Some(rest) = t.strip_prefix("-F").filter(|r| !r.is_empty()) {
                         if let Some((k, v)) = rest.split_once('=') {
                             if let Some(fp) = v.strip_prefix('@') {
-                                files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                state
+                                    .files
+                                    .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
                                 kept.push(k.to_string());
                             } else {
                                 kept.push(rest.to_string());
                             }
                         } else {
-                            files.push((
+                            state.files.push((
                                 rest.strip_prefix('@').unwrap_or(rest).to_string(),
                                 eff_cwd.clone(),
                                 eff_cwd_known,
@@ -2551,12 +5312,25 @@ fn bash_texts_inner(
                         if let Some(rest) = t.strip_prefix("-f").filter(|r| !r.is_empty()) {
                             if let Some((k, v)) = rest.split_once('=') {
                                 if let Some(fp) = v.strip_prefix('@') {
-                                    files.push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    state
+                                        .files
+                                        .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
                                     kept.push(k.to_string());
                                     i += 1;
                                     continue;
                                 }
                             }
+                        }
+                    }
+
+                    // Strip attached short value flags (`-b<val>`, `-m<val>`, `-n<val>`, etc.)
+                    // so leading ASCII letter does not defeat `\b` word-boundary rules.
+                    if t.starts_with('-') && !t.starts_with("--") && t.len() > 2 && !t.contains('=') {
+                        let first_ch = t[1..].chars().next().unwrap_or('\0');
+                        if matches!(first_ch, 'b' | 'm' | 'n' | 't' | 'd' | 'c' | 'a' | 'r') {
+                            kept.push(t[1 + first_ch.len_utf8()..].to_string());
+                            i += 1;
+                            continue;
                         }
                     }
 
@@ -2567,35 +5341,27 @@ fn bash_texts_inner(
         }
 
         if !kept.is_empty() {
-            texts.push(kept.join(" "));
+            state.texts.push(kept.join(" "));
         }
-    }
 
-    if assigned_vals.len() >= 2 {
-        let mut concat = String::new();
-        for val in &assigned_vals {
-            if concat.len() + val.len() <= 65_536 {
-                concat.push_str(val);
-            }
-        }
-        if !concat.is_empty() {
-            texts.push(concat);
-        }
-    }
-
-    for (f, f_cwd, f_cwd_known) in files {
-        let (content, err_hit) = read_file_checked(&f, &f_cwd, home, f_cwd_known);
-        if let Some(text) = content {
-            texts.push(text);
-        }
-        if let Some(reason) = err_hit {
-            if !hits.contains(&reason) {
-                hits.push(reason);
+        if trailing_op.as_deref() == Some("(") {
+            subshell_stack.push((
+                state.var_env.clone(),
+                state.shell_cwd.clone(),
+                state.shell_cwd_known,
+                state.git_aliases.clone(),
+                state.gh_aliases.clone(),
+            ));
+        } else if trailing_op.as_deref() == Some(")") {
+            if let Some((ve, sc, sk, ga, gha)) = subshell_stack.pop() {
+                state.var_env = ve;
+                state.shell_cwd = sc;
+                state.shell_cwd_known = sk;
+                state.git_aliases = ga;
+                state.gh_aliases = gha;
             }
         }
     }
-
-    Some((texts, hits))
 }
 
 fn resolve_envelope_base_cwd(val: &Value) -> PathBuf {
@@ -2646,17 +5412,34 @@ fn guard_hits(val: &Value, home: &Path, explicit: Option<&Path>) -> Vec<String> 
 }
 
 /// PreToolUse hook mode: reads JSON from stdin, fails closed with exit code 2 on error or sensitive match.
-/// `sensitive-guard --check-patterns [path]` validates the local pattern file instead (klaw-lean4 #984).
+/// `sensitive-guard --check-patterns [--] [path]` validates the local pattern file instead (klaw-lean4 #984).
 pub fn run_guard(args: &[String]) -> i32 {
     if !args.is_empty() && args[0] == "--check-patterns" {
-        if args.len() > 2 {
-            eprintln!("usage: klaw-gov sensitive-guard [--check-patterns [path]]");
-            return 2;
-        }
-        return check_patterns(args.get(1).map(Path::new));
+        let path_arg = match args.get(1).map(String::as_str) {
+            None => None,
+            Some("--") => {
+                if args.len() > 3 {
+                    eprintln!("usage: klaw-gov sensitive-guard [--check-patterns [--] [path]]");
+                    return 2;
+                }
+                args.get(2).map(Path::new)
+            }
+            Some(a) if a.starts_with('-') => {
+                eprintln!("usage: klaw-gov sensitive-guard [--check-patterns [--] [path]]");
+                return 2;
+            }
+            Some(a) => {
+                if args.len() > 2 {
+                    eprintln!("usage: klaw-gov sensitive-guard [--check-patterns [--] [path]]");
+                    return 2;
+                }
+                Some(Path::new(a))
+            }
+        };
+        return check_patterns(path_arg);
     }
     if !args.is_empty() {
-        eprintln!("usage: klaw-gov sensitive-guard [--check-patterns [path]]");
+        eprintln!("usage: klaw-gov sensitive-guard [--check-patterns [--] [path]]");
         return 2;
     }
     let mut buf = String::new();
@@ -3825,6 +6608,215 @@ mod tests {
                     "clean counterpart must pass without over-blocking ({cmd}): {hits:?}"
                 );
             }
+
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn inv10_cmd_var_subst_wrappers_stdin_shells_gist_release_aliases_and_heredoc_fold() {
+        with_isolated_local_patterns(|| {
+            let uniq = format!(
+                "klaw_gov_r3_inv10_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(&uniq);
+            let home_dir = root.join("home");
+            let gh_cfg = home_dir.join(".config/gh");
+            let git_dir = root.join(".git");
+            fs::create_dir_all(&gh_cfg).unwrap();
+            fs::create_dir_all(&git_dir).unwrap();
+            fs::write(git_dir.join("HEAD"), "ref: refs/heads/develop\n").unwrap();
+            fs::write(
+                git_dir.join("config"),
+                "[alias]\n\tdiskci = commit\n\tdiskst = status\n",
+            )
+            .unwrap();
+            fs::write(
+                gh_cfg.join("config.yml"),
+                "aliases:\n    diskco: pr comment\n    diskvw: pr view\n",
+            )
+            .unwrap();
+
+            let leak_file = root.join("leak.txt");
+            let clean_file = root.join("clean.txt");
+            let leak_script = root.join("leak_pub.sh");
+            let clean_script = root.join("clean_pub.sh");
+            let dash_pat = root.join("-dash-patterns.txt");
+            fs::write(&leak_file, "asset payload secret-r3-marker\n").unwrap();
+            fs::write(&clean_file, "clean public asset payload\n").unwrap();
+            fs::write(
+                &leak_script,
+                "gh pr comment 33 -b 'secret-r3-marker'\n",
+            )
+            .unwrap();
+            fs::write(&clean_script, "gh pr comment 33 -b 'clean note'\n").unwrap();
+            fs::write(&dash_pat, "secret-r3-marker\n").unwrap();
+
+            let root_s = root.to_string_lossy().into_owned();
+            let leak_script_s = leak_script.to_string_lossy().into_owned();
+            let clean_script_s = clean_script.to_string_lossy().into_owned();
+            let staged_leak = root.join("staged_leak.sh").to_string_lossy().into_owned();
+            let staged_clean = root.join("staged_clean.sh").to_string_lossy().into_owned();
+            let op_pat = root.join("op_patterns.txt");
+            fs::write(
+                &op_pat,
+                format!("{}\nsecret-r3-marker\n", regex::escape(&root_s)),
+            )
+            .unwrap();
+
+            let mk = |cwd: &Path, cmd: String| {
+                serde_json::json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": cmd}
+                })
+            };
+
+            let blocked_cases: Vec<String> = vec![
+                // BLK-1: command-name variable / command substitution / glob
+                "G=gh; \"$G\" pr comment 33 -b secret-r3-marker".to_string(),
+                "G=gh; $G pr comment 33 -b secret-r3-marker".to_string(),
+                "G=gh; ${G} pr comment 33 -b secret-r3-marker".to_string(),
+                "G=gh env X=1 ${G} pr comment 33 -b secret-r3-marker".to_string(),
+                "(G=gh; $G pr comment 33 -b secret-r3-marker)".to_string(),
+                "export G=gh; $G pr comment 33 -b secret-r3-marker".to_string(),
+                "CMD=\"gh pr comment\"; $CMD 33 -b secret-r3-marker".to_string(),
+                "$(printf gh) pr comment 33 -b 'clean but dynamic prog'".to_string(),
+                "`echo gh` pr comment 33 -b 'clean but dynamic prog'".to_string(),
+                "$(which gh) pr comment 33 -b 'clean but dynamic prog'".to_string(),
+                "/usr/bin/g? pr comment 33 -b 'clean but glob prog'".to_string(),
+                "$UNSET_PROG pr comment 33 -b 'clean but unset prog'".to_string(),
+                "git $UNSET_SUB -m 'clean'".to_string(),
+                "gh $UNSET_SUB 33 -b 'clean'".to_string(),
+                "gh pr $UNSET_ACT 33 -b 'clean'".to_string(),
+                // BLK-2: wrapper options (-O / +O, env -S / --split-string) & stdin/script-file shells
+                "bash -O extglob -c 'gh pr comment 33 -b secret-r3-marker'".to_string(),
+                "bash +O extglob -c 'gh pr comment 33 -b secret-r3-marker'".to_string(),
+                "env -S 'gh pr comment 33 -b secret-r3-marker'".to_string(),
+                "env -S'gh pr comment 33 -b secret-r3-marker'".to_string(),
+                "env --split-string='gh pr comment 33 -b secret-r3-marker'".to_string(),
+                "env --split-string 'gh pr comment 33 -b secret-r3-marker'".to_string(),
+                "bash <<< 'gh pr comment 33 -b secret-r3-marker'".to_string(),
+                "echo 'gh pr comment 33 -b secret-r3-marker' | bash".to_string(),
+                format!("printf 'gh pr comment 33 -b secret-r3-marker\\n' > \"{staged_leak}\"; . \"{staged_leak}\""),
+                format!("source \"{leak_script_s}\""),
+                format!("bash \"{leak_script_s}\""),
+                format!("bash < \"{leak_script_s}\""),
+                "bash <<'EOF'\ngh pr comment 33 -b secret-r3-marker\nEOF".to_string(),
+                "uname -a | bash".to_string(),
+                // BLK-3: gh gist / release positional files, -a/--add, stdin, attached short flags
+                "gh gist create leak.txt".to_string(),
+                "gh gist create -".to_string(),
+                "gh gist create --public".to_string(),
+                "gh gist new --public leak.txt".to_string(),
+                "gh gist edit abc123 leak.txt".to_string(),
+                "gh gist edit abc123 -a leak.txt".to_string(),
+                "gh gist edit abc123 --add leak.txt".to_string(),
+                "gh release create v1 leak.txt".to_string(),
+                "gh release create v1 'leak.txt#Asset Label'".to_string(),
+                format!("gh release create v1 -n'{}.{}' clean.txt", "192.168", "1.3"),
+                "gh release new v1 leak.txt".to_string(),
+                "gh release upload v1 leak.txt".to_string(),
+                // BLK-4: git / gh aliases (-c alias.*, git config alias.*, gh alias set, disk config)
+                "git -c alias.x=commit x --allow-empty -m secret-r3-marker".to_string(),
+                "git -calias.x=commit x --allow-empty -m secret-r3-marker".to_string(),
+                "git -c alias.y='!gh pr comment 33 -b secret-r3-marker' y".to_string(),
+                "git config alias.ci commit && git ci --allow-empty -m secret-r3-marker".to_string(),
+                "git diskci --allow-empty -m secret-r3-marker".to_string(),
+                "gh alias set --clobber co 'pr comment'; gh co 33 -b secret-r3-marker".to_string(),
+                "gh alias set --shell pub 'gh pr comment \"$1\" -b \"$2\"'; gh pub 33 secret-r3-marker".to_string(),
+                "gh diskco 33 -b secret-r3-marker".to_string(),
+                // validNB-2 negative controls: static heredoc with secret, unquoted heredoc subst, dynamic subst
+                "git commit -m \"$(cat <<'EOF'\nsecret-r3-marker\nEOF\n)\"".to_string(),
+                "git commit -m \"$(cat <<EOF\nclean text\nEOF\n)\"".to_string(),
+                "gh pr comment 33 -b \"at $(date +%F)\"".to_string(),
+            ];
+
+            for cmd in &blocked_cases {
+                let hits = guard_hits(&mk(&root, cmd.clone()), &home_dir, Some(&op_pat));
+                assert!(
+                    !hits.is_empty(),
+                    "must block Round 3 bypass/negative case: {cmd}"
+                );
+            }
+
+            let allowed_cases: Vec<String> = vec![
+                // Clean counterparts for BLK-1..BLK-4 + validNB-2 static quoted-heredoc
+                "G=gh; \"$G\" pr comment 33 -b 'clean note'".to_string(),
+                "G=gh; $G pr comment 33 -b 'clean note'".to_string(),
+                "G=gh; ${G} pr comment 33 -b 'clean note'".to_string(),
+                "G=gh env X=1 ${G} pr comment 33 -b 'clean note'".to_string(),
+                "(G=gh; $G pr comment 33 -b 'clean note')".to_string(),
+                "G=gh; \"$G\" pr view 33".to_string(),
+                "E=echo; \"$E\" secret-r3-marker".to_string(),
+                "bash -O extglob -c \"gh pr comment 33 -b 'clean note'\"".to_string(),
+                "env -S \"gh pr comment 33 -b 'clean note'\"".to_string(),
+                "env --split-string=\"gh pr comment 33 -b 'clean note'\"".to_string(),
+                "bash <<< \"gh pr comment 33 -b 'clean note'\"".to_string(),
+                "echo \"gh pr comment 33 -b 'clean note'\" | bash".to_string(),
+                format!("printf \"gh pr comment 33 -b 'clean note'\\n\" > \"{staged_clean}\"; . \"{staged_clean}\""),
+                format!("source \"{clean_script_s}\""),
+                format!("bash \"{clean_script_s}\""),
+                format!("bash < \"{clean_script_s}\""),
+                "gh gist create clean.txt".to_string(),
+                "gh gist new --public clean.txt".to_string(),
+                "gh gist edit abc123 clean.txt".to_string(),
+                "gh gist edit abc123 --add clean.txt".to_string(),
+                "gh release create v1 clean.txt".to_string(),
+                "gh release create v1 'clean.txt#Asset Label'".to_string(),
+                "gh release upload v1 clean.txt".to_string(),
+                "git -c alias.x=commit x --allow-empty -m 'clean commit'".to_string(),
+                "git -c alias.st=status st".to_string(),
+                "git -c alias.y=\"!gh pr comment 33 -b 'clean note'\" y".to_string(),
+                "git config alias.ci commit && git ci --allow-empty -m 'clean commit'".to_string(),
+                "git diskci --allow-empty -m 'clean commit'".to_string(),
+                "git diskst".to_string(),
+                "gh alias set --clobber co 'pr comment'; gh co 33 -b 'clean note'".to_string(),
+                "gh diskco 33 -b 'clean note'".to_string(),
+                "gh diskvw 33".to_string(),
+                "git commit -m \"$(cat <<'EOF'\nclean static heredoc commit message\nEOF\n)\"".to_string(),
+                "gh pr comment 33 -b \"$(cat <<-'EOF'\n\tclean indented heredoc body\n\tEOF\n)\"".to_string(),
+            ];
+
+            for cmd in &allowed_cases {
+                let hits = guard_hits(&mk(&root, cmd.clone()), &home_dir, Some(&op_pat));
+                assert!(
+                    hits.is_empty(),
+                    "clean Round 3 counterpart must pass ({cmd}): {hits:?}"
+                );
+            }
+
+            // validNB-1: --check-patterns rejects leading '-' flags with usage exit 2 unless escaped by `--`
+            assert_eq!(
+                run_guard(&["--check-patterns".to_string(), "--foo".to_string()]),
+                2
+            );
+            assert_eq!(
+                run_guard(&["--check-patterns".to_string(), "-v".to_string()]),
+                2
+            );
+            assert_eq!(
+                run_guard(&[
+                    "--check-patterns".to_string(),
+                    "--".to_string(),
+                    dash_pat.to_string_lossy().into_owned(),
+                ]),
+                0
+            );
+            assert_eq!(
+                run_guard(&[
+                    "--check-patterns".to_string(),
+                    "--".to_string(),
+                    dash_pat.to_string_lossy().into_owned(),
+                    "extra".to_string(),
+                ]),
+                2
+            );
 
             let _ = fs::remove_dir_all(&root);
         });
