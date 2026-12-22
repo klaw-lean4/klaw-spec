@@ -107,6 +107,10 @@ fn local_patterns(explicit: Option<&Path>, home: &Path) -> (Vec<(String, Regex)>
         Some(p) => (p.to_path_buf(), true),
         None => match std::env::var("KLAW_SENSITIVE_PATTERNS") {
             Ok(v) if !v.is_empty() => (PathBuf::from(v), true),
+            // Empty/absent HOME must not resolve the default pattern file
+            // relative to the working directory: checkout contents would
+            // then control the gate. Treat as unconfigured.
+            _ if home.as_os_str().is_empty() => return (Vec::new(), Vec::new()),
             _ => (home.join(".config/klaw/sensitive-patterns.txt"), false),
         },
     };
@@ -129,6 +133,8 @@ fn local_patterns(explicit: Option<&Path>, home: &Path) -> (Vec<(String, Regex)>
             )
         }
     };
+    // A UTF-8 BOM would silently disable the first pattern.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut out = Vec::new();
     let mut errs = Vec::new();
     for (idx, raw) in text.lines().enumerate() {
@@ -138,11 +144,20 @@ fn local_patterns(explicit: Option<&Path>, home: &Path) -> (Vec<(String, Regex)>
         }
         match Regex::new(&format!("(?i){line}")) {
             Ok(rx) => out.push((format!("local-pattern ({fname}:{})", idx + 1), rx)),
-            Err(e) => errs.push(format!(
-                "local sensitive-patterns regex error ({fname}:{}): {e}",
+            // Never echo the regex error: it embeds the pattern itself,
+            // which is exactly what must stay private.
+            Err(_) => errs.push(format!(
+                "local sensitive-patterns regex error ({fname}:{}): invalid regex (redacted)",
                 idx + 1
             )),
         }
+    }
+    if configured && out.is_empty() && errs.is_empty() {
+        // Explicitly configured but zero patterns loaded is a
+        // misconfiguration, not a vacuous pass.
+        errs.push(format!(
+            "local sensitive-patterns list ({fname}) configured but no patterns loaded"
+        ));
     }
     (out, errs)
 }
@@ -207,14 +222,16 @@ fn check_patterns_in(explicit: Option<&Path>, home: &Path) -> i32 {
 }
 
 pub fn run_scan(args: &[String]) -> i32 {
-    if args.is_empty() {
+    let valid = matches!(args.len(), 1) && matches!(args[0].as_str(), "--diff" | "--all-files")
+        || args.len() == 2 && args[0] == "--text";
+    if !valid {
         eprintln!("usage: klaw-gov sensitive-scan [--diff | --all-files | --text <str>]");
         return 2;
     }
 
     match args[0].as_str() {
         "--text" => {
-            let text = args.get(1).map(String::as_str).unwrap_or("");
+            let text = args[1].as_str();
             let hits = scan_text(text);
             if hits.is_empty() {
                 println!("sensitive-scan OK");
@@ -227,7 +244,9 @@ pub fn run_scan(args: &[String]) -> i32 {
             }
         }
         "--diff" => {
-            let out = Command::new("git").args(["diff", "--cached", "-U0"]).output();
+            let out = Command::new("git")
+                .args(["diff", "--cached", "-U0"])
+                .output();
             let text = match out {
                 Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
                 Err(e) => {
@@ -235,11 +254,7 @@ pub fn run_scan(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let added: String = text
-                .lines()
-                .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let added = diff_added_text(&text);
             let hits = scan_text(&added);
             if hits.is_empty() {
                 println!("sensitive-scan --diff OK");
@@ -312,12 +327,162 @@ fn walk_dir(dir: &Path, count: &mut usize, hits: &mut Vec<String>, local: &[(Str
     }
 }
 
+/// Strip the leading `+` marker from added diff lines so line-start
+/// paths and `^...$` local patterns still match (BLK-3).
+fn diff_added_text(diff: &str) -> String {
+    diff.lines()
+        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+        .map(|l| &l[1..])
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Collect decoded strings (keys and values) from a JSON value with real
+/// newlines/tabs intact. Scanning re-serialized JSON would escape them
+/// and let multiline bodies bypass word-boundary/anchor rules (BLK-1).
+/// Hook metadata keys are never collected (BLK-2).
+fn collect_strings(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|v| collect_strings(v, out)),
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k == "cwd" || k == "transcript_path" {
+                    continue;
+                }
+                out.push(k.clone());
+                collect_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_publish_command(cmd: &str) -> bool {
+    // Publish-scoped Bash gating, mirroring klaw-lean4 sensitive_guard:
+    // ordinary local commands (cargo test, ls, ...) are not gated.
+    static PUBLISH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?:gh\s+(?:issue|pr|release|gist|discussion|label|api|repo)\b|git\s+(?:commit|tag|notes)\b)",
+        )
+        .unwrap()
+    });
+    PUBLISH.is_match(cmd)
+}
+
+/// Extract body-file paths from a publish command. Returns
+/// (files to inspect, fail_closed) where stdin bodies and command
+/// substitutions cannot be inspected and must fail closed.
+fn bash_body_files(cmd: &str) -> (Vec<String>, bool) {
+    let mut files = Vec::new();
+    let mut fail_closed = false;
+    if cmd.contains("$(") || cmd.contains('`') {
+        fail_closed = true;
+    }
+    let toks: Vec<&str> = cmd.split_whitespace().collect();
+    let mut i = 0;
+    while i < toks.len() {
+        let tok = toks[i].trim_matches(|c| c == '\'' || c == '"');
+        let mut value: Option<String> = None;
+        for flag in ["--body-file", "--notes-file", "--file", "--input"] {
+            if tok == flag {
+                value = toks
+                    .get(i + 1)
+                    .map(|v| v.trim_matches(|c| c == '\'' || c == '"').to_string());
+                i += 1;
+                break;
+            }
+            if let Some(v) = tok.strip_prefix(&format!("{flag}=")) {
+                value = Some(v.trim_matches(|c| c == '\'' || c == '"').to_string());
+                break;
+            }
+        }
+        if value.is_none() && (tok == "-F" || tok == "-f") {
+            if let Some(v) = toks.get(i + 1) {
+                let v = v.trim_matches(|c| c == '\'' || c == '"');
+                if let Some((_, path)) = v.split_once("=@") {
+                    value = Some(path.to_string());
+                } else if v.starts_with('@') {
+                    value = Some(v[1..].to_string());
+                }
+                i += 1;
+            }
+        }
+        if value.is_none() {
+            for flag in ["-F", "-f"] {
+                if let Some(rest) = tok.strip_prefix(flag) {
+                    if let Some((_, path)) = rest.split_once("=@") {
+                        value = Some(path.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(path) = value {
+            if path == "-" || path.is_empty() {
+                fail_closed = true;
+            } else {
+                files.push(path);
+            }
+        }
+        i += 1;
+    }
+    (files, fail_closed)
+}
+
+/// Guard decision over a decoded hook envelope. Scans only
+/// `tool_name` + `tool_input` decoded strings; Bash is publish-scoped
+/// with body-file inspection (BLK-1/BLK-2).
+fn guard_hits(val: &Value, home: &Path, explicit: Option<&Path>) -> Vec<String> {
+    let tool_name = val.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let tool_input = val.get("tool_input").cloned().unwrap_or(Value::Null);
+    let mut texts = Vec::new();
+    if tool_name == "Bash" {
+        let cmd = tool_input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !is_publish_command(cmd) {
+            return Vec::new();
+        }
+        texts.push(cmd.to_string());
+        let (files, fail_closed) = bash_body_files(cmd);
+        let mut hits = Vec::new();
+        if fail_closed {
+            hits.push(
+                "publish command body via stdin/command substitution cannot be inspected (fail closed)"
+                    .to_string(),
+            );
+        }
+        for f in files {
+            match fs::read_to_string(&f) {
+                Ok(content) => texts.push(content),
+                Err(_) => hits.push(format!(
+                    "publish command body file unreadable (fail closed): {f}"
+                )),
+            }
+        }
+        for t in &texts {
+            hits.extend(scan_text_with(t, home, explicit));
+        }
+        return hits;
+    }
+    collect_strings(&tool_input, &mut texts);
+    let mut hits = Vec::new();
+    for t in &texts {
+        hits.extend(scan_text_with(t, home, explicit));
+    }
+    hits
+}
+
 /// PreToolUse hook mode: reads JSON from stdin, fails closed with exit code 2 on error or sensitive match.
 /// `sensitive-guard --check-patterns [path]` validates the local pattern file instead (klaw-lean4 #984).
 pub fn run_guard(args: &[String]) -> i32 {
-    if let Some(pos) = args.iter().position(|a| a == "--check-patterns") {
-        let explicit = args.get(pos + 1).map(Path::new);
-        return check_patterns(explicit);
+    if !args.is_empty() && args[0] == "--check-patterns" {
+        if args.len() > 2 {
+            eprintln!("usage: klaw-gov sensitive-guard [--check-patterns [path]]");
+            return 2;
+        }
+        return check_patterns(args.get(1).map(Path::new));
     }
     if !args.is_empty() {
         eprintln!("usage: klaw-gov sensitive-guard [--check-patterns [path]]");
@@ -335,8 +500,8 @@ pub fn run_guard(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let serialized = val.to_string();
-    let hits = scan_text(&serialized);
+    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
+    let hits = guard_hits(&val, &home, None);
     if hits.is_empty() {
         0
     } else {
@@ -537,5 +702,159 @@ mod tests {
             command.contains("sensitive-guard"),
             "hook must run the sensitive guard: {command:?}"
         );
+    }
+
+    #[test]
+    fn guard_scans_decoded_multiline_and_ignores_envelope_metadata() {
+        // BLK-1/BLK-2 INV-10 pair: multiline/tab bodies block, clean
+        // multiline passes, envelope cwd never blocks local commands.
+        with_isolated_local_patterns(|| {
+            let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
+            let home = Path::new("/nonexistent-home-example");
+            let blocked = serde_json::json!({
+                "cwd": &["", "data", "example", "klaw-spec"].join("/"),
+                "tool_name": "mcp__github__create_issue",
+                "tool_input": {"body": format!("header\n{tok}")}
+            });
+            assert!(!guard_hits(&blocked, home, None).is_empty());
+            let tabbed = serde_json::json!({
+                "tool_name": "mcp__github__create_issue",
+                "tool_input": {"body": format!("\t{tok}")}
+            });
+            assert!(!guard_hits(&tabbed, home, None).is_empty());
+            let clean = serde_json::json!({
+                "cwd": &["", "data", "example", "klaw-spec"].join("/"),
+                "transcript_path": &["", "data", "example", "transcript.jsonl"].join("/"),
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test --locked --workspace"}
+            });
+            assert!(guard_hits(&clean, home, None).is_empty());
+            let clean_body = serde_json::json!({
+                "tool_name": "mcp__github__create_issue",
+                "tool_input": {"body": "header\nclean second line"}
+            });
+            assert!(guard_hits(&clean_body, home, None).is_empty());
+        });
+    }
+
+    #[test]
+    fn guard_publish_body_file_inspected_and_stdin_fails_closed() {
+        // BLK-2 INV-10 pair: --body-file contents block, clean file
+        // passes, stdin/substitution bodies fail closed.
+        with_isolated_local_patterns(|| {
+            let dir = temp_dir("body_file");
+            let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
+            let leak = dir.join("leak.md");
+            fs::write(&leak, format!("intro\n{tok}\n")).unwrap();
+            let clean = dir.join("clean.md");
+            fs::write(&clean, "intro\nclean\n").unwrap();
+            let home = Path::new("/nonexistent-home-example");
+            let mk = |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            assert!(!guard_hits(
+                &mk(format!(
+                    "gh issue create --title t --body-file {}",
+                    leak.display()
+                )),
+                home,
+                None
+            )
+            .is_empty());
+            assert!(guard_hits(
+                &mk(format!(
+                    "gh issue create --title t --body-file {}",
+                    clean.display()
+                )),
+                home,
+                None
+            )
+            .is_empty());
+            assert!(
+                !guard_hits(&mk("gh pr comment 1 --body-file -".to_string()), home, None)
+                    .is_empty()
+            );
+            assert!(!guard_hits(
+                &mk("gh issue create --body \"$(cat x.md)\"".to_string()),
+                home,
+                None
+            )
+            .is_empty());
+            let _ = fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn diff_added_lines_strip_plus_marker() {
+        // BLK-3 INV-10 pair: line-start path and anchored local pattern
+        // match after stripping '+', clean added lines pass.
+        with_isolated_local_patterns(|| {
+            let diff = format!(
+                "+++ b/f.txt\n+{}/example/secret\n+clean line\n",
+                ["", "data"].join("/")
+            );
+            let added = diff_added_text(&diff);
+            assert_eq!(
+                added,
+                format!("{}/example/secret\nclean line", ["", "data"].join("/"))
+            );
+            assert!(!scan_text(&added).is_empty());
+            assert!(scan_text(&diff_added_text("+clean\n+also clean\n")).is_empty());
+        });
+        let dir = temp_dir("diff_anchor");
+        let pat = dir.join("p.txt");
+        fs::write(&pat, "^secret-host-01$\n").unwrap();
+        let added = diff_added_text("+secret-host-01\n");
+        assert!(!scan_text_with(&added, &dir, Some(&pat)).is_empty());
+        assert!(scan_text_with("other-host", &dir, Some(&pat)).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_rejects_unknown_and_extra_args() {
+        // validNB-1: exact arg shapes only.
+        assert_eq!(run_guard(&["--foo".into(), "--check-patterns".into()]), 2);
+        assert_eq!(
+            run_guard(&["--check-patterns".into(), "x.txt".into(), "--extra".into()]),
+            2
+        );
+        assert_eq!(run_scan(&["--text".into()]), 2);
+        assert_eq!(
+            run_scan(&["--text".into(), "clean".into(), "extra".into()]),
+            2
+        );
+        assert_eq!(run_scan(&["--diff".into(), "extra".into()]), 2);
+    }
+
+    #[test]
+    fn pattern_file_bom_empty_and_error_redaction() {
+        // validNB-3/4/5 INV-10 pairs.
+        let dir = temp_dir("bom_empty");
+        let bom = dir.join("bom.txt");
+        fs::write(&bom, "\u{feff}bom-host-example\nsecond-host-example\n").unwrap();
+        assert!(!scan_text_with("see bom-host-example", &dir, Some(&bom)).is_empty());
+        assert!(scan_text_with("see clean host", &dir, Some(&bom)).is_empty());
+
+        let empty = dir.join("empty.txt");
+        fs::write(&empty, "# only comments\n\n").unwrap();
+        assert_eq!(check_patterns_in(Some(&empty), &dir), 1);
+        assert!(!scan_text_with("clean", &dir, Some(&empty)).is_empty());
+
+        let bad = dir.join("bad.txt");
+        fs::write(&bad, "(?<![\\w-])example-user@\n").unwrap();
+        let hits = scan_text_with("clean", &dir, Some(&bad));
+        assert!(hits.iter().any(|h| h.contains("regex error")));
+        assert!(
+            !hits.iter().any(|h| h.contains("example-user")),
+            "regex error must not echo pattern: {hits:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_home_never_reads_cwd_relative_patterns() {
+        // validNB-2: empty home is unconfigured, not cwd-relative.
+        if !env_patterns_set() {
+            let hits = scan_text_with("clean text", Path::new(""), None);
+            assert!(hits.is_empty(), "empty HOME must be unconfigured: {hits:?}");
+        }
     }
 }
