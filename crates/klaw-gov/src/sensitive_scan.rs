@@ -248,7 +248,13 @@ pub fn run_scan(args: &[String]) -> i32 {
                 .args(["diff", "--cached", "-U0"])
                 .output();
             let text = match out {
-                Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+                Ok(o) => match diff_output_text(o.status.success(), o.status.code(), &o.stdout) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("sensitive-scan: {e}");
+                        return 1;
+                    }
+                },
                 Err(e) => {
                     eprintln!("sensitive-scan: git diff failed: {e}");
                     return 1;
@@ -327,6 +333,21 @@ fn walk_dir(dir: &Path, count: &mut usize, hits: &mut Vec<String>, local: &[(Str
     }
 }
 
+/// A `git diff` child that exits non-zero (e.g. outside a repository,
+/// rc 129 with empty stdout) must fail the scan closed: treating its
+/// empty stdout as an empty diff would pass the gate unscanned.
+fn diff_output_text(success: bool, code: Option<i32>, stdout: &[u8]) -> Result<String, String> {
+    if success {
+        Ok(String::from_utf8_lossy(stdout).to_string())
+    } else {
+        Err(format!(
+            "git diff exited with status {} (fail closed)",
+            code.map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string())
+        ))
+    }
+}
+
 /// Strip the leading `+` marker from added diff lines so line-start
 /// paths and `^...$` local patterns still match (BLK-3).
 fn diff_added_text(diff: &str) -> String {
@@ -340,16 +361,16 @@ fn diff_added_text(diff: &str) -> String {
 /// Collect decoded strings (keys and values) from a JSON value with real
 /// newlines/tabs intact. Scanning re-serialized JSON would escape them
 /// and let multiline bodies bypass word-boundary/anchor rules (BLK-1).
-/// Hook metadata keys are never collected (BLK-2).
+/// Only `tool_input` is ever passed here, so envelope metadata
+/// (`cwd`/`transcript_path` at the top level) is already excluded by
+/// the caller; same-named keys nested inside `tool_input` are tool
+/// arguments and must be scanned like any other string.
 fn collect_strings(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::String(s) => out.push(s.clone()),
         Value::Array(items) => items.iter().for_each(|v| collect_strings(v, out)),
         Value::Object(map) => {
             for (k, v) in map {
-                if k == "cwd" || k == "transcript_path" {
-                    continue;
-                }
                 out.push(k.clone());
                 collect_strings(v, out);
             }
@@ -362,8 +383,11 @@ fn is_publish_command(cmd: &str) -> bool {
     // Publish-scoped Bash gating, mirroring klaw-lean4 sensitive_guard:
     // ordinary local commands (cargo test, ls, ...) are not gated.
     static PUBLISH: LazyLock<Regex> = LazyLock::new(|| {
+        // Global options before the subcommand (`git -C <path> commit`,
+        // `git -c k=v commit`, `gh -R <repo> issue ...`) are valid
+        // invocation forms and must not bypass the publish scan.
         Regex::new(
-            r"\b(?:gh\s+(?:issue|pr|release|gist|discussion|label|api|repo)\b|git\s+(?:commit|tag|notes)\b)",
+            r"\b(?:gh\s+(?:(?:-R|--repo|--hostname)(?:=\S+|\s+\S+)\s+)*(?:issue|pr|release|gist|discussion|label|api|repo)\b|git\s+(?:(?:-C\s*\S+|-c\s*\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--namespace(?:=\S+|\s+\S+)|--exec-path(?:=\S+|\s+\S+)|-p|--paginate|--no-pager|--bare|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks)\s+)*(?:commit|tag|notes)\b)",
         )
         .unwrap()
     });
@@ -397,15 +421,31 @@ fn bash_body_files(cmd: &str) -> (Vec<String>, bool) {
                 break;
             }
         }
-        if value.is_none() && (tok == "-F" || tok == "-f") {
+        // `gh api` field flags: -F/--field reads `@file` values from
+        // disk; -f/--raw-field is the raw-string twin. Both spellings
+        // (separate token, `--field=...`, attached `-F...`) must have
+        // their `@file` bodies inspected.
+        let field_value = |v: &str| -> Option<String> {
+            let v = v.trim_matches(|c| c == '\'' || c == '"');
+            if let Some((_, path)) = v.split_once("=@") {
+                Some(path.to_string())
+            } else if let Some(path) = v.strip_prefix('@') {
+                Some(path.to_string())
+            } else {
+                None
+            }
+        };
+        if value.is_none() && matches!(tok, "-F" | "-f" | "--field" | "--raw-field") {
             if let Some(v) = toks.get(i + 1) {
-                let v = v.trim_matches(|c| c == '\'' || c == '"');
-                if let Some((_, path)) = v.split_once("=@") {
-                    value = Some(path.to_string());
-                } else if v.starts_with('@') {
-                    value = Some(v[1..].to_string());
-                }
+                value = field_value(v);
                 i += 1;
+            }
+        }
+        if value.is_none() {
+            for flag in ["--field=", "--raw-field="] {
+                if let Some(rest) = tok.strip_prefix(flag) {
+                    value = field_value(rest);
+                }
             }
         }
         if value.is_none() {
@@ -518,6 +558,17 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("klaw_gov_sg_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Temp dir addressed by a relative path: tests that embed the
+    /// path in a scanned publish command must not depend on TMPDIR
+    /// (an operator TMPDIR under a server data path would itself
+    /// trip the scanner and fail the clean case).
+    fn relative_temp_dir(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(format!("target/klaw_gov_sg_{tag}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -742,7 +793,7 @@ mod tests {
         // BLK-2 INV-10 pair: --body-file contents block, clean file
         // passes, stdin/substitution bodies fail closed.
         with_isolated_local_patterns(|| {
-            let dir = temp_dir("body_file");
+            let dir = relative_temp_dir("body_file");
             let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
             let leak = dir.join("leak.md");
             fs::write(&leak, format!("intro\n{tok}\n")).unwrap();
@@ -847,6 +898,155 @@ mod tests {
             "regex error must not echo pattern: {hits:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_child_failure_fails_closed_not_empty_diff() {
+        // BLK-1 INV-10 pair: a failing `git diff` (rc 129, empty
+        // stdout) is an error, never an empty/clean diff; a successful
+        // child (empty or not) yields its stdout.
+        assert!(diff_output_text(false, Some(129), b"").is_err());
+        assert!(diff_output_text(false, None, b"partial").is_err());
+        assert_eq!(diff_output_text(true, Some(0), b"").unwrap(), "");
+        assert_eq!(
+            diff_output_text(true, Some(0), b"+clean line\n").unwrap(),
+            "+clean line\n"
+        );
+    }
+
+    #[test]
+    fn guard_gh_api_field_file_bodies_inspected() {
+        // BLK-2 INV-10 pair: --field/--raw-field `@file` bodies block
+        // on a leak in every spelling, clean files pass, stdin fails
+        // closed.
+        with_isolated_local_patterns(|| {
+            let dir = relative_temp_dir("field_file");
+            let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
+            let leak = dir.join("leak.md");
+            fs::write(&leak, format!("intro\n{tok}\n")).unwrap();
+            let clean = dir.join("clean.md");
+            fs::write(&clean, "intro\nclean\n").unwrap();
+            let home = Path::new("/nonexistent-home-example");
+            let mk = |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            for cmd in [
+                format!("gh api repos/o/r/issues --field body=@{}", leak.display()),
+                format!("gh api repos/o/r/issues --field=body=@{}", leak.display()),
+                format!(
+                    "gh api repos/o/r/issues --raw-field body=@{}",
+                    leak.display()
+                ),
+                format!("gh api repos/o/r/issues -F body=@{}", leak.display()),
+            ] {
+                assert!(
+                    !guard_hits(&mk(cmd.clone()), home, None).is_empty(),
+                    "field file leak must block: {cmd}"
+                );
+            }
+            assert!(guard_hits(
+                &mk(format!(
+                    "gh api repos/o/r/issues --field body=@{}",
+                    clean.display()
+                )),
+                home,
+                None
+            )
+            .is_empty());
+            assert!(guard_hits(
+                &mk("gh api repos/o/r/issues --field title=clean".to_string()),
+                home,
+                None
+            )
+            .is_empty());
+            assert!(
+                !guard_hits(
+                    &mk("gh api repos/o/r/issues --field body=@-".to_string()),
+                    home,
+                    None
+                )
+                .is_empty(),
+                "stdin field body must fail closed"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn publish_command_global_options_do_not_bypass() {
+        // BLK-3 INV-10 pair: git/gh global options before the publish
+        // subcommand still gate; non-publish subcommands stay ungated.
+        for cmd in [
+            "git commit -m x",
+            "git -C /tmp/example commit -m x",
+            "git -C/tmp/example commit -m x",
+            "git -c user.name=example commit -m x",
+            "git --git-dir=/tmp/example/.git commit -m x",
+            "git --work-tree /tmp/example tag v1",
+            "git --no-pager -C /tmp/example notes add -m x",
+            "gh -R o/r issue create --title t",
+            "gh --repo=o/r pr comment 1 --body x",
+        ] {
+            assert!(is_publish_command(cmd), "must gate: {cmd}");
+        }
+        for cmd in [
+            "git -C /tmp/example status",
+            "git -C /tmp/example log --oneline",
+            "git diff --cached",
+            "gh -R o/r run list",
+            "cargo test --locked --workspace",
+        ] {
+            assert!(!is_publish_command(cmd), "must not gate: {cmd}");
+        }
+        // End to end: a leak in a `git -C ... commit` message blocks,
+        // a clean one passes.
+        with_isolated_local_patterns(|| {
+            let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
+            let home = Path::new("/nonexistent-home-example");
+            let mk = |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            assert!(!guard_hits(
+                &mk(format!("git -C /tmp/example commit -m {tok}")),
+                home,
+                None
+            )
+            .is_empty());
+            assert!(guard_hits(
+                &mk("git -C /tmp/example commit -m clean".to_string()),
+                home,
+                None
+            )
+            .is_empty());
+        });
+    }
+
+    #[test]
+    fn guard_scans_nested_cwd_and_transcript_path_in_tool_input() {
+        // validNB-1 INV-10 pair: envelope cwd/transcript_path are
+        // excluded by the caller, but same-named keys nested inside
+        // tool_input are tool arguments and must block on a leak
+        // while clean nested values pass.
+        with_isolated_local_patterns(|| {
+            let home = Path::new("/nonexistent-home-example");
+            let leak = ["", "data", "example", "secret"].join("/");
+            for key in ["cwd", "transcript_path"] {
+                let blocked = serde_json::json!({
+                    "tool_name": "mcp__github__create_issue",
+                    "tool_input": {"body": "clean", "meta": {key: leak}}
+                });
+                assert!(
+                    !guard_hits(&blocked, home, None).is_empty(),
+                    "nested {key} leak must block"
+                );
+                let clean = serde_json::json!({
+                    "cwd": leak,
+                    "transcript_path": leak,
+                    "tool_name": "mcp__github__create_issue",
+                    "tool_input": {"body": "clean", "meta": {key: "relative/path"}}
+                });
+                assert!(
+                    guard_hits(&clean, home, None).is_empty(),
+                    "envelope {key} and clean nested {key} must pass"
+                );
+            }
+        });
     }
 
     #[test]
