@@ -73,8 +73,10 @@ Display fields are non-empty and control-free: `LeanLawInput.name`, and
 `LeanEdgeInput.dst_law` when `is_external` is true, since an external edge
 names the unresolved cited law by its display name (spaces and `/` are
 legitimate), not by identifier. The external `dst_law` must additionally be
-trim-stable (`dst_law == dst_law.trim()`, like `cases_by_court` keys): it is
-a sentinel identity, so `" X "` beside `"X"` would double-count one
+trim-stable (`dst_law == dst_law.trim()`, like `cases_by_court` keys) and free
+of Unicode format (`Cf`) and line/paragraph separator (`Zl`/`Zp`,
+`U+2028..=U+2029`) characters: it is a sentinel identity, so `" X "`,
+`"X\u{200B}"`, or `"X\u{00AD}"` beside `"X"` would double-count one
 unresolved target in `ext_sentinels_count` and fail to join. `law_id` must
 be unique across `laws.jsonl` records: recount equality alone cannot see a
 duplicated record standing in for a missing law, so consumers discharge
