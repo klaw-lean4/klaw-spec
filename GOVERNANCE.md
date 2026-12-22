@@ -15,4 +15,4 @@ All klaw repositories enforce governance via `klaw-gov`:
 - `sensitive-scan` / `sensitive-guard`: Zero private IPs, server paths, tokens, or personal emails in public repositories.
 - `doc-path-check`: All markdown links resolve to existing files in the repository tree.
 - `deps-check`: Cross-repo Git dependencies must pin `tag =` or `rev =` (never `branch =`), with consistent tags per repository.
-- `mention-audit`: Prevents repeated `@login` spam (>= 2 per thread).
+- `mention-audit`: Audits human `@login` mentions in single-text gate mode (`--text` / `stdin`, flagging `>= 2` repeated mentions) and repository-level post-audit mode (`--repo` / `--since` / `--format`, excluding Markdown code/quotes/HTML/links and distinguishing agent-signed posts).
