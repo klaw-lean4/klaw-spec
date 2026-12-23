@@ -76,8 +76,71 @@ fn is_fence_close(line: &str, fch: char, flen: usize) -> bool {
             .is_empty()
 }
 
+/// 문단을 끊고 새 블록을 시작하는 줄의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParagraphInterrupt {
+    /// 주제 구분선(`***`·`___`·`- - -`)이나 setext 제목 밑줄(`---`·`===`)처럼
+    /// 그 줄 자체가 한 블록인 경계.
+    ThematicOrSetext,
+    /// 문단을 끊는 목록 항목(`- item`·`1. item`). 항목 내용이 뒤 줄로 이어질 수 있다.
+    ListItem,
+}
+
+/// CommonMark 문단 중단 규칙으로 이 줄이 앞 문단을 끊는지 본다.
+///
+/// - 주제 구분선: 같은 `-`·`_`·`*` 3개 이상, 사이 공백 허용.
+/// - setext 밑줄: `=` 1개 이상이나 `-` 2개 이상. 빈 항목 `-` 하나는 문단을
+///   끊지 못하는 음성 대조군이라 제외한다.
+/// - 목록: 내용 있는 글머리 항목은 끊고, 순서 항목은 1부터 시작할 때만 끊는다.
+///   `2. item`과 빈 항목(`-`, `1.`)은 문단 연속 줄이다.
+/// - 앞 공백 4칸 이상은 들여쓴 연속 줄이라 끊지 않는다.
+fn paragraph_interrupt(line: &str) -> Option<ParagraphInterrupt> {
+    let lead = line.bytes().take_while(|b| *b == b' ').count();
+    if lead > 3 {
+        return None;
+    }
+    let rest = line[lead..].trim_end_matches([' ', '\t', '\r']);
+    if rest.is_empty() {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let first = bytes[0];
+    if matches!(first, b'-' | b'_' | b'*')
+        && bytes
+            .iter()
+            .all(|b| *b == first || matches!(b, b' ' | b'\t'))
+        && bytes.iter().filter(|b| **b == first).count() >= 3
+    {
+        return Some(ParagraphInterrupt::ThematicOrSetext);
+    }
+    if bytes.iter().all(|b| *b == b'=') || (bytes.len() >= 2 && bytes.iter().all(|b| *b == b'-')) {
+        return Some(ParagraphInterrupt::ThematicOrSetext);
+    }
+    if matches!(first, b'-' | b'+' | b'*')
+        && bytes.get(1).is_some_and(|b| matches!(b, b' ' | b'\t'))
+        && !rest[2..].trim().is_empty()
+    {
+        return Some(ParagraphInterrupt::ListItem);
+    }
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=9).contains(&digits)
+        && rest[..digits].parse::<u32>() == Ok(1)
+        && bytes.get(digits).is_some_and(|b| matches!(b, b'.' | b')'))
+        && bytes
+            .get(digits + 1)
+            .is_some_and(|b| matches!(b, b' ' | b'\t'))
+        && !rest[digits + 2..].trim().is_empty()
+    {
+        return Some(ParagraphInterrupt::ListItem);
+    }
+    None
+}
+
 /// 인용 문단의 lazy 연속 줄이 끝나는 자리(새 블록이 시작되는 줄)인지 본다.
 fn starts_new_block(trimmed: &str) -> bool {
+    if paragraph_interrupt(trimmed).is_some() {
+        return true;
+    }
     if trimmed.starts_with('#') || trimmed.starts_with('>') || trimmed.starts_with('<') {
         return true;
     }
@@ -221,6 +284,14 @@ pub fn strip_non_mentions(body: &str) -> String {
             }
             continue;
         }
+        // 문단을 끊는 블록 경계(주제 구분선·setext·목록·ATX 제목)에서는 앞 문단의
+        // 미닫힘 인라인 코드 스팬이 이어지지 않는다. 경계 뒤 주석이 코드 스팬 안에
+        // 있는 것으로 오인되지 않도록 스크럽 전에 스팬 상태를 닫는다. 주석이 닫힌
+        // 줄의 뒷부분은 줄머리가 아니므로 경계 판정은 인용을 뗀 원줄(probe)로 한다.
+        let interrupt = paragraph_interrupt(probe);
+        if interrupt.is_some() || is_atx_heading_line(probe) {
+            inline_tick = None;
+        }
         let cleaned =
             scrub_comments_and_code_spans(content, &mut in_comment, depth, &mut inline_tick);
         let line = cleaned.as_str();
@@ -264,7 +335,9 @@ pub fn strip_non_mentions(body: &str) -> String {
         }
         code_block = false;
         quote_lazy = false;
-        blank_before = false;
+        // 주제 구분선·setext 밑줄은 그 줄로 블록이 끝나므로 다음 들여쓴 줄은
+        // 문단 연속이 아니라 들여쓴 코드 블록이다. 목록 항목은 내용이 이어진다.
+        blank_before = interrupt == Some(ParagraphInterrupt::ThematicOrSetext);
         kept.push(line.to_string());
     }
     let text = kept.join("\n");
@@ -587,7 +660,14 @@ fn paragraph_end_offset(s: &str, from: usize) -> usize {
     }
     if let Some(first_rel) = s[from..].find('\n') {
         let first_nl = from + first_rel;
-        if is_atx_heading_line(&s[from..first_nl]) {
+        let first_line = &s[from..first_nl];
+        // 줄머리에서 시작한 주제 구분선·setext 밑줄은 그 줄 자체가 한 블록이다.
+        // 목록 항목은 내용이 다음 줄로 이어질 수 있어 여기서 끊지 않는다.
+        let at_line_start = from == 0 || bytes[from - 1] == b'\n';
+        if is_atx_heading_line(first_line)
+            || (at_line_start
+                && paragraph_interrupt(first_line) == Some(ParagraphInterrupt::ThematicOrSetext))
+        {
             return first_nl;
         }
     }
@@ -600,7 +680,12 @@ fn paragraph_end_offset(s: &str, from: usize) -> usize {
             .map(|p| next_start + p)
             .unwrap_or(bytes.len());
         let next_line = &s[next_start..next_end];
-        if next_line.trim().is_empty() || is_atx_heading_line(next_line) {
+        // 빈 줄·ATX 제목뿐 아니라 주제 구분선·setext·문단을 끊는 목록도
+        // 인라인 코드 스팬과 미닫힘 `<code>`가 넘지 못하는 문단 경계다.
+        if next_line.trim().is_empty()
+            || is_atx_heading_line(next_line)
+            || paragraph_interrupt(next_line).is_some()
+        {
             return nl;
         }
         i = next_start;
@@ -945,7 +1030,8 @@ impl SignatureScan {
 
 /// 서명 스캐너가 현재 줄에서 미닫힘 백틱 런(`ticks`개)을 만났을 때만 지연 호출해,
 /// 같은 문단의 이어지는 줄을 한 줄씩 훑으며 닫는 백틱 런이 있는지 확인한다.
-/// `strip_inline_and_html`의 `paragraph_end_offset`과 동일하게 빈 줄·인용 깊이 전환·펜스·ATX 제목에서 멈추고,
+/// `strip_inline_and_html`의 `paragraph_end_offset`과 동일하게 빈 줄·인용 깊이 전환·펜스·ATX 제목·
+/// 주제 구분선·setext·문단을 끊는 목록에서 멈추고,
 /// 같은 길이의 닫는 백틱 런을 찾는 즉시 조기 종료하며, 문단 끝까지 없으면 `no_close_ticks_in_para`에 기록해
 /// 같은 문단 뒤쪽 줄의 동일 길이 미닫힘 백틱에서 재탐색을 생략한다(O(N) 보장).
 fn has_closing_ticks_in_paragraph_tail(
@@ -969,7 +1055,10 @@ fn has_closing_ticks_in_paragraph_tail(
             {
                 break;
             }
-            if fence_open_delim(probe).is_some() || is_atx_heading_line(probe) {
+            if fence_open_delim(probe).is_some()
+                || is_atx_heading_line(probe)
+                || paragraph_interrupt(probe).is_some()
+            {
                 break;
             }
             if find_closing_ticks(probe.as_bytes(), ticks).is_some() {
@@ -1239,22 +1328,30 @@ pub fn is_agent(login: &str, body: &str) -> bool {
             continue;
         }
         let atx = is_atx_heading_line(content);
-        if atx {
+        // 주제 구분선·setext·문단을 끊는 목록도 문단 경계다. 앞 문단의 미닫힘
+        // 인라인 코드 스팬·`<code>`와 닫힘 없음 메모가 경계 뒤로 넘어가지 않게
+        // 닫는다(주석·펜스·들여쓴 코드 안에 숨은 경계 줄은 위에서 이미 걸러졌다).
+        // 주석이 닫힌 줄의 뒷부분은 줄머리가 아니므로 경계 판정은 원줄(probe)로 한다.
+        let interrupt = paragraph_interrupt(probe);
+        if atx || interrupt.is_some() {
             scan.close_paragraph();
         }
-        let tail_ctx = (!atx).then_some((lines.as_slice(), k + 1));
+        let thematic_or_setext = interrupt == Some(ParagraphInterrupt::ThematicOrSetext);
+        let tail_ctx = (!atx && !thematic_or_setext).then_some((lines.as_slice(), k + 1));
         let cleaned = signature_visible_line(content, eff_depth, &mut scan, tail_ctx);
         if cleaned.trim().is_empty() {
             hidden[k] = true;
         }
-        // ATX 제목은 한 줄 블록이라 인라인 코드 스팬·인라인 `<code>`가 다음 줄로 이어지지 않는다.
-        if atx {
+        // ATX 제목과 주제 구분선·setext 밑줄은 한 줄 블록이라 인라인 코드 스팬·
+        // 인라인 `<code>`가 다음 줄로 이어지지 않는다. 목록 항목은 이어질 수 있다.
+        if atx || thematic_or_setext {
             quote_lazy_depth = 0;
             scan.close_paragraph();
         } else if eff_depth > 0 {
             quote_lazy_depth = eff_depth;
         }
-        prev_blank = false;
+        // 주제 구분선·setext 뒤 들여쓴 줄은 문단 연속이 아니라 들여쓴 코드 블록이다.
+        prev_blank = thematic_or_setext;
         prev_eff_depth = eff_depth;
     }
     let tail_start = lines.len().saturating_sub(20);
@@ -3413,5 +3510,154 @@ mod tests_canonical_gov {
                 "body={body:?} res={res}"
             );
         }
+    }
+
+    #[test]
+    fn inv10_paragraph_interrupt_boundaries_break_code_spans_but_non_interrupting_lines_do_not() {
+        let audit = |body: &str| {
+            audit_posts(&[Post {
+                thread: "PR #34".into(),
+                author: "someone".into(),
+                body: body.into(),
+                kind: "comment".into(),
+                url: "u".into(),
+                agent_ctx: None,
+            }])
+        };
+
+        // Positive controls (validNB): thematic breaks, setext underlines, and
+        // paragraph-interrupting list items end the paragraph, so an unclosed
+        // backtick before the boundary cannot pair with one after it. Repeated
+        // mentions after the boundary are flagged and a trailing signature is
+        // visible, making the single mention an agent violation.
+        for boundary in [
+            "***", "___", "- - -", "* * *", "_ _ _", "---", "--", "===", "=", "- item", "+ item",
+            "* item", "1. item", "1) item", "01. item", "  - item", "   ***",
+        ] {
+            let mentions = format!("`a\n{boundary}\n@alice @alice\n`b");
+            assert_eq!(
+                run(&["--text".into(), mentions.clone()]),
+                1,
+                "boundary={boundary:?} body={mentions:?}"
+            );
+            let signed = format!("@target\n`a\n{boundary}\n_Generated by Agent_\n`b");
+            assert_eq!(extract_mentions(&signed), vec!["target"], "body={signed:?}");
+            assert!(is_agent("someone", &signed), "body={signed:?}");
+            let res = audit(&signed);
+            assert_eq!(res["rows"][0]["agent"], 1, "body={signed:?} res={res}");
+            assert_eq!(res["rows"][0]["human"], 0, "body={signed:?} res={res}");
+            assert_eq!(
+                res["violations"].as_array().unwrap().len(),
+                1,
+                "body={signed:?} res={res}"
+            );
+        }
+
+        // Negative controls: lines that cannot interrupt a paragraph (ordered
+        // lists not starting at 1, empty items, indented continuations, and
+        // marker-like text) keep the multi-line code span intact, so mentions
+        // and the signature inside it stay hidden.
+        for line in [
+            "2. item",
+            "0. item",
+            "2) item",
+            "-",
+            "- ",
+            "+",
+            "*",
+            "1.",
+            "1) ",
+            "    - item",
+            "    ***",
+            "1234567890. item",
+            "-item",
+            "1.item",
+            "== x",
+            "-- x",
+        ] {
+            let mentions = format!("`a\n{line}\n@alice @alice\n`b");
+            assert_eq!(
+                run(&["--text".into(), mentions.clone()]),
+                0,
+                "line={line:?} body={mentions:?}"
+            );
+            let signed = format!("@target\n`a\n{line}\n_Generated by Agent_\n`b");
+            assert!(!is_agent("someone", &signed), "body={signed:?}");
+            let res = audit(&signed);
+            assert_eq!(res["rows"][0]["human"], 1, "body={signed:?} res={res}");
+            assert!(
+                res["violations"].as_array().unwrap().is_empty(),
+                "body={signed:?} res={res}"
+            );
+        }
+
+        // A code span that opens after the boundary still hides its contents:
+        // the no-closing-tick memo from the first paragraph must not leak
+        // across the boundary into the next paragraph.
+        for boundary in ["---", "***", "===", "- item", "1. item"] {
+            let signed = format!("@target\n`a\n{boundary}\n`b\n_Generated by Agent_\n`");
+            assert!(!is_agent("someone", &signed), "body={signed:?}");
+            let res = audit(&signed);
+            assert_eq!(res["rows"][0]["human"], 1, "body={signed:?} res={res}");
+            assert!(
+                res["violations"].as_array().unwrap().is_empty(),
+                "body={signed:?} res={res}"
+            );
+            let mentions = format!("`a\n{boundary}\n`b @alice @alice\n`");
+            assert_eq!(
+                run(&["--text".into(), mentions.clone()]),
+                0,
+                "boundary={boundary:?} body={mentions:?}"
+            );
+        }
+
+        // Boundaries hidden inside an HTML comment are not boundaries, and a
+        // comment after a real boundary is a real comment again.
+        for hidden in ["---", "- item", "***"] {
+            let signed = format!("@target\n`a\n<!--\n{hidden}\n-->\n`b\n_Generated by Agent_\n`");
+            assert!(!is_agent("someone", &signed), "body={signed:?}");
+        }
+        for boundary in ["---", "- item"] {
+            let mentions = format!("`a\n{boundary}\n<!-- @alice @alice -->\n`b");
+            assert_eq!(
+                run(&["--text".into(), mentions.clone()]),
+                0,
+                "boundary={boundary:?} body={mentions:?}"
+            );
+        }
+
+        // Unclosed inline `<code>` also closes at these boundaries, while
+        // `<pre>` persists across them. A thematic break ends a lazy quote,
+        // and an indented line after it is an indented code block.
+        assert_eq!(
+            run(&["--text".into(), "<code> x\n---\n@alice @alice".into()]),
+            1
+        );
+        assert!(is_agent(
+            "someone",
+            "<code> x\n- item\n_Generated by Agent_"
+        ));
+        assert_eq!(
+            run(&["--text".into(), "<pre>\n---\n@alice @alice\n</pre>".into()]),
+            0
+        );
+        assert!(!is_agent(
+            "someone",
+            "<pre>\n---\n_Generated by Agent_\n</pre>"
+        ));
+        assert_eq!(
+            run(&["--text".into(), "> quoted\n***\n@alice @alice".into()]),
+            1
+        );
+        assert!(is_agent("someone", "> quoted\n---\n_Generated by Agent_"));
+        assert_eq!(run(&["--text".into(), "***\n    @alice @alice".into()]), 0);
+        assert!(!is_agent("someone", "***\n    _Generated by Agent_"));
+
+        // A code span inside a list item still spans its continuation lines.
+        assert_eq!(
+            run(&["--text".into(), "- `a\n  @alice @alice\n  `b".into()]),
+            0
+        );
+        assert!(!is_agent("someone", "- `a\n  _Generated by Agent_\n  `b"));
     }
 }
