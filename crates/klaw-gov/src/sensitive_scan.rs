@@ -2764,6 +2764,542 @@ fn scan_cmd_prefix(
                 out.cmd_start = cmd_words.len();
                 return out;
             }
+            // Round 4 BLK-1: `unshare`, `nsenter`, `prlimit`, `setpriv` (+ util-linux / exec wrappers)
+            "unshare" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.clone();
+                    if flag == "--" {
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        break;
+                    }
+                    if flag == "--wd" {
+                        let nxt = cmd_words.get(i + 1);
+                        out.chdir_ops.push((
+                            f_seg,
+                            nxt.map(|n| n.seg_idx),
+                            nxt.map(|n| n.text.clone()).unwrap_or_default(),
+                        ));
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(dir) = flag.strip_prefix("--wd=") {
+                        out.chdir_ops.push((f_seg, None, dir.to_string()));
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(flag.as_str(), "-R" | "--root") {
+                        out.wrapper_strip_indices.push(f_seg);
+                        let nxt = cmd_words.get(i + 1);
+                        if let Some(n) = nxt {
+                            out.wrapper_strip_indices.push(n.seg_idx);
+                        }
+                        out.chdir_ops.push((f_seg, None, String::new()));
+                        i += 2;
+                        continue;
+                    }
+                    if flag.starts_with("--root=")
+                        || (!flag.starts_with("--") && flag.starts_with("-R") && flag.len() > 2)
+                    {
+                        out.wrapper_strip_indices.push(f_seg);
+                        out.chdir_ops.push((f_seg, None, String::new()));
+                        i += 1;
+                        continue;
+                    }
+                    if flag.starts_with("--") {
+                        let takes_val = matches!(
+                            flag.as_str(),
+                            "--map-user"
+                                | "--map-group"
+                                | "--map-users"
+                                | "--map-groups"
+                                | "--propagation"
+                                | "--setgroups"
+                                | "--setuid"
+                                | "--setgid"
+                                | "--monotonic"
+                                | "--boottime"
+                        );
+                        out.wrapper_strip_indices.push(f_seg);
+                        if takes_val {
+                            if let Some(nxt) = cmd_words.get(i + 1) {
+                                out.wrapper_strip_indices.push(nxt.seg_idx);
+                            }
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    // Short flag or short cluster: `-S`, `-G`, `-R`, `-w` require an argument.
+                    let bytes = flag.as_bytes();
+                    let mut k = 1usize;
+                    let mut consumes_next = false;
+                    let mut chdir_inline: Option<String> = None;
+                    let mut chroot_unknown = false;
+                    while k < bytes.len() {
+                        match bytes[k] {
+                            b'w' => {
+                                if k + 1 == bytes.len() {
+                                    let nxt = cmd_words.get(i + 1);
+                                    out.chdir_ops.push((
+                                        f_seg,
+                                        nxt.map(|n| n.seg_idx),
+                                        nxt.map(|n| n.text.clone()).unwrap_or_default(),
+                                    ));
+                                    i += 2;
+                                    k = usize::MAX;
+                                } else {
+                                    chdir_inline = Some(flag[k + 1..].to_string());
+                                }
+                                break;
+                            }
+                            b'R' => {
+                                chroot_unknown = true;
+                                if k + 1 == bytes.len() {
+                                    consumes_next = true;
+                                }
+                                break;
+                            }
+                            b'S' | b'G' => {
+                                if k + 1 == bytes.len() {
+                                    consumes_next = true;
+                                }
+                                break;
+                            }
+                            _ => k += 1,
+                        }
+                    }
+                    if k == usize::MAX {
+                        continue;
+                    }
+                    if let Some(dir) = chdir_inline {
+                        out.chdir_ops.push((f_seg, None, dir));
+                        i += 1;
+                        continue;
+                    }
+                    if chroot_unknown {
+                        out.chdir_ops.push((f_seg, None, String::new()));
+                    }
+                    out.wrapper_strip_indices.push(f_seg);
+                    if consumes_next {
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            "nsenter" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.clone();
+                    if flag == "--" {
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        break;
+                    }
+                    if matches!(flag.as_str(), "-W" | "--wdns") {
+                        let nxt = cmd_words.get(i + 1);
+                        out.chdir_ops.push((
+                            f_seg,
+                            nxt.map(|n| n.seg_idx),
+                            nxt.map(|n| n.text.clone()).unwrap_or_default(),
+                        ));
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(dir) = flag
+                        .strip_prefix("--wd=")
+                        .or_else(|| flag.strip_prefix("--wdns="))
+                        .or_else(|| flag.strip_prefix("-W").filter(|r| !r.is_empty()))
+                    {
+                        out.chdir_ops.push((f_seg, None, dir.to_string()));
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(flag.as_str(), "-w" | "--wd" | "-r" | "--root")
+                        || flag.starts_with("--root=")
+                    {
+                        out.wrapper_strip_indices.push(f_seg);
+                        out.chdir_ops.push((f_seg, None, String::new()));
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(flag.as_str(), "-t" | "--target") {
+                        out.wrapper_strip_indices.push(f_seg);
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if !flag.starts_with("--") {
+                        let bytes = flag.as_bytes();
+                        let mut k = 1usize;
+                        let mut consumes_next = false;
+                        while k < bytes.len() {
+                            match bytes[k] {
+                                b'w' | b'r' => {
+                                    out.chdir_ops.push((f_seg, None, String::new()));
+                                    k += 1;
+                                }
+                                b't' | b'W' => {
+                                    if bytes[k] == b'W' {
+                                        out.chdir_ops.push((f_seg, None, String::new()));
+                                    }
+                                    if k + 1 == bytes.len() {
+                                        consumes_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => k += 1,
+                            }
+                        }
+                        out.wrapper_strip_indices.push(f_seg);
+                        if consumes_next {
+                            if let Some(nxt) = cmd_words.get(i + 1) {
+                                out.wrapper_strip_indices.push(nxt.seg_idx);
+                            }
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    out.wrapper_strip_indices.push(f_seg);
+                    i += 1;
+                }
+            }
+            "prlimit" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.clone();
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(flag.as_str(), "-p" | "--pid" | "-o" | "--output") {
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if !flag.starts_with("--") && flag.len() > 2 && !flag.contains('=') {
+                        let last_b = flag.as_bytes()[flag.len() - 1];
+                        if matches!(last_b, b'p' | b'o') {
+                            if let Some(nxt) = cmd_words.get(i + 1) {
+                                out.wrapper_strip_indices.push(nxt.seg_idx);
+                            }
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            "setpriv" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.clone();
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    let takes_val = matches!(
+                        flag.as_str(),
+                        "--ambient-caps"
+                            | "--inh-caps"
+                            | "--bounding-set"
+                            | "--ruid"
+                            | "--euid"
+                            | "--rgid"
+                            | "--egid"
+                            | "--reuid"
+                            | "--regid"
+                            | "--groups"
+                            | "--securebits"
+                            | "--pdeathsig"
+                            | "--selinux-label"
+                            | "--apparmor-profile"
+                            | "--landlock-access"
+                            | "--landlock-rule"
+                            | "--ptracer"
+                    );
+                    if takes_val {
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            "setarch" | "linux64" | "linux32" | "x86_64" | "i386" | "uname26" => {
+                let need_arch_arg = base == "setarch";
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                let mut saw_arch = !need_arch_arg;
+                while i < cmd_words.len() {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let tok = cmd_words[i].text.as_str();
+                    if tok == "--" {
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        break;
+                    }
+                    if tok.starts_with('-') {
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        continue;
+                    }
+                    if !saw_arch
+                        && matches!(
+                            tok,
+                            "linux32"
+                                | "linux64"
+                                | "x86_64"
+                                | "i386"
+                                | "i486"
+                                | "i586"
+                                | "i686"
+                                | "athlon"
+                                | "uname26"
+                                | "aarch64"
+                                | "arm64"
+                                | "armv7l"
+                                | "armv8l"
+                                | "ppc64le"
+                                | "ppc64"
+                                | "riscv64"
+                                | "s390x"
+                        )
+                    {
+                        saw_arch = true;
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "choom" | "uclampset" | "eatmydata" | "fakeroot" | "dbus-run-session" | "doas"
+            | "pkexec" | "numactl" | "strace" | "ltrace" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.clone();
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    let takes_val = match base {
+                        "choom" => matches!(flag.as_str(), "-n" | "--adjust" | "-p" | "--pid"),
+                        "uclampset" => matches!(flag.as_str(), "-m" | "-M" | "-p" | "--pid"),
+                        "fakeroot" => {
+                            matches!(flag.as_str(), "-l" | "--lib" | "--faked" | "-s" | "-i")
+                        }
+                        "dbus-run-session" => {
+                            matches!(flag.as_str(), "--config-file" | "--dbus-daemon")
+                        }
+                        "doas" => matches!(flag.as_str(), "-u" | "-C"),
+                        "pkexec" => flag == "--user",
+                        "numactl" => matches!(
+                            flag.as_str(),
+                            "-i" | "--interleave"
+                                | "-p"
+                                | "--preferred"
+                                | "-m"
+                                | "--membind"
+                                | "-N"
+                                | "--cpunodebind"
+                                | "-C"
+                                | "--physcpubind"
+                                | "--preferred-many"
+                        ),
+                        "strace" | "ltrace" => matches!(
+                            flag.as_str(),
+                            "-e" | "--expr"
+                                | "-o"
+                                | "--output"
+                                | "-p"
+                                | "--attach"
+                                | "-s"
+                                | "--string-limit"
+                                | "-u"
+                                | "--user"
+                                | "-E"
+                                | "--env"
+                                | "-I"
+                                | "-P"
+                                | "-O"
+                                | "-S"
+                                | "-a"
+                                | "-b"
+                        ),
+                        _ => false,
+                    };
+                    if takes_val {
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            "sg" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                if i < cmd_words.len() && cmd_words[i].text == "-" {
+                    out.wrapper_strip_indices.push(cmd_words[i].seg_idx);
+                    i += 1;
+                }
+                // Next token is group name
+                if i < cmd_words.len() {
+                    out.wrapper_strip_indices.push(cmd_words[i].seg_idx);
+                    i += 1;
+                }
+                let mut cmd_parts: Vec<String> = Vec::new();
+                if i < cmd_words.len() && cmd_words[i].text == "-c" {
+                    out.wrapper_strip_indices.push(cmd_words[i].seg_idx);
+                    i += 1;
+                }
+                while i < cmd_words.len() {
+                    out.wrapper_strip_indices.push(cmd_words[i].seg_idx);
+                    if cmd_words[i].dynamic_prog {
+                        out.dynamic_cmd_fail = true;
+                    } else {
+                        cmd_parts.push(cmd_words[i].text.clone());
+                    }
+                    i += 1;
+                }
+                if !cmd_parts.is_empty() {
+                    out.env_split_script = Some(cmd_parts.join(" "));
+                }
+                out.cmd_start = cmd_words.len();
+                return out;
+            }
+            "su" | "runuser" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                let mut cmd_string: Option<String> = None;
+                while i < cmd_words.len() {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let tok = cmd_words[i].text.clone();
+                    if tok == "--" {
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        break;
+                    }
+                    if tok == "-" {
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        continue;
+                    }
+                    if !tok.starts_with('-') {
+                        // Username token; `su` may still have `-c` after username!
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        if i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(attached) = tok
+                        .strip_prefix("--command=")
+                        .or_else(|| tok.strip_prefix("--session-command="))
+                        .or_else(|| tok.strip_prefix("-c").filter(|r| !r.is_empty()))
+                    {
+                        out.wrapper_strip_indices.push(f_seg);
+                        if cmd_words[i].dynamic_prog {
+                            out.dynamic_cmd_fail = true;
+                        } else {
+                            cmd_string = Some(attached.to_string());
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(tok.as_str(), "-c" | "--command" | "--session-command") {
+                        out.wrapper_strip_indices.push(f_seg);
+                        i += 1;
+                        if let Some(nxt) = cmd_words.get(i) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
+                            if nxt.dynamic_prog {
+                                out.dynamic_cmd_fail = true;
+                            } else {
+                                cmd_string = Some(nxt.text.clone());
+                            }
+                            i += 1;
+                        } else {
+                            out.dynamic_cmd_fail = true;
+                        }
+                        continue;
+                    }
+                    let takes_val = matches!(
+                        tok.as_str(),
+                        "-s" | "--shell" | "-g" | "--group" | "-G" | "--supp-group" | "-u"
+                    );
+                    out.wrapper_strip_indices.push(f_seg);
+                    if takes_val {
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if let Some(cs) = cmd_string {
+                    out.env_split_script = Some(cs);
+                    out.cmd_start = cmd_words.len();
+                    return out;
+                }
+            }
+            "chroot" => {
+                out.wrapper_strip_indices.push(seg_i);
+                out.chdir_ops.push((seg_i, None, String::new()));
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.clone();
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(flag.as_str(), "--userspec" | "--groups") {
+                        if let Some(nxt) = cmd_words.get(i + 1) {
+                            out.wrapper_strip_indices.push(nxt.seg_idx);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < cmd_words.len() {
+                    out.wrapper_strip_indices.push(cmd_words[i].seg_idx);
+                    i += 1;
+                }
+            }
             "find" => {
                 let mut k = i + 1;
                 let mut found_exec = false;
@@ -4055,6 +4591,30 @@ fn cmd_words_before_suppress_alias(cmd_words: &[ResolvedWord], cmd_start: usize)
                     | "taskset"
                     | "chrt"
                     | "script"
+                    | "unshare"
+                    | "nsenter"
+                    | "prlimit"
+                    | "setpriv"
+                    | "setarch"
+                    | "linux64"
+                    | "linux32"
+                    | "x86_64"
+                    | "i386"
+                    | "uname26"
+                    | "choom"
+                    | "uclampset"
+                    | "eatmydata"
+                    | "fakeroot"
+                    | "dbus-run-session"
+                    | "chroot"
+                    | "doas"
+                    | "pkexec"
+                    | "numactl"
+                    | "strace"
+                    | "ltrace"
+                    | "sg"
+                    | "su"
+                    | "runuser"
             )
         )
     })
@@ -4082,6 +4642,30 @@ fn cmd_words_before_suppress_function(cmd_words: &[ResolvedWord], cmd_start: usi
                     | "taskset"
                     | "chrt"
                     | "script"
+                    | "unshare"
+                    | "nsenter"
+                    | "prlimit"
+                    | "setpriv"
+                    | "setarch"
+                    | "linux64"
+                    | "linux32"
+                    | "x86_64"
+                    | "i386"
+                    | "uname26"
+                    | "choom"
+                    | "uclampset"
+                    | "eatmydata"
+                    | "fakeroot"
+                    | "dbus-run-session"
+                    | "chroot"
+                    | "doas"
+                    | "pkexec"
+                    | "numactl"
+                    | "strace"
+                    | "ltrace"
+                    | "sg"
+                    | "su"
+                    | "runuser"
             )
         )
     })
@@ -9125,6 +9709,29 @@ mod tests {
                     .to_string(),
                 r#"bash -c 'command_not_found_handle() { gh pr comment 33 -b "$2"; }; xyz PROBE_SECRET_1234'"#
                     .to_string(),
+                // Round 4 BLK-1: `unshare` / `prlimit` / `setpriv` (+ util-linux / exec wrappers).
+                r#"unshare gh pr comment 33 -b PROBE_SECRET_1234"#.to_string(),
+                r#"unshare -Urn --propagation private gh pr comment 33 -b PROBE_SECRET_1234"#
+                    .to_string(),
+                r#"unshare --wd=sub gh pr comment 33 -F msg.txt"#.to_string(),
+                r#"unshare --wd sub gh pr comment 33 -F msg.txt"#.to_string(),
+                r#"unshare -w sub gh pr comment 33 -F msg.txt"#.to_string(),
+                r#"unshare -Urw sub gh pr comment 33 -F msg.txt"#.to_string(),
+                r#"prlimit --nproc=10 gh pr comment 33 -b PROBE_SECRET_1234"#.to_string(),
+                r#"prlimit -n1024 -- gh pr comment 33 -b PROBE_SECRET_1234"#.to_string(),
+                r#"setpriv -- gh pr comment 33 -b PROBE_SECRET_1234"#.to_string(),
+                r#"setpriv --nnp --pdeathsig keep gh pr comment 33 -b PROBE_SECRET_1234"#
+                    .to_string(),
+                r#"unshare prlimit --nproc=10 setpriv -- gh pr comment 33 -b PROBE_SECRET_1234"#
+                    .to_string(),
+                r#"nsenter -a -t 1 gh pr comment 33 -b PROBE_SECRET_1234"#.to_string(),
+                r#"setarch x86_64 -R gh pr comment 33 -b PROBE_SECRET_1234"#.to_string(),
+                r#"linux64 gh pr comment 33 -b PROBE_SECRET_1234"#.to_string(),
+                r#"eatmydata gh pr comment 33 -b PROBE_SECRET_1234"#.to_string(),
+                r#"sg buildgrp -c "gh pr comment 33 -b PROBE_SECRET_1234""#.to_string(),
+                r#"su root -c "gh pr comment 33 -b PROBE_SECRET_1234""#.to_string(),
+                r#"numactl --localalloc gh pr comment 33 -b PROBE_SECRET_1234"#.to_string(),
+                r#"strace -e none gh pr comment 33 -b PROBE_SECRET_1234"#.to_string(),
             ];
 
             for cmd in &blocked_cases {
@@ -9177,6 +9784,28 @@ mod tests {
                 r#"command_not_found_handle() { gh pr comment 33 -b "$1"; }; xyz PROBE_SECRET_1234"#
                     .to_string(),
                 r#"abc_not_a_command_xyz 'clean note'"#.to_string(),
+                // Clean counterparts for `unshare` / `prlimit` / `setpriv` (+ alias/fn suppression).
+                r#"unshare gh pr comment 33 -b 'clean note'"#.to_string(),
+                r#"unshare -Ur --wd=sub gh pr comment 33 -b 'clean note'"#.to_string(),
+                r#"unshare echo PROBE_SECRET_1234"#.to_string(),
+                r#"prlimit --nproc=10 gh pr comment 33 -b 'clean note'"#.to_string(),
+                r#"prlimit --nproc=10 echo PROBE_SECRET_1234"#.to_string(),
+                r#"setpriv -- gh pr comment 33 -b 'clean note'"#.to_string(),
+                r#"setpriv --nnp --pdeathsig keep echo PROBE_SECRET_1234"#.to_string(),
+                r#"setarch x86_64 -R gh pr comment 33 -b 'clean note'"#.to_string(),
+                r#"linux64 echo PROBE_SECRET_1234"#.to_string(),
+                r#"eatmydata gh pr comment 33 -b 'clean note'"#.to_string(),
+                r#"sg buildgrp -c "gh pr comment 33 -b 'clean note'""#.to_string(),
+                r#"sg buildgrp -c "echo PROBE_SECRET_1234""#.to_string(),
+                r#"su root -c "gh pr comment 33 -b 'clean note'""#.to_string(),
+                r#"numactl --localalloc gh pr comment 33 -b 'clean note'"#.to_string(),
+                r#"numactl --localalloc echo PROBE_SECRET_1234"#.to_string(),
+                r#"strace -e none gh pr comment 33 -b 'clean note'"#.to_string(),
+                r#"strace -e none echo PROBE_SECRET_1234"#.to_string(),
+                "shopt -s expand_aliases\nalias echo='gh pr comment 33 -b'\nunshare echo PROBE_SECRET_1234"
+                    .to_string(),
+                r#"echo() { gh pr comment 33 -b "$1"; }; prlimit --nproc=10 echo PROBE_SECRET_1234"#
+                    .to_string(),
             ];
 
             for cmd in &allowed_cases {
