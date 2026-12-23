@@ -186,7 +186,6 @@ pub struct SemMetaHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("enum" = [true, null]))]
     pub has_future: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("minItems" = 1))]
     pub arts: Vec<SemArticleTuple>,
 }
@@ -1672,6 +1671,24 @@ mod tests {
         assert_eq!(meta["rows"]["minimum"], json!(1));
         assert_eq!(meta["has_future"]["enum"], json!([true, null]));
         assert_eq!(meta["arts"]["minItems"], json!(1));
+        let meta_req: Vec<&str> = defs["SemMetaHeader"]["required"]
+            .as_array()
+            .expect("SemMetaHeader.required array")
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for req_field in ["_meta", "sha256", "version", "ast", "rows", "arts"] {
+            assert!(
+                meta_req.contains(&req_field),
+                "SemMetaHeader.required must include {req_field:?}, got {meta_req:?}"
+            );
+        }
+        for opt_field in ["code_ver", "rules_ver", "has_future"] {
+            assert!(
+                !meta_req.contains(&opt_field),
+                "SemMetaHeader.required must not include optional {opt_field:?}"
+            );
+        }
 
         // Tuple shapes: legacy 6-tuple and 8-tuple with flag cap, seal
         // pattern, and the five valid flag/seal pairs.
@@ -1793,6 +1810,21 @@ mod tests {
                 "art negative control {bad_art} must be rejected"
             );
         }
+        let mut missing_arts = raw.clone();
+        missing_arts.as_object_mut().unwrap().remove("arts");
+        assert!(
+            serde_json::from_value::<SemMetaHeader>(missing_arts).is_err(),
+            "omitted `arts` key must be rejected instead of defaulting to empty Vec"
+        );
+        let mut empty_arts_struct: SemMetaHeader = serde_json::from_value(raw).unwrap();
+        empty_arts_struct.arts.clear();
+        let serialized_empty = serde_json::to_value(&empty_arts_struct).unwrap();
+        assert_eq!(
+            serialized_empty.get("arts"),
+            Some(&json!([])),
+            "empty `arts` must serialize as `[]` so schema `minItems: 1` is never bypassed"
+        );
+        assert!(empty_arts_struct.validate().is_err());
     }
 
     #[test]

@@ -95,7 +95,7 @@ patterns to the hashes and version tokens (`sha256`, `sem_sha256`, shard
 `^[0-9a-f]{16}$`; the seal token pattern
 `^(none|unsealed|sha256:[0-9a-f]{16})$`); and sets `minimum: 1` on `rows`,
 `n_rows`, `byte_len`, and footer totals plus `minLength: 1` / `minItems: 1`
-on token and `arts` fields. Cross-field and value-recompute obligations
+on token and required `arts` fields. Cross-field and value-recompute obligations
 remain semantic-only in `validate()`: `rows == sum(n_rows)`, strictly
 increasing `pos`, `has_future` present-and-true iff some slice has
 `future: true`, `code_ver`/`rules_ver` matching the `version` axes, safe
