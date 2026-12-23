@@ -896,6 +896,9 @@ struct SignatureScan {
     inline_tick: Option<usize>,
     pre_stack: Vec<usize>,
     code_stack: Vec<usize>,
+    /// 같은 문단 안에서 이미 끝까지 탐색했으나 닫는 백틱 런이 없었던 길이(`ticks`)에 대해
+    /// 다시 문단 뒤쪽을 훑지 않도록 캐시한다(동일 문단 다중 미닫힘 백틱 이차 시간 방지).
+    no_close_ticks_in_para: std::collections::BTreeSet<usize>,
 }
 
 impl SignatureScan {
@@ -905,6 +908,7 @@ impl SignatureScan {
 
     fn close_paragraph(&mut self) {
         self.inline_tick = None;
+        self.no_close_ticks_in_para.clear();
         if self.pre_stack.is_empty() {
             self.code_stack.clear();
         }
@@ -931,36 +935,49 @@ impl SignatureScan {
     }
 }
 
-/// 서명 스캐너가 문단 안 미닫힘 백틱 런의 짝을 찾을 때 쓰는, 같은 문단의 이어지는 줄 내용.
-/// `strip_inline_and_html`이 인라인 코드 스팬 짝을 같은 문단 안(`paragraph_end_offset`)에서만
-/// 찾는 것과 문단 경계를 맞춘다: 빈 줄, 인용 깊이 전환, 펜스·ATX 제목에서 멈춘다.
-fn signature_paragraph_tail(lines: &[&str], start: usize, eff_depth: usize) -> String {
-    let mut tail = String::new();
-    let Some(rest) = lines.get(start..) else {
-        return tail;
-    };
-    for &raw_line in rest {
-        let (depth, probe) = quote_depth(raw_line);
-        if probe.trim().is_empty() {
-            break;
-        }
-        if depth != eff_depth && !(eff_depth > 0 && depth == 0 && !starts_new_block(probe.trim())) {
-            break;
-        }
-        if fence_open_delim(probe).is_some() || is_atx_heading_line(probe) {
-            break;
-        }
-        tail.push('\n');
-        tail.push_str(probe);
+/// 서명 스캐너가 현재 줄에서 미닫힘 백틱 런(`ticks`개)을 만났을 때만 지연 호출해,
+/// 같은 문단의 이어지는 줄을 한 줄씩 훑으며 닫는 백틱 런이 있는지 확인한다.
+/// `strip_inline_and_html`의 `paragraph_end_offset`과 동일하게 빈 줄·인용 깊이 전환·펜스·ATX 제목에서 멈추고,
+/// 같은 길이의 닫는 백틱 런을 찾는 즉시 조기 종료하며, 문단 끝까지 없으면 `no_close_ticks_in_para`에 기록해
+/// 같은 문단 뒤쪽 줄의 동일 길이 미닫힘 백틱에서 재탐색을 생략한다(O(N) 보장).
+fn has_closing_ticks_in_paragraph_tail(
+    lines: &[&str],
+    start: usize,
+    eff_depth: usize,
+    ticks: usize,
+    st: &mut SignatureScan,
+) -> bool {
+    if st.no_close_ticks_in_para.contains(&ticks) {
+        return false;
     }
-    tail
+    if let Some(rest) = lines.get(start..) {
+        for &raw_line in rest {
+            let (depth, probe) = quote_depth(raw_line);
+            if probe.trim().is_empty() {
+                break;
+            }
+            if depth != eff_depth
+                && !(eff_depth > 0 && depth == 0 && !starts_new_block(probe.trim()))
+            {
+                break;
+            }
+            if fence_open_delim(probe).is_some() || is_atx_heading_line(probe) {
+                break;
+            }
+            if find_closing_ticks(probe.as_bytes(), ticks).is_some() {
+                return true;
+            }
+        }
+    }
+    st.no_close_ticks_in_para.insert(ticks);
+    false
 }
 
 fn signature_visible_line(
     line: &str,
     eff_depth: usize,
     st: &mut SignatureScan,
-    para_tail: &str,
+    tail_ctx: Option<(&[&str], usize)>,
 ) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -1027,8 +1044,10 @@ fn signature_visible_line(
             if let Some(rel) = find_closing_ticks(&bytes[i..], ticks) {
                 i += rel + ticks;
                 out.push(' ');
-            } else if find_closing_ticks(para_tail.as_bytes(), ticks).is_some() {
-                // 닫는 백틱 런이 같은 문단의 뒤 줄에 있을 때만 문단을 넘는 코드 스팬이다.
+            } else if tail_ctx.is_some_and(|(all_lines, next_idx)| {
+                has_closing_ticks_in_paragraph_tail(all_lines, next_idx, eff_depth, ticks, st)
+            }) {
+                // 닫는 백틱 런이 같은 문단의 뒤 줄에 있을 때만 줄을 넘는 코드 스팬이다.
                 st.inline_tick = Some(ticks);
                 break;
             } else {
@@ -1166,12 +1185,8 @@ pub fn is_agent(login: &str, body: &str) -> bool {
                 scan.in_comment = None;
                 let rest = &content[p + 3..];
                 if !rest.trim().is_empty() {
-                    let para_tail = if rest.contains('`') {
-                        signature_paragraph_tail(&lines, k + 1, eff_depth)
-                    } else {
-                        String::new()
-                    };
-                    let cleaned = signature_visible_line(rest, eff_depth, &mut scan, &para_tail);
+                    let cleaned =
+                        signature_visible_line(rest, eff_depth, &mut scan, Some((&lines, k + 1)));
                     if scan.in_comment.is_none() && !cleaned.trim().is_empty() {
                         hidden[k] = false;
                     }
@@ -1218,12 +1233,8 @@ pub fn is_agent(login: &str, body: &str) -> bool {
         if atx {
             scan.close_paragraph();
         }
-        let para_tail = if !atx && content.contains('`') {
-            signature_paragraph_tail(&lines, k + 1, eff_depth)
-        } else {
-            String::new()
-        };
-        let cleaned = signature_visible_line(content, eff_depth, &mut scan, &para_tail);
+        let tail_ctx = (!atx).then_some((lines.as_slice(), k + 1));
+        let cleaned = signature_visible_line(content, eff_depth, &mut scan, tail_ctx);
         if cleaned.trim().is_empty() {
             hidden[k] = true;
         }
@@ -1631,11 +1642,60 @@ pub fn parse_gh_list(body: &str) -> Result<Vec<Value>, String> {
     }
 }
 
+/// REST 목록 한 쪽의 결정론적 지문(직렬화 바이트 길이 + 두 개의 고정 시드 64-bit FNV-1a 해시).
+/// 쪽 전체 문자열을 `BTreeSet`에 전량 보관하지 않고 24바이트 고정 크기 지문만 보관한다.
+type RestPageDigest = (usize, u64, u64);
+
+struct DualFnvWriter {
+    len: usize,
+    h1: u64,
+    h2: u64,
+}
+
+impl DualFnvWriter {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            h1: 0xcbf2_9ce4_8422_2325,
+            h2: 0x8422_2325_cbf2_9ce4,
+        }
+    }
+
+    fn finish(self) -> RestPageDigest {
+        (self.len, self.h1, self.h2)
+    }
+}
+
+impl std::io::Write for DualFnvWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        for &b in buf {
+            self.h1 ^= u64::from(b);
+            self.h1 = self.h1.wrapping_mul(0x0100_0000_01b3);
+            self.h2 = self
+                .h2
+                .wrapping_add(u64::from(b))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn rest_page_digest(items: &[Value]) -> RestPageDigest {
+    let mut w = DualFnvWriter::new();
+    let _ = serde_json::to_writer(&mut w, items);
+    w.finish()
+}
+
 /// REST 목록 다음 쪽 번호를 검증한다. 쪽 상한 초과와 같은 내용의 쪽 반복은 오류다.
 /// 페이지 인자를 무시하는 프록시·셰임이나 응답 이상이 무한 루프·API 소진으로 이어지지 않게
 /// GraphQL 리뷰 경로 `advance_cursor`와 대칭으로 fail-closed 한다.
 fn advance_rest_page(
-    seen_pages: &mut std::collections::BTreeSet<String>,
+    seen_pages: &mut std::collections::BTreeSet<RestPageDigest>,
     page: usize,
     items: &[Value],
 ) -> Result<usize, String> {
@@ -1643,7 +1703,7 @@ fn advance_rest_page(
     if page >= MAX_PAGES {
         return Err(format!("REST 목록 쪽이 {MAX_PAGES}쪽을 넘음"));
     }
-    let key = Value::Array(items.to_vec()).to_string();
+    let key = rest_page_digest(items);
     if !seen_pages.insert(key) {
         return Err(format!("REST 목록 {page}쪽이 이전 쪽과 반복됨"));
     }
@@ -1653,7 +1713,8 @@ fn advance_rest_page(
 fn gh_get_all_with_bin(gh_bin: &std::ffi::OsStr, path: &str) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut page = 1usize;
-    let mut seen_pages: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_pages: std::collections::BTreeSet<RestPageDigest> =
+        std::collections::BTreeSet::new();
     loop {
         let sep = if path.contains('?') { '&' } else { '?' };
         let url = format!("{path}{sep}per_page=100&page={page}");
@@ -3195,5 +3256,80 @@ mod tests_canonical_gov {
         let items = gh_get_all_with_bin(short_gh.as_os_str(), "repos/o/r/issues").unwrap();
         assert_eq!(items.len(), 2);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inv10_lazy_backtick_tail_linear_time_and_compact_rest_page_digest() {
+        // 1. validNB-1 positive/negative & linear-time regression probe:
+        //    - 16,000 lines of single unclosed backtick (`\n` x 16,000) followed by `@target` + signature
+        //    - 12,000 lines of same-line closed backtick pairs (`` `x` `` x 12,000) followed by `@target` + signature
+        //    - 16,000 lines inside a multi-line code span (`open ... 16,000 lines ... close`) hiding signature (negative control)
+        //    Previously debug `is_agent` took ~64.77s on 16,000 unclosed-backtick lines (O(N^2));
+        //    with lazy scan + `no_close_ticks_in_para` memoization it completes in milliseconds.
+        let mut unclosed_16k = String::with_capacity(16_000 * 3 + 64);
+        for _ in 0..16_000 {
+            unclosed_16k.push_str("`\n");
+        }
+        unclosed_16k.push_str("@target\n_Generated by Agent_");
+
+        let t0 = std::time::Instant::now();
+        assert!(is_agent("someone", &unclosed_16k));
+        assert_eq!(extract_mentions(&unclosed_16k), vec!["target"]);
+        let elapsed_unclosed = t0.elapsed();
+        assert!(
+            elapsed_unclosed < std::time::Duration::from_millis(500),
+            "16,000-line unclosed-backtick scan must stay linear (<500ms even in debug), took {elapsed_unclosed:?}"
+        );
+
+        let mut paired_12k = String::with_capacity(12_000 * 4 + 64);
+        for _ in 0..12_000 {
+            paired_12k.push_str("`x`\n");
+        }
+        paired_12k.push_str("@target\n_Generated by Agent_");
+
+        let t1 = std::time::Instant::now();
+        assert!(is_agent("someone", &paired_12k));
+        assert_eq!(extract_mentions(&paired_12k), vec!["target"]);
+        let elapsed_paired = t1.elapsed();
+        assert!(
+            elapsed_paired < std::time::Duration::from_millis(500),
+            "12,000-line paired-backtick scan must skip paragraph-tail walk (<500ms), took {elapsed_paired:?}"
+        );
+
+        // Negative control: when line 16,000 actually closes the opening backtick in the same paragraph,
+        // the intermediate signature is inside the multi-line code span and must NOT be treated as author signature.
+        let mut closed_at_end_16k = String::from("`open\n");
+        for _ in 0..15_998 {
+            closed_at_end_16k.push_str("plain line\n");
+        }
+        closed_at_end_16k.push_str("_Generated by Agent_\n`");
+        let t2 = std::time::Instant::now();
+        assert!(!is_agent("someone", &closed_at_end_16k));
+        assert!(extract_mentions(&closed_at_end_16k).is_empty());
+        assert!(
+            t2.elapsed() < std::time::Duration::from_millis(500),
+            "16,000-line closed multiline span must stay linear"
+        );
+
+        // 2. validNB-2 compact digest controls: `seen_pages` stores fixed 24-byte `RestPageDigest`,
+        //    distinguishing single-byte body differences across large pages while rejecting exact repeats.
+        assert_eq!(
+            std::mem::size_of::<RestPageDigest>(),
+            24,
+            "RestPageDigest must be a fixed 24-byte (len, h1, h2) tuple, not a heap String"
+        );
+        let big_body_a = "x".repeat(32_768);
+        let mut big_body_b = big_body_a.clone();
+        big_body_b.replace_range(16_384..16_385, "y");
+        let page_a = vec![serde_json::json!({"id": 1, "body": big_body_a})];
+        let page_b = vec![serde_json::json!({"id": 1, "body": big_body_b})];
+        assert_ne!(rest_page_digest(&page_a), rest_page_digest(&page_b));
+
+        let mut seen_digests = std::collections::BTreeSet::new();
+        assert_eq!(advance_rest_page(&mut seen_digests, 1, &page_a).unwrap(), 2);
+        assert_eq!(advance_rest_page(&mut seen_digests, 2, &page_b).unwrap(), 3);
+        assert!(advance_rest_page(&mut seen_digests, 3, &page_a)
+            .unwrap_err()
+            .contains("반복"));
     }
 }
