@@ -83,9 +83,25 @@ For 16-hex `rules_ver`, `norm_json` must be null and `kb_json` must hash back
 to `rules_ver` (`sha256(":kb-term:" ‖ kb_json)` first 16 hex).
 
 Semantic validation is normative in the Rust `validate()` methods; the
-generated JSON Schema is a structural projection and may be looser (e.g. it
-admits `has_future: false`, which `validate()` rejects). Schema-only
-consumers must not treat schema acceptance as contract conformance.
+generated JSON Schema is a structural projection that mirrors the per-field
+constraints Draft-07 can express. The schema pins `_meta` to `const: true`,
+`rules_snapshot.schema` to `const: 2`, and `has_future` to `true`-or-`null`;
+constrains `art_dep_flags` to `0..=3` (`maximum: 3`) and the flag/seal pair
+to the five valid combinations (`0`/`none`, `1`/`unsealed`,
+`1`/`sha256:<16 lowercase hex>`, `2`/`unsealed`, `3`/`unsealed`); applies
+patterns to the hashes and version tokens (`sha256`, `sem_sha256`, shard
+`sha256`, `_merkle_root`, `content_sha256` as 64 lowercase hex; `version` as
+`^[0-9a-f]{16}(::[0-9a-f]{16})?$`; `code_ver`/`rules_ver` as
+`^[0-9a-f]{16}$`; the seal token pattern
+`^(none|unsealed|sha256:[0-9a-f]{16})$`); and sets `minimum: 1` on `rows`,
+`n_rows`, `byte_len`, and footer totals plus `minLength: 1` / `minItems: 1`
+on token and required `arts` fields. Cross-field and value-recompute obligations
+remain semantic-only in `validate()`: `rows == sum(n_rows)`, strictly
+increasing `pos`, `has_future` present-and-true iff some slice has
+`future: true`, `code_ver`/`rules_ver` matching the `version` axes, safe
+file-name token rules, `content_sha256`/`kb_json` hash binding, Merkle root
+recomputation, and duplicate-key rejection. Schema-only consumers must not
+treat schema acceptance as contract conformance.
 A first `_meta` line exceeding `MAX_META_FIRST_LINE_BYTES` (64 KiB) is a
 producer prohibition: consumers reject the header and fall back to full
 re-parse with a diagnostic, never truncate-and-reuse. Manifest ids containing
