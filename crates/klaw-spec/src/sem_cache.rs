@@ -42,11 +42,103 @@ pub const ALLOWED_SHARD_PREFIXES: &[&str] = &["norm-", "qty-", "def-", "dl-"];
 /// Per-article slice index entry in `sem/<law_id>.jsonl` `_meta.arts`.
 /// Supports legacy 6-tuple `[pos, code, csig, ssig, future, n_rows]` (conservative fallback on
 /// `rules_ver` change) and v1.x 8-tuple `[..., art_dep_flags, art_used_rules_hash]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SemArticleTuple {
     TwoAxisEight(u64, i64, String, String, bool, u64, u8, String),
     LegacySix(u64, i64, String, String, bool, u64),
+}
+
+impl JsonSchema for SemArticleTuple {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SemArticleTuple".into()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        concat!(module_path!(), "::SemArticleTuple").into()
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Hand-maintained so the generated schema carries the validator's
+        // bounds the generic tuple projection lacked (`#32`): `n_rows > 0`,
+        // non-empty `csig`/`ssig`, `art_dep_flags` capped at 0..=3
+        // (`ART_DEP_KNOWN_MASK`), the seal token pattern, and the flag/seal
+        // pair contract (`none` exactly Class-A; a sealed hash exactly a
+        // fallback hit without failed rows; `unsealed` exactly non-Class-A).
+        // Non-Rust consumers validating only against the schema must not
+        // accept a pair `validate()` rejects (INV-01, INV-10).
+        let pair = |flags: u8, seal: serde_json::Value| -> serde_json::Value {
+            serde_json::json!({
+                "type": "array",
+                "minItems": 8,
+                "maxItems": 8,
+                "items": [
+                    {}, {}, {}, {}, {}, {},
+                    { "const": flags, "type": "integer" },
+                    seal
+                ]
+            })
+        };
+        let pair_branches = vec![
+            pair(
+                ART_DEP_CLASS_A,
+                serde_json::json!({ "const": "none", "type": "string" }),
+            ),
+            pair(
+                ART_DEP_FALLBACK_HIT,
+                serde_json::json!({ "const": "unsealed", "type": "string" }),
+            ),
+            pair(
+                ART_DEP_FALLBACK_HIT,
+                serde_json::json!({
+                    "pattern": "^sha256:[0-9a-f]{16}$",
+                    "type": "string"
+                }),
+            ),
+            pair(
+                ART_DEP_HAS_FAIL,
+                serde_json::json!({ "const": "unsealed", "type": "string" }),
+            ),
+            pair(
+                ART_DEP_FALLBACK_HIT | ART_DEP_HAS_FAIL,
+                serde_json::json!({ "const": "unsealed", "type": "string" }),
+            ),
+        ];
+        schemars::json_schema!({
+            "description": "Per-article slice index entry in `sem/<law_id>.jsonl` `_meta.arts`.\nSupports legacy 6-tuple `[pos, code, csig, ssig, future, n_rows]` (conservative fallback on\n`rules_ver` change) and v1.x 8-tuple `[..., art_dep_flags, art_used_rules_hash]`.",
+            "anyOf": [
+                {
+                    "type": "array",
+                    "minItems": 6,
+                    "maxItems": 6,
+                    "items": [
+                        { "format": "uint64", "minimum": 0, "type": "integer" },
+                        { "format": "int64", "type": "integer" },
+                        { "minLength": 1, "type": "string" },
+                        { "minLength": 1, "type": "string" },
+                        { "type": "boolean" },
+                        { "format": "uint64", "minimum": 1, "type": "integer" }
+                    ]
+                },
+                {
+                    "type": "array",
+                    "minItems": 8,
+                    "maxItems": 8,
+                    "items": [
+                        { "format": "uint64", "minimum": 0, "type": "integer" },
+                        { "format": "int64", "type": "integer" },
+                        { "minLength": 1, "type": "string" },
+                        { "minLength": 1, "type": "string" },
+                        { "type": "boolean" },
+                        { "format": "uint64", "minimum": 1, "type": "integer" },
+                        { "format": "uint8", "maximum": 3, "minimum": 0, "type": "integer" },
+                        { "pattern": "^(none|unsealed|sha256:[0-9a-f]{16})$", "type": "string" }
+                    ],
+                    "oneOf": pair_branches
+                }
+            ]
+        })
+    }
 }
 
 impl SemArticleTuple {
@@ -72,21 +164,30 @@ impl SemArticleTuple {
 #[serde(deny_unknown_fields)]
 pub struct SemMetaHeader {
     #[serde(rename = "_meta")]
+    #[schemars(extend("const" = true))]
     pub is_meta: bool,
+    #[schemars(extend("pattern" = "^[0-9a-f]{64}$"))]
     pub sha256: String,
+    #[schemars(extend("pattern" = "^[0-9a-f]{16}(::[0-9a-f]{16})?$"))]
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("pattern" = "^[0-9a-f]{16}$"))]
     pub code_ver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("pattern" = "^[0-9a-f]{16}$"))]
     pub rules_ver: Option<String>,
+    #[schemars(extend("minLength" = 1))]
     pub ast: String,
+    #[schemars(extend("minimum" = 1))]
     pub rows: u64,
     /// Present (and `true`) iff the law contains future-effective articles.
     /// The legacy spelling `volatile` is not part of the contract and is rejected
     /// by `deny_unknown_fields`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("enum" = [true, null]))]
     pub has_future: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("minItems" = 1))]
     pub arts: Vec<SemArticleTuple>,
 }
 
@@ -429,9 +530,13 @@ pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SemManifestEntry {
+    #[schemars(extend("minLength" = 1))]
     pub law_id: String,
+    #[schemars(extend("pattern" = "^[0-9a-f]{64}$"))]
     pub sem_sha256: String,
+    #[schemars(extend("minimum" = 1))]
     pub rows: u64,
+    #[schemars(extend("minimum" = 1))]
     pub byte_len: u64,
 }
 
@@ -439,9 +544,13 @@ pub struct SemManifestEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShardManifestEntry {
+    #[schemars(extend("minLength" = 1))]
     pub shard_file: String,
+    #[schemars(extend("pattern" = "^[0-9a-f]{64}$"))]
     pub sha256: String,
+    #[schemars(extend("minimum" = 1))]
     pub rows: u64,
+    #[schemars(extend("minimum" = 1))]
     pub byte_len: u64,
 }
 
@@ -450,9 +559,13 @@ pub struct ShardManifestEntry {
 #[serde(deny_unknown_fields)]
 pub struct MerkleManifestFooter {
     #[serde(rename = "_merkle_root")]
+    #[schemars(extend("pattern" = "^[0-9a-f]{64}$"))]
     pub merkle_root: String,
+    #[schemars(extend("minimum" = 1))]
     pub count: u64,
+    #[schemars(extend("minimum" = 1))]
     pub total_rows: u64,
+    #[schemars(extend("minimum" = 1))]
     pub total_bytes: u64,
 }
 
@@ -486,8 +599,11 @@ pub enum SemCacheContractRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RulesSnapshot {
+    #[schemars(extend("const" = 2))]
     pub schema: u64,
+    #[schemars(extend("minLength" = 1))]
     pub rules_ver: String,
+    #[schemars(extend("pattern" = "^[0-9a-f]{64}$"))]
     pub content_sha256: String,
     pub norm_json: Option<String>,
     pub kb_json: Option<String>,
@@ -1529,5 +1645,256 @@ mod tests {
         bad.rules_ver = "../x".into();
         bad.content_sha256 = bad.computed_content_sha256();
         assert!(bad.validate().is_err(), "rules_ver filename token");
+    }
+
+    #[test]
+    fn inv10_sem_cache_schema_strength_controls() {
+        let schema =
+            serde_json::to_value(crate::schema_v1_for::<SemCacheContractRecord>()).unwrap();
+        assert_eq!(
+            schema["$schema"],
+            json!("http://json-schema.org/draft-07/schema#")
+        );
+        assert!(schema.get("$defs").is_none(), "2020-12 $defs leaked");
+        let defs = &schema["definitions"];
+
+        // `_meta` is pinned to const true, hashes/versions carry patterns,
+        // and row bounds carry the validator's minimum of 1 (#32).
+        let meta = &defs["SemMetaHeader"]["properties"];
+        assert_eq!(meta["_meta"], json!({"const": true, "type": "boolean"}));
+        assert_eq!(meta["sha256"]["pattern"], json!("^[0-9a-f]{64}$"));
+        assert_eq!(
+            meta["version"]["pattern"],
+            json!("^[0-9a-f]{16}(::[0-9a-f]{16})?$")
+        );
+        assert_eq!(meta["code_ver"]["pattern"], json!("^[0-9a-f]{16}$"));
+        assert_eq!(meta["rules_ver"]["pattern"], json!("^[0-9a-f]{16}$"));
+        assert_eq!(meta["rows"]["minimum"], json!(1));
+        assert_eq!(meta["has_future"]["enum"], json!([true, null]));
+        assert_eq!(meta["arts"]["minItems"], json!(1));
+
+        // Tuple shapes: legacy 6-tuple and 8-tuple with flag cap, seal
+        // pattern, and the five valid flag/seal pairs.
+        let tuple = &defs["SemArticleTuple"];
+        let any_of = tuple["anyOf"].as_array().unwrap();
+        assert_eq!(any_of.len(), 2);
+        let legacy = any_of
+            .iter()
+            .find(|b| b["maxItems"] == json!(6))
+            .expect("legacy 6-tuple branch missing");
+        let eight = any_of
+            .iter()
+            .find(|b| b["maxItems"] == json!(8))
+            .expect("8-tuple branch missing");
+        let legacy_items = legacy["items"].as_array().unwrap();
+        assert_eq!(legacy["minItems"], json!(6));
+        assert_eq!(legacy_items.len(), 6);
+        assert_eq!(legacy_items[5]["minimum"], json!(1));
+        let eight_items = eight["items"].as_array().unwrap();
+        assert_eq!(eight["minItems"], json!(8));
+        assert_eq!(eight_items.len(), 8);
+        assert_eq!(eight_items[5]["minimum"], json!(1));
+        assert_eq!(eight_items[6]["minimum"], json!(0));
+        assert_eq!(eight_items[6]["maximum"], json!(3));
+        assert_eq!(
+            eight_items[7]["pattern"],
+            json!("^(none|unsealed|sha256:[0-9a-f]{16})$")
+        );
+        let pairs = eight["oneOf"].as_array().unwrap();
+        assert_eq!(pairs.len(), 5);
+        let keys: Vec<(u8, Option<String>, Option<String>)> = pairs
+            .iter()
+            .map(|branch| {
+                let items = branch["items"].as_array().unwrap();
+                assert_eq!(items.len(), 8);
+                (
+                    items[6]["const"].as_u64().unwrap() as u8,
+                    items[7]["const"].as_str().map(String::from),
+                    items[7]["pattern"].as_str().map(String::from),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (0, Some("none".into()), None),
+                (1, Some("unsealed".into()), None),
+                (1, None, Some("^sha256:[0-9a-f]{16}$".into())),
+                (2, Some("unsealed".into()), None),
+                (3, Some("unsealed".into()), None),
+            ]
+        );
+
+        let footer = &defs["MerkleManifestFooter"]["properties"];
+        assert_eq!(footer["_merkle_root"]["pattern"], json!("^[0-9a-f]{64}$"));
+        assert_eq!(footer["count"]["minimum"], json!(1));
+        assert_eq!(footer["total_rows"]["minimum"], json!(1));
+        assert_eq!(footer["total_bytes"]["minimum"], json!(1));
+        let sem_row = &defs["SemManifestEntry"]["properties"];
+        assert_eq!(sem_row["sem_sha256"]["pattern"], json!("^[0-9a-f]{64}$"));
+        assert_eq!(sem_row["rows"]["minimum"], json!(1));
+        assert_eq!(sem_row["byte_len"]["minimum"], json!(1));
+        let shard_row = &defs["ShardManifestEntry"]["properties"];
+        assert_eq!(shard_row["sha256"]["pattern"], json!("^[0-9a-f]{64}$"));
+        assert_eq!(shard_row["rows"]["minimum"], json!(1));
+        assert_eq!(shard_row["byte_len"]["minimum"], json!(1));
+        let snapshot = &defs["RulesSnapshot"]["properties"];
+        assert_eq!(snapshot["schema"]["const"], json!(RULES_SNAPSHOT_SCHEMA));
+        assert_eq!(
+            snapshot["content_sha256"]["pattern"],
+            json!("^[0-9a-f]{64}$")
+        );
+        assert_eq!(snapshot["rules_ver"]["minLength"], json!(1));
+
+        // Positive/negative semantic contrast: the strengthened schema
+        // bounds mirror what validate() enforces per record.
+        let raw = json!({
+            "_meta": true,
+            "sha256": "1".repeat(64),
+            "version": "0123456789abcdef::fedcba9876543210",
+            "code_ver": "0123456789abcdef",
+            "rules_ver": "fedcba9876543210",
+            "ast": "a",
+            "rows": 1,
+            "arts": [[0, 1, "c", "s", false, 1, 0, "none"]]
+        });
+        serde_json::from_value::<SemMetaHeader>(raw.clone())
+            .unwrap()
+            .validate()
+            .unwrap();
+        for (field, bad_value) in [
+            ("_meta", json!(false)),
+            ("has_future", json!(false)),
+            ("rows", json!(0)),
+        ] {
+            let mut bad = raw.clone();
+            bad[field] = bad_value;
+            assert!(
+                serde_json::from_value::<SemMetaHeader>(bad)
+                    .unwrap()
+                    .validate()
+                    .is_err(),
+                "{field} negative control must be rejected"
+            );
+        }
+        for bad_art in [
+            json!([[0, 1, "c", "s", false, 1, 4, "unsealed"]]),
+            json!([[0, 1, "c", "s", false, 1, 3, "sha256:0123456789abcdef"]]),
+            json!([[0, 1, "c", "s", false, 1, 0, "deadbeef"]]),
+            json!([[0, 1, "c", "s", false, 0, 0, "none"]]),
+        ] {
+            let mut bad = raw.clone();
+            bad["arts"] = bad_art.clone();
+            assert!(
+                serde_json::from_value::<SemMetaHeader>(bad)
+                    .unwrap()
+                    .validate()
+                    .is_err(),
+                "art negative control {bad_art} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn inv10_golden_vector_legacy_and_failed_unsealed_controls() {
+        let content = include_str!("../../../vectors/v1/sem_cache.jsonl");
+        let headers: Vec<SemMetaHeader> = content
+            .lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<SemCacheContractRecord>(l).ok())
+            .filter_map(|rec| match rec {
+                SemCacheContractRecord::SemMeta { header } => Some(header),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers.len(), 3, "expected 3 sem_meta golden vectors");
+
+        // Legacy 6-tuple header (single-axis version) never qualifies as
+        // Class-A reusable across a rules_ver change.
+        let legacy = headers
+            .iter()
+            .find(|h| {
+                h.arts
+                    .iter()
+                    .all(|a| matches!(a, SemArticleTuple::LegacySix(..)))
+            })
+            .expect("legacy 6-tuple sem_meta golden vector missing");
+        legacy.validate().unwrap();
+        assert!(!legacy.version.contains("::"));
+        assert!(legacy
+            .arts
+            .iter()
+            .all(|a| !a.is_reusable_on_rules_ver_change()));
+
+        // Failed / unsealed 8-tuple header: `art_dep_flags` 2 (failed row)
+        // and 3 (fallback hit + failed row) both paired with `unsealed`.
+        let failed_unsealed = headers
+            .iter()
+            .find(|h| {
+                h.arts.iter().any(|a| {
+                    matches!(
+                        a,
+                        SemArticleTuple::TwoAxisEight(_, _, _, _, _, _, flags, seal)
+                            if *flags & ART_DEP_HAS_FAIL != 0 && seal == ART_USED_RULES_UNSEALED
+                    )
+                })
+            })
+            .expect("failed/unsealed sem_meta golden vector missing");
+        failed_unsealed.validate().unwrap();
+        assert!(failed_unsealed
+            .arts
+            .iter()
+            .all(|a| !a.is_reusable_on_rules_ver_change()));
+        assert!(failed_unsealed.arts.iter().any(|a| matches!(
+            a,
+            SemArticleTuple::TwoAxisEight(_, _, _, _, _, _, flags, _)
+                if *flags == ART_DEP_HAS_FAIL
+        )));
+        assert!(failed_unsealed.arts.iter().any(|a| matches!(
+            a,
+            SemArticleTuple::TwoAxisEight(_, _, _, _, _, _, flags, _)
+                if *flags == (ART_DEP_FALLBACK_HIT | ART_DEP_HAS_FAIL)
+        )));
+
+        // Negative controls: the legacy shape only validates on a single-axis
+        // version, a failed slice may not carry a sealed hash, and legacy
+        // tokens still require non-empty csig/ssig.
+        let mut legacy_8_on_single_axis = legacy.clone();
+        legacy_8_on_single_axis.arts = vec![SemArticleTuple::TwoAxisEight(
+            0,
+            1000,
+            "csig_leg".into(),
+            "ssig_leg".into(),
+            false,
+            2,
+            0,
+            "none".into(),
+        )];
+        assert!(legacy_8_on_single_axis.validate().is_err());
+
+        let mut sealed_failed = failed_unsealed.clone();
+        sealed_failed.arts = vec![SemArticleTuple::TwoAxisEight(
+            0,
+            1000,
+            "csig_fail".into(),
+            "ssig_fail".into(),
+            false,
+            3,
+            3,
+            "sha256:0123456789abcdef".into(),
+        )];
+        assert!(sealed_failed.validate().is_err());
+
+        let mut legacy_empty_sig = legacy.clone();
+        legacy_empty_sig.arts = vec![SemArticleTuple::LegacySix(
+            0,
+            1000,
+            "".into(),
+            "ssig_leg".into(),
+            false,
+            2,
+        )];
+        assert!(legacy_empty_sig.validate().is_err());
     }
 }

@@ -6,21 +6,22 @@
       "description": "Final line footer of `sem/_manifest.jsonl` and `shards/_manifest.jsonl`.",
       "properties": {
         "_merkle_root": {
+          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "count": {
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "total_bytes": {
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "total_rows": {
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         }
       },
@@ -37,6 +38,7 @@
       "description": "Wire record of `sem/_rules_snap_<rules_ver>.json` (schema 2).",
       "properties": {
         "content_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "kb_json": {
@@ -52,9 +54,11 @@
           ]
         },
         "rules_ver": {
+          "minLength": 1,
           "type": "string"
         },
         "schema": {
+          "const": 2,
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -81,9 +85,11 @@
               "type": "integer"
             },
             {
+              "minLength": 1,
               "type": "string"
             },
             {
+              "minLength": 1,
               "type": "string"
             },
             {
@@ -91,21 +97,12 @@
             },
             {
               "format": "uint64",
-              "minimum": 0,
+              "minimum": 1,
               "type": "integer"
-            },
-            {
-              "format": "uint8",
-              "maximum": 255,
-              "minimum": 0,
-              "type": "integer"
-            },
-            {
-              "type": "string"
             }
           ],
-          "maxItems": 8,
-          "minItems": 8,
+          "maxItems": 6,
+          "minItems": 6,
           "type": "array"
         },
         {
@@ -120,9 +117,11 @@
               "type": "integer"
             },
             {
+              "minLength": 1,
               "type": "string"
             },
             {
+              "minLength": 1,
               "type": "string"
             },
             {
@@ -130,12 +129,129 @@
             },
             {
               "format": "uint64",
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "format": "uint8",
+              "maximum": 3,
               "minimum": 0,
               "type": "integer"
+            },
+            {
+              "pattern": "^(none|unsealed|sha256:[0-9a-f]{16})$",
+              "type": "string"
             }
           ],
-          "maxItems": 6,
-          "minItems": 6,
+          "maxItems": 8,
+          "minItems": 8,
+          "oneOf": [
+            {
+              "items": [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {
+                  "const": 0,
+                  "type": "integer"
+                },
+                {
+                  "const": "none",
+                  "type": "string"
+                }
+              ],
+              "maxItems": 8,
+              "minItems": 8,
+              "type": "array"
+            },
+            {
+              "items": [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {
+                  "const": 1,
+                  "type": "integer"
+                },
+                {
+                  "const": "unsealed",
+                  "type": "string"
+                }
+              ],
+              "maxItems": 8,
+              "minItems": 8,
+              "type": "array"
+            },
+            {
+              "items": [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {
+                  "const": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^sha256:[0-9a-f]{16}$",
+                  "type": "string"
+                }
+              ],
+              "maxItems": 8,
+              "minItems": 8,
+              "type": "array"
+            },
+            {
+              "items": [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {
+                  "const": 2,
+                  "type": "integer"
+                },
+                {
+                  "const": "unsealed",
+                  "type": "string"
+                }
+              ],
+              "maxItems": 8,
+              "minItems": 8,
+              "type": "array"
+            },
+            {
+              "items": [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {
+                  "const": 3,
+                  "type": "integer"
+                },
+                {
+                  "const": "unsealed",
+                  "type": "string"
+                }
+              ],
+              "maxItems": 8,
+              "minItems": 8,
+              "type": "array"
+            }
+          ],
           "type": "array"
         }
       ],
@@ -147,18 +263,20 @@
       "properties": {
         "byte_len": {
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "law_id": {
+          "minLength": 1,
           "type": "string"
         },
         "rows": {
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "sem_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
@@ -175,18 +293,22 @@
       "description": "First-line `_meta: true` header record of `sem/<law_id>.jsonl`.",
       "properties": {
         "_meta": {
+          "const": true,
           "type": "boolean"
         },
         "arts": {
           "items": {
             "$ref": "#/definitions/SemArticleTuple"
           },
+          "minItems": 1,
           "type": "array"
         },
         "ast": {
+          "minLength": 1,
           "type": "string"
         },
         "code_ver": {
+          "pattern": "^[0-9a-f]{16}$",
           "type": [
             "string",
             "null"
@@ -194,6 +316,10 @@
         },
         "has_future": {
           "description": "Present (and `true`) iff the law contains future-effective articles.\nThe legacy spelling `volatile` is not part of the contract and is rejected\nby `deny_unknown_fields`.",
+          "enum": [
+            true,
+            null
+          ],
           "type": [
             "boolean",
             "null"
@@ -201,19 +327,22 @@
         },
         "rows": {
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "rules_ver": {
+          "pattern": "^[0-9a-f]{16}$",
           "type": [
             "string",
             "null"
           ]
         },
         "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "version": {
+          "pattern": "^[0-9a-f]{16}(::[0-9a-f]{16})?$",
           "type": "string"
         }
       },
@@ -232,18 +361,20 @@
       "properties": {
         "byte_len": {
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "rows": {
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "shard_file": {
+          "minLength": 1,
           "type": "string"
         }
       },
