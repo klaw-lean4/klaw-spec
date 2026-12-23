@@ -206,18 +206,134 @@ fn local_patterns_from(
     (out, errs)
 }
 
+static ALT_IPV4_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}").unwrap()
+});
+
+/// Parse one inet_aton IPv4 component: `0x`-prefixed hex, leading-zero octal,
+/// or decimal. Returns None for empty/invalid digits.
+fn parse_inet_aton_part(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    let (radix, digits) =
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            (16u32, hex)
+        } else if part.len() > 1 && part.starts_with('0') {
+            (8u32, &part[1..])
+        } else {
+            (10u32, part)
+        };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// Parse the legacy `inet_aton` IPv4 forms (1..=4 dot-separated parts where
+/// each part may be decimal, `0x` hex, or leading-zero octal).
+fn parse_inet_aton_ipv4(tok: &str) -> Option<u32> {
+    let parts: Vec<&str> = tok.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = [0u64; 4];
+    for (i, p) in parts.iter().enumerate() {
+        vals[i] = parse_inet_aton_part(p)?;
+    }
+    let addr = match parts.len() {
+        1 => vals[0],
+        2 => {
+            if vals[0] > 0xff || vals[1] > 0xff_ffff {
+                return None;
+            }
+            (vals[0] << 24) | vals[1]
+        }
+        3 => {
+            if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+                return None;
+            }
+            (vals[0] << 24) | (vals[1] << 16) | vals[2]
+        }
+        _ => {
+            if vals.iter().any(|&v| v > 0xff) {
+                return None;
+            }
+            (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+        }
+    };
+    u32::try_from(addr).ok()
+}
+
+fn is_private_ipv4_addr(addr: u32) -> bool {
+    let [a, b, _, _] = addr.to_be_bytes();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+/// Find an integer/hex/octal-encoded RFC1918 IPv4 literal on a line (1..=4
+/// dot-separated parts where each part may be decimal, `0x` hex, or leading-zero
+/// octal), which the plain dotted-quad regex in RULES does not cover. Loopback
+/// (127/8) is not part of the private-ipv4 rule even in dotted form, so it
+/// stays out of scope here.
+fn encoded_private_ipv4_match(line: &str, already: Option<&str>) -> Option<String> {
+    let bytes = line.as_bytes();
+    for m in ALT_IPV4_CANDIDATE.find_iter(line) {
+        let tok = m.as_str();
+        if already == Some(tok) {
+            continue;
+        }
+        if m.start() > 0 {
+            let prev = bytes[m.start() - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' {
+                continue;
+            }
+        }
+        if m.end() < bytes.len() {
+            let next = bytes[m.end()];
+            if next.is_ascii_alphanumeric() || next == b'_' {
+                continue;
+            }
+            if next == b'.'
+                && m.end() + 1 < bytes.len()
+                && (bytes[m.end() + 1].is_ascii_alphanumeric() || bytes[m.end() + 1] == b'.')
+            {
+                continue;
+            }
+        }
+        let Some(addr) = parse_inet_aton_ipv4(tok) else {
+            continue;
+        };
+        if is_private_ipv4_addr(addr) {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
 fn scan_text_inner(text: &str, local: &[(String, Regex)]) -> Vec<String> {
     let mut hits = Vec::new();
     for (idx, line) in text.lines().enumerate() {
+        let mut private_ipv4_match: Option<&str> = None;
         for rule in RULES.iter() {
             if let Some(m) = rule.re.find(line) {
+                let matched = m.as_str().trim();
+                if rule.name == "private-ipv4" {
+                    private_ipv4_match = Some(matched);
+                }
                 hits.push(format!(
                     "line {}: [{}] matched {:?}",
                     idx + 1,
                     rule.name,
-                    m.as_str().trim()
+                    matched
                 ));
             }
+        }
+        if let Some(matched) = encoded_private_ipv4_match(line, private_ipv4_match) {
+            hits.push(format!(
+                "line {}: [private-ipv4] matched {:?}",
+                idx + 1,
+                matched
+            ));
         }
         for (name, rx) in local {
             if rx.is_match(line) {
@@ -3592,6 +3708,127 @@ fn classify_shell_invocation(
     None
 }
 
+const SHELL_INTERPRETERS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "ash", "rbash"];
+
+/// Return the shell interpreter basename when a script's `#!` shebang runs a
+/// POSIX/Bourne shell (directly or through `/usr/bin/env`).
+fn shell_script_shebang(text: &str) -> Option<String> {
+    let first_line = text.lines().next()?;
+    let rest = first_line.strip_prefix("#!")?.trim();
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    let first = toks.first()?;
+    let base = command_basename(first);
+    if SHELL_INTERPRETERS.contains(&base) {
+        return Some(base.to_string());
+    }
+    if base == "env" {
+        let mut i = 1usize;
+        while i < toks.len() {
+            let t = toks[i];
+            if t == "-S" || t == "--split-string" {
+                i += 1;
+                continue;
+            }
+            if matches!(t, "-u" | "--unset" | "-C" | "--chdir") {
+                i += 2;
+                continue;
+            }
+            if t.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            for piece in t.split_whitespace() {
+                let pb = command_basename(piece);
+                if SHELL_INTERPRETERS.contains(&pb) {
+                    return Some(pb.to_string());
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn direct_script_target(
+    raw: &str,
+    cmd_words: &[ResolvedWord],
+    cmd_start: usize,
+) -> NestedShellTarget {
+    let (args, dyn_args) = collect_shell_positional_args(&cmd_words[cmd_start + 1..]);
+    NestedShellTarget::ScriptFile {
+        path: raw.to_string(),
+        source_in_place: false,
+        args: Some(args),
+        dynamic_args: dyn_args,
+        expand_aliases: false,
+    }
+}
+
+/// Detect direct execution of a shell script by path (`./leak.sh`,
+/// `/abs/leak.sh`, also after wrappers like `timeout 5 ./leak.sh`). The
+/// `bash script.sh` / `sh script.sh` / `. script.sh` forms are already handled
+/// by `classify_shell_invocation`; direct paths were not inspected at all.
+fn classify_direct_shell_script(
+    prog_rw: &ResolvedWord,
+    cmd_words: &[ResolvedWord],
+    cmd_start: usize,
+    cwd: &Path,
+    home: &Path,
+    cwd_known: bool,
+    staged: &std::collections::BTreeMap<PathBuf, StagedFile>,
+) -> Option<NestedShellTarget> {
+    if prog_rw.dynamic_prog {
+        return None;
+    }
+    let raw = prog_rw.text.as_str();
+    if !raw.contains('/') {
+        return None;
+    }
+    let suffix_sh = raw.ends_with(".sh");
+    let full = match expand_path(raw, cwd, home, cwd_known) {
+        Ok(p) => p,
+        Err(_) => {
+            // Fail closed for obvious shell-script paths; other unresolved
+            // paths (binaries, missing commands) are left alone.
+            return suffix_sh.then(|| direct_script_target(raw, cmd_words, cmd_start));
+        }
+    };
+    if full == Path::new("/dev/null") {
+        return None;
+    }
+    let is_shell = if let Some(st) = staged.get(&full) {
+        match st {
+            StagedFile::Known(s) => shell_script_shebang(s).is_some() || suffix_sh,
+            StagedFile::Unknown => {
+                // Direct execution of dynamically staged output cannot be inspected.
+                return Some(direct_script_target(raw, cmd_words, cmd_start));
+            }
+        }
+    } else {
+        let Ok(meta) = fs::metadata(&full) else {
+            return None;
+        };
+        if !meta.is_file() {
+            return None;
+        }
+        let Ok(f) = fs::File::open(&full) else {
+            return suffix_sh.then(|| direct_script_target(raw, cmd_words, cmd_start));
+        };
+        let mut buf = Vec::new();
+        if f.take(MAX_FILE_READ).read_to_end(&mut buf).is_err() {
+            return None;
+        }
+        let Ok(text) = String::from_utf8(buf) else {
+            return None;
+        };
+        shell_script_shebang(&text).is_some() || suffix_sh
+    };
+    if !is_shell {
+        return None;
+    }
+    Some(direct_script_target(raw, cmd_words, cmd_start))
+}
+
 #[cfg(test)]
 fn is_publish_command(cmd: &str) -> bool {
     bash_texts(cmd, Path::new("/"), Path::new("/")).is_some()
@@ -5729,8 +5966,21 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                 );
             }
 
-            // Nested shell / `.` / `source` / `eval` handling (BLK-1 & BLK-2)
-            if let Some(shell_target) = classify_shell_invocation(&resolved_words, cmd_start) {
+            // Nested shell / `.` / `source` / `eval` handling (BLK-1 & BLK-2),
+            // plus direct path execution of shell scripts (`./script.sh`).
+            let shell_target =
+                classify_shell_invocation(&resolved_words, cmd_start).or_else(|| {
+                    classify_direct_shell_script(
+                        prog_rw,
+                        &resolved_words,
+                        cmd_start,
+                        &pre_cwd,
+                        home,
+                        pre_cwd_known,
+                        &state.staged_files,
+                    )
+                });
+            if let Some(shell_target) = shell_target {
                 let mut saved_assigns = Vec::new();
                 for (_, k, v) in &prefix.assign_indices {
                     let prev = state.var_env.insert(k.clone(), VarVal::Literal(v.clone()));
@@ -9813,6 +10063,135 @@ mod tests {
                 assert!(
                     hits.is_empty(),
                     "clean Round 5 counterpart must pass ({cmd}): {hits:?}"
+                );
+            }
+
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn inv10_encoded_ipv4_and_direct_shell_script_files() {
+        with_isolated_local_patterns(|| {
+            let uniq = format!(
+                "klaw_gov_r6_inv10_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(&uniq);
+            let home_dir = root.join("home");
+            let sub_dir = root.join("sub");
+            fs::create_dir_all(&home_dir).unwrap();
+            fs::create_dir_all(&sub_dir).unwrap();
+
+            // Encoded RFC1918 IPv4 literals, built at runtime so this source
+            // file itself stays clean under `sensitive-scan --all-files`.
+            let mut encoded_blocked: Vec<String> = Vec::new();
+            let dec_a = (10u32 << 24) | 5; // A.B.C.D form, decimal 32-bit
+            let dec_b = (192u32 << 24) | (168u32 << 16) | (1u32 << 8) | 1;
+            let dec_c = (172u32 << 24) | (16u32 << 16) | 1;
+            encoded_blocked.push(dec_a.to_string());
+            encoded_blocked.push(format!("0x{dec_a:08x}"));
+            encoded_blocked.push(format!("{:03o}.0.0.5", 10));
+            encoded_blocked.push(format!("10.0.0x{:02x}", 5));
+            encoded_blocked.push(dec_b.to_string());
+            encoded_blocked.push(format!("0x{dec_b:08x}"));
+            encoded_blocked.push(dec_c.to_string());
+            encoded_blocked.push(format!("0x{dec_c:08x}"));
+            encoded_blocked.push(format!("10.{}", (5u32 << 8) | 1)); // two-part form
+            for lit in &encoded_blocked {
+                let text = format!("server at http://{lit} is internal");
+                assert!(
+                    !scan_text(&text).is_empty(),
+                    "encoded private IPv4 must block: {lit}"
+                );
+            }
+            let encoded_allowed = [
+                "8.8.8.8",
+                "134744072",
+                "0x08080808",
+                "2026.12.23",
+                "Lean 4.35.0",
+                "Version 1.2.3.4",
+                "clean note",
+            ];
+            for lit in encoded_allowed {
+                let text = format!("see {lit} for details");
+                let hits = scan_text(&text);
+                assert!(
+                    hits.is_empty(),
+                    "public/unrelated token must pass: {lit} -> {hits:?}"
+                );
+            }
+
+            let priv_ip = ["10", "0", "0", "5"].join(".");
+            let priv_arg = ["10", "0", "0", "8"].join(".");
+            // Direct execution of shell script files must be inspected like `bash file`.
+            let leak_body = format!("#!/bin/bash\ngh pr comment 33 -b 'server {priv_ip}'\n");
+            let leak_env_body =
+                format!("#!/usr/bin/env bash\ngh pr comment 33 -b 'server {priv_ip}'\n");
+            let leak_noshebang = format!("gh pr comment 33 -b 'server {priv_ip}'\n");
+            let arg_body = "#!/bin/sh\ngh pr comment 33 -b \"$1\"\n".to_string();
+            let clean_body = "#!/bin/sh\ngh pr comment 33 -b 'clean note'\n".to_string();
+            let echo_body = format!("#!/bin/bash\necho 'server {priv_ip}'\n");
+            let py_body = "#!/usr/bin/env python3\nprint('not a shell script')\n".to_string();
+            fs::write(root.join("leak.sh"), &leak_body).unwrap();
+            fs::write(root.join("leaknosuffix"), &leak_env_body).unwrap();
+            fs::write(root.join("noshebang.sh"), &leak_noshebang).unwrap();
+            fs::write(root.join("argpub.sh"), &arg_body).unwrap();
+            fs::write(root.join("clean.sh"), &clean_body).unwrap();
+            fs::write(root.join("echo_only.sh"), &echo_body).unwrap();
+            fs::write(root.join("py_script.py"), &py_body).unwrap();
+            fs::write(sub_dir.join("leak.sh"), &leak_body).unwrap();
+
+            let root_s = root.to_string_lossy().into_owned();
+            let mk = |cwd: &Path, cmd: String| {
+                serde_json::json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": cmd}
+                })
+            };
+
+            let blocked_cases = vec![
+                "./leak.sh".to_string(),
+                "./leaknosuffix".to_string(),
+                "./noshebang.sh".to_string(),
+                format!("{root_s}/leak.sh"),
+                "timeout 5 ./leak.sh".to_string(),
+                "command ./leak.sh".to_string(),
+                "env ./leak.sh".to_string(),
+                "cd sub && ./leak.sh".to_string(),
+                format!("./argpub.sh 'server {priv_arg}'"),
+                format!(
+                    "cat > staged_leak.sh <<'EOF'\ngh pr comment 33 -b 'server {priv_ip}'\nEOF\n./staged_leak.sh"
+                ),
+            ];
+            for cmd in &blocked_cases {
+                let hits = guard_hits(&mk(&root, cmd.clone()), &home_dir, None);
+                assert!(
+                    !hits.is_empty(),
+                    "direct shell script execution must block: {cmd}"
+                );
+            }
+
+            let allowed_cases = vec![
+                "./clean.sh".to_string(),
+                "./echo_only.sh".to_string(),
+                "./py_script.py".to_string(),
+                "./missing_script.sh".to_string(),
+                "./argpub.sh 'clean note'".to_string(),
+                "bash clean.sh".to_string(),
+                "echo ./leak.sh".to_string(),
+            ];
+            for cmd in &allowed_cases {
+                let hits = guard_hits(&mk(&root, cmd.clone()), &home_dir, None);
+                assert!(
+                    hits.is_empty(),
+                    "clean direct script must pass ({cmd}): {hits:?}"
                 );
             }
 
