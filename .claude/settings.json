@@ -10,7 +10,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "klaw-gov sensitive-guard",
+            "command": "/bin/sh -c 'if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then if [ -x \"$CLAUDE_PROJECT_DIR/.claude/hooks/sensitive-guard.sh\" ]; then exec \"$CLAUDE_PROJECT_DIR/.claude/hooks/sensitive-guard.sh\"; fi; echo \"sensitive-guard: missing executable $CLAUDE_PROJECT_DIR/.claude/hooks/sensitive-guard.sh\" >&2; exit 2; fi; d=$PWD; while [ -n \"$d\" ]; do if [ -f \"$d/.claude/settings.json\" ]; then if [ -x \"$d/.claude/hooks/sensitive-guard.sh\" ]; then exec \"$d/.claude/hooks/sensitive-guard.sh\"; fi; echo \"sensitive-guard: missing executable $d/.claude/hooks/sensitive-guard.sh\" >&2; exit 2; fi; p=${d%/*}; [ \"$p\" = \"$d\" ] && break; d=$p; done; if command -v klaw-gov >/dev/null 2>&1; then exec klaw-gov sensitive-guard; fi; cache_bin=\"${XDG_CACHE_HOME:-${HOME:-}/.cache}/klaw/klaw-gov\"; if [ -n \"${HOME:-}\" ] && [ -x \"$cache_bin\" ]; then exec \"$cache_bin\" sensitive-guard; fi; echo \"sensitive-guard: cannot locate repository .claude/hooks/sensitive-guard.sh or klaw-gov binary (run bash scripts/check.sh first)\" >&2; exit 2'",
             "timeout": 20
           }
         ]
