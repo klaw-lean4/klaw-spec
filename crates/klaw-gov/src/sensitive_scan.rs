@@ -66,10 +66,12 @@ const GH_SCOPED_RESOURCES: &[&str] = &[
     "discussion",
     "label",
     "repo",
+    "variable",
 ];
 const GH_READONLY_ACTIONS: &[&str] = &[
     "view",
     "list",
+    "get",
     "status",
     "checks",
     "diff",
@@ -440,6 +442,7 @@ struct ShellWord {
     unquoted_var: bool,
     has_cmd_subst: bool,
     has_glob: bool,
+    quoted_or_escaped: bool,
 }
 
 impl ShellWord {
@@ -450,6 +453,7 @@ impl ShellWord {
             unquoted_var: false,
             has_cmd_subst: false,
             has_glob: false,
+            quoted_or_escaped: false,
         }
     }
 }
@@ -616,7 +620,6 @@ const GH_KNOWN_NON_PUBLISH: &[&str] = &[
     "secret",
     "ssh-key",
     "status",
-    "variable",
     "version",
     "workflow",
     "-v",
@@ -889,8 +892,8 @@ fn fold_static_quoted_heredoc_subst(cmd: &str) -> String {
                     out.push(ch);
                     idx += ch_len;
                 } else {
-                    word_started =
-                        !(ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>'));
+                    word_started = !(ch.is_whitespace()
+                        || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>'));
                     out.push(ch);
                     idx += ch_len;
                 }
@@ -924,6 +927,7 @@ fn finish_word(
     unquoted_var: &mut bool,
     has_cmd_subst: &mut bool,
     has_glob: &mut bool,
+    quoted_or_escaped: &mut bool,
 ) -> ShellTok {
     let tok = ShellTok::Word(ShellWord {
         text: std::mem::take(cur),
@@ -931,12 +935,14 @@ fn finish_word(
         unquoted_var: *unquoted_var,
         has_cmd_subst: *has_cmd_subst,
         has_glob: *has_glob,
+        quoted_or_escaped: *quoted_or_escaped,
     });
     *word_started = false;
     *has_var = false;
     *unquoted_var = false;
     *has_cmd_subst = false;
     *has_glob = false;
+    *quoted_or_escaped = false;
     tok
 }
 
@@ -950,6 +956,7 @@ fn parse_shell(raw_cmd: &str) -> ParsedShell {
     let mut unquoted_var = false;
     let mut has_cmd_subst = false;
     let mut has_glob = false;
+    let mut quoted_or_escaped = false;
     let mut quote: Option<ShellQuote> = None;
     let mut ansi_bytes: Vec<u8> = Vec::new();
     let mut ansi_nul_seen = false;
@@ -1133,22 +1140,27 @@ fn parse_shell(raw_cmd: &str) -> ParsedShell {
                         break;
                     } else if c == '\'' {
                         word_started = true;
+                        quoted_or_escaped = true;
                         quote = Some(ShellQuote::Single);
                     } else if c == '"' {
                         word_started = true;
+                        quoted_or_escaped = true;
                         quote = Some(ShellQuote::Double);
                     } else if c == '$' && chars.peek() == Some(&'\'') {
                         chars.next();
                         word_started = true;
+                        quoted_or_escaped = true;
                         ansi_nul_seen = false;
                         quote = Some(ShellQuote::AnsiC);
                     } else if c == '$' && chars.peek() == Some(&'"') {
                         chars.next();
                         word_started = true;
+                        quoted_or_escaped = true;
                         quote = Some(ShellQuote::Double);
                     } else if c == '\\' {
                         if let Some(n) = chars.next() {
                             word_started = true;
+                            quoted_or_escaped = true;
                             cur.push(n);
                         } else if line_idx + 1 < lines.len() {
                             line_continued = true;
@@ -1162,6 +1174,7 @@ fn parse_shell(raw_cmd: &str) -> ParsedShell {
                                 &mut unquoted_var,
                                 &mut has_cmd_subst,
                                 &mut has_glob,
+                                &mut quoted_or_escaped,
                             ));
                         }
                     } else if matches!(c, ';' | '&' | '|' | '(' | ')') {
@@ -1173,6 +1186,7 @@ fn parse_shell(raw_cmd: &str) -> ParsedShell {
                                 &mut unquoted_var,
                                 &mut has_cmd_subst,
                                 &mut has_glob,
+                                &mut quoted_or_escaped,
                             ));
                         }
                         let mut op = String::from(c);
@@ -1194,6 +1208,7 @@ fn parse_shell(raw_cmd: &str) -> ParsedShell {
                             {
                                 cur.clear();
                                 word_started = false;
+                                quoted_or_escaped = false;
                             } else {
                                 toks.push(finish_word(
                                     &mut cur,
@@ -1202,6 +1217,7 @@ fn parse_shell(raw_cmd: &str) -> ParsedShell {
                                     &mut unquoted_var,
                                     &mut has_cmd_subst,
                                     &mut has_glob,
+                                    &mut quoted_or_escaped,
                                 ));
                             }
                         }
@@ -1334,6 +1350,7 @@ fn parse_shell(raw_cmd: &str) -> ParsedShell {
                         &mut unquoted_var,
                         &mut has_cmd_subst,
                         &mut has_glob,
+                        &mut quoted_or_escaped,
                     ));
                 }
                 if !pending_heredocs.is_empty() {
@@ -1382,6 +1399,7 @@ fn parse_shell(raw_cmd: &str) -> ParsedShell {
             &mut unquoted_var,
             &mut has_cmd_subst,
             &mut has_glob,
+            &mut quoted_or_escaped,
         ));
     }
     if !pending_heredocs.is_empty() {
@@ -1487,6 +1505,55 @@ fn static_tail_basename(s: &str) -> Option<String> {
     }
 }
 
+fn is_valid_shell_param_key(name: &str) -> bool {
+    is_valid_shell_ident(name)
+        || matches!(name, "@" | "*" | "#")
+        || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn expand_unquoted_heredoc_body(
+    body: &str,
+    var_env: &std::collections::BTreeMap<String, VarVal>,
+) -> Result<String, ()> {
+    if has_unquoted_subst_in_heredoc(body) {
+        return Err(());
+    }
+    let mut pre = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    let mut saw_unescaped_dollar = false;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&nc) = chars.peek() {
+                if nc == '\n' {
+                    chars.next();
+                    continue;
+                }
+                if nc == '$' {
+                    chars.next();
+                    pre.push('\x00');
+                    continue;
+                }
+                if matches!(nc, '`' | '\\') {
+                    pre.push(chars.next().unwrap());
+                    continue;
+                }
+            }
+            pre.push(c);
+        } else {
+            if c == '$' {
+                saw_unescaped_dollar = true;
+            }
+            pre.push(c);
+        }
+    }
+    let expanded = if saw_unescaped_dollar {
+        expand_var_string(&pre, var_env).map_err(|_| ())?
+    } else {
+        pre
+    };
+    Ok(expanded.replace('\x00', "$"))
+}
+
 fn expand_var_string(
     raw: &str,
     var_env: &std::collections::BTreeMap<String, VarVal>,
@@ -1519,7 +1586,7 @@ fn expand_var_string(
             } else {
                 (expr, None)
             };
-            if !is_valid_shell_ident(ident) {
+            if !is_valid_shell_param_key(ident) {
                 return Err(static_tail_basename(raw));
             }
             match var_env.get(ident) {
@@ -1544,6 +1611,16 @@ fn expand_var_string(
                         Err(_) => return Err(static_tail_basename(raw)),
                     }
                 }
+                Some(VarVal::KnownBasename(b)) if i == bytes.len() => {
+                    return Err(Some(b.clone()));
+                }
+                _ => return Err(static_tail_basename(raw)),
+            }
+        } else if matches!(bytes[i], b'@' | b'*' | b'#' | b'0'..=b'9') {
+            let ident = &raw[i..i + 1];
+            i += 1;
+            match var_env.get(ident) {
+                Some(VarVal::Literal(v)) => out.push_str(v),
                 Some(VarVal::KnownBasename(b)) if i == bytes.len() => {
                     return Err(Some(b.clone()));
                 }
@@ -1681,7 +1758,10 @@ fn resolve_segment_words(
     for &(seg_idx, sw) in raw_words {
         if still_in_prefix_assigns {
             if let Some((ident, is_append, rhs)) = split_shell_assignment_ext(&sw.text) {
-                let is_arr = sw.text.split_once('=').is_some_and(|(l, _)| l.contains('['));
+                let is_arr = sw
+                    .text
+                    .split_once('=')
+                    .is_some_and(|(l, _)| l.contains('['));
                 let vval = evaluate_rhs_var_val(rhs, sw, &seg_env);
                 let recorded_str = match &vval {
                     VarVal::Literal(s) => s.clone(),
@@ -1722,7 +1802,17 @@ fn resolve_segment_words(
         if !sw.has_var {
             if !matches!(
                 command_basename(&sw.text),
-                "env" | "{" | "}" | "!" | "then" | "do" | "else" | "if" | "elif" | "while" | "until"
+                "env"
+                    | "{"
+                    | "}"
+                    | "!"
+                    | "then"
+                    | "do"
+                    | "else"
+                    | "if"
+                    | "elif"
+                    | "while"
+                    | "until"
             ) {
                 still_in_prefix_assigns = false;
             }
@@ -1827,8 +1917,7 @@ fn skip_git_global_opts(words: &[&str], mut j: usize) -> usize {
             || w.starts_with("--config-env=")
             || matches!(
                 w,
-                "-p"
-                    | "-P"
+                "-p" | "-P"
                     | "--paginate"
                     | "--no-pager"
                     | "--no-replace-objects"
@@ -1858,6 +1947,7 @@ struct PrefixScan {
     uses_xargs: bool,
     dynamic_cmd_fail: bool,
     env_split_script: Option<String>,
+    find_exec_scripts: Vec<String>,
     defined_fn_name: Option<String>,
 }
 
@@ -1898,7 +1988,8 @@ fn scan_cmd_prefix(
 
         if !rw.dynamic_prog && is_env_assignment(w) {
             if let Some((k, v)) = split_shell_assignment(w) {
-                out.assign_indices.push((seg_i, k.to_string(), v.to_string()));
+                out.assign_indices
+                    .push((seg_i, k.to_string(), v.to_string()));
             }
             i += 1;
             continue;
@@ -1945,10 +2036,8 @@ fn scan_cmd_prefix(
             }
             continue;
         }
-        if defined_fns.contains(base) && i + 1 < cmd_words.len() {
-            out.wrapper_strip_indices.push(seg_i);
-            i += 1;
-            continue;
+        if defined_fns.contains(base) {
+            break;
         }
 
         match base {
@@ -2042,8 +2131,7 @@ fn scan_cmd_prefix(
                             out.dynamic_cmd_fail = true;
                         } else {
                             let rest = &cmd_words[i + 1..];
-                            out.env_split_script =
-                                Some(build_env_split_command(attached, rest));
+                            out.env_split_script = Some(build_env_split_command(attached, rest));
                         }
                         out.cmd_start = cmd_words.len();
                         return out;
@@ -2071,7 +2159,8 @@ fn scan_cmd_prefix(
                         i += 1;
                     } else if !cmd_words[i].dynamic_prog && is_env_assignment(tok) {
                         if let Some((k, v)) = split_shell_assignment(tok) {
-                            out.assign_indices.push((f_seg, k.to_string(), v.to_string()));
+                            out.assign_indices
+                                .push((f_seg, k.to_string(), v.to_string()));
                         }
                         i += 1;
                     } else if tok.starts_with('-') {
@@ -2110,8 +2199,7 @@ fn scan_cmd_prefix(
                         i += 1;
                     } else if matches!(
                         flag,
-                        "-u"
-                            | "--user"
+                        "-u" | "--user"
                             | "-g"
                             | "--group"
                             | "-h"
@@ -2199,7 +2287,10 @@ fn scan_cmd_prefix(
                         i += 1;
                         break;
                     }
-                    if matches!(flag, "-i" | "--input" | "-o" | "--output" | "-e" | "--error") {
+                    if matches!(
+                        flag,
+                        "-i" | "--input" | "-o" | "--output" | "-e" | "--error"
+                    ) {
                         if let Some(nxt) = cmd_words.get(i + 1) {
                             out.wrapper_strip_indices.push(nxt.seg_idx);
                         }
@@ -2220,7 +2311,10 @@ fn scan_cmd_prefix(
                         i += 1;
                         break;
                     }
-                    if matches!(flag, "-c" | "--class" | "-n" | "--classdata" | "-p" | "--pid") {
+                    if matches!(
+                        flag,
+                        "-c" | "--class" | "-n" | "--classdata" | "-p" | "--pid"
+                    ) {
                         if let Some(nxt) = cmd_words.get(i + 1) {
                             out.wrapper_strip_indices.push(nxt.seg_idx);
                         }
@@ -2244,8 +2338,7 @@ fn scan_cmd_prefix(
                     }
                     if matches!(
                         flag,
-                        "-I"
-                            | "-L"
+                        "-I" | "-L"
                             | "-n"
                             | "-P"
                             | "-s"
@@ -2269,6 +2362,144 @@ fn scan_cmd_prefix(
                     }
                 }
             }
+            "watch" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                let mut exec_mode = false;
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.as_str();
+                    out.wrapper_strip_indices.push(f_seg);
+                    if flag == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(flag, "-x" | "--exec") {
+                        exec_mode = true;
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(flag, "-n" | "--interval" | "-d" | "--differences") {
+                        if flag == "-d" || flag == "--differences" {
+                            i += 1;
+                        } else {
+                            if let Some(nxt) = cmd_words.get(i + 1) {
+                                out.wrapper_strip_indices.push(nxt.seg_idx);
+                            }
+                            i += 2;
+                        }
+                    } else if !flag.starts_with("--") && flag.len() > 2 {
+                        let bytes = flag.as_bytes();
+                        let mut k = 1usize;
+                        let mut consumes_next = false;
+                        while k < bytes.len() {
+                            if bytes[k] == b'x' {
+                                exec_mode = true;
+                            } else if bytes[k] == b'n' {
+                                if k + 1 == bytes.len() {
+                                    consumes_next = true;
+                                }
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if consumes_next {
+                            if let Some(nxt) = cmd_words.get(i + 1) {
+                                out.wrapper_strip_indices.push(nxt.seg_idx);
+                            }
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !exec_mode && i < cmd_words.len() {
+                    if cmd_words[i..].iter().any(|w| w.dynamic_prog) {
+                        out.dynamic_cmd_fail = true;
+                    } else {
+                        let joined = cmd_words[i..]
+                            .iter()
+                            .map(|w| w.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        out.env_split_script = Some(joined);
+                    }
+                    out.cmd_start = cmd_words.len();
+                    return out;
+                }
+            }
+            "busybox" => {
+                out.wrapper_strip_indices.push(seg_i);
+                i += 1;
+                while i < cmd_words.len() && cmd_words[i].text.starts_with('-') {
+                    let f_seg = cmd_words[i].seg_idx;
+                    let flag = cmd_words[i].text.as_str();
+                    out.wrapper_strip_indices.push(f_seg);
+                    i += 1;
+                    if flag == "--" {
+                        break;
+                    }
+                }
+            }
+            "find" => {
+                let mut k = i + 1;
+                let mut found_exec = false;
+                while k < cmd_words.len() {
+                    let tok = cmd_words[k].text.as_str();
+                    if matches!(tok, "-exec" | "-execdir" | "-ok" | "-okdir") {
+                        found_exec = true;
+                        let is_dir_local = matches!(tok, "-execdir" | "-okdir");
+                        k += 1;
+                        let start_k = k;
+                        let mut term_found = false;
+                        while k < cmd_words.len() {
+                            if matches!(cmd_words[k].text.as_str(), ";" | "+") {
+                                term_found = true;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if !term_found || start_k == k {
+                            out.dynamic_cmd_fail = true;
+                            out.cmd_start = cmd_words.len();
+                            return out;
+                        }
+                        let exec_slice = &cmd_words[start_k..k];
+                        if exec_slice[0].dynamic_prog || exec_slice[0].text.contains("{}") {
+                            out.dynamic_cmd_fail = true;
+                            out.cmd_start = cmd_words.len();
+                            return out;
+                        }
+                        let mut sub_cmd = String::new();
+                        if is_dir_local {
+                            // `-execdir` executes inside the matched subdirectory so relative cwd is dynamic
+                            sub_cmd.push_str("popd; ");
+                        }
+                        for (idx_e, ew) in exec_slice.iter().enumerate() {
+                            if idx_e > 0 {
+                                sub_cmd.push(' ');
+                            }
+                            if ew.dynamic_prog || ew.text.contains("{}") {
+                                // Preserve dynamic/placeholder marker so publish body/file fails closed
+                                sub_cmd.push_str("\"$__KLAW_FIND_DYNAMIC__\"");
+                            } else {
+                                sub_cmd.push_str(&single_quote_escape(&ew.text));
+                            }
+                        }
+                        out.find_exec_scripts.push(sub_cmd);
+                        k += 1;
+                    } else {
+                        k += 1;
+                    }
+                }
+                if found_exec {
+                    out.cmd_start = cmd_words.len();
+                    return out;
+                }
+                break;
+            }
             _ => break,
         }
     }
@@ -2278,13 +2509,38 @@ fn scan_cmd_prefix(
 
 #[derive(Debug)]
 enum NestedShellTarget {
-    InlineScript(String),
-    ScriptFile { path: String, source_in_place: bool },
-    Stdin,
+    InlineScript {
+        script: String,
+        arg0: Option<String>,
+        args: Vec<String>,
+        dynamic_args: bool,
+    },
+    ScriptFile {
+        path: String,
+        source_in_place: bool,
+        args: Option<Vec<String>>,
+        dynamic_args: bool,
+    },
+    Stdin {
+        args: Vec<String>,
+        dynamic_args: bool,
+    },
     DynamicFail,
 }
 
-/// Inspect shell/source invocations (`eval`, `.`, `source`, `sh`/`bash`/`dash`/`zsh`/`ksh`
+fn collect_shell_positional_args(slice: &[ResolvedWord]) -> (Vec<String>, bool) {
+    let mut args = Vec::with_capacity(slice.len());
+    let mut dyn_any = false;
+    for rw in slice {
+        if rw.dynamic_prog {
+            dyn_any = true;
+        }
+        args.push(rw.text.clone());
+    }
+    (args, dyn_any)
+}
+
+/// Inspect shell/source invocations (`eval`, `.`, `source`, `sh`/`bash`/`dash`/`zsh`/`ksh`/`ash`
 /// with `-c`, `-o`/`+o`, `-O`/`+O`, positional script files, or stdin).
 fn classify_shell_invocation(
     cmd_words: &[ResolvedWord],
@@ -2308,7 +2564,12 @@ fn classify_shell_invocation(
             .map(|w| w.text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        return Some(NestedShellTarget::InlineScript(joined));
+        return Some(NestedShellTarget::InlineScript {
+            script: joined,
+            arg0: None,
+            args: Vec::new(),
+            dynamic_args: false,
+        });
     }
     if matches!(prog, "." | "source") {
         let mut j = cmd_start + 1;
@@ -2321,14 +2582,24 @@ fn classify_shell_invocation(
         if target.dynamic_prog {
             return Some(NestedShellTarget::DynamicFail);
         }
+        let trailing = &cmd_words[j + 1..];
+        let (opt_args, dyn_args) = if trailing.is_empty() {
+            (None, false)
+        } else {
+            let (a, d) = collect_shell_positional_args(trailing);
+            (Some(a), d)
+        };
         return Some(NestedShellTarget::ScriptFile {
             path: target.text.clone(),
             source_in_place: true,
+            args: opt_args,
+            dynamic_args: dyn_args,
         });
     }
-    if matches!(prog, "sh" | "bash" | "dash" | "zsh" | "ksh") {
+    if matches!(prog, "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash") {
         let mut j = cmd_start + 1;
         let mut stdin_flag = false;
+        let mut c_flag = false;
         while j < cmd_words.len() {
             let rw = &cmd_words[j];
             let w = rw.text.as_str();
@@ -2341,15 +2612,17 @@ fn classify_shell_invocation(
                 continue;
             }
             if w == "-c" {
-                let Some(scr) = cmd_words.get(j + 1) else {
-                    return Some(NestedShellTarget::DynamicFail);
-                };
-                if scr.dynamic_prog {
+                if rw.dynamic_prog {
                     return Some(NestedShellTarget::DynamicFail);
                 }
-                return Some(NestedShellTarget::InlineScript(scr.text.clone()));
+                c_flag = true;
+                j += 1;
+                continue;
             }
             if (w.starts_with('-') || w.starts_with('+')) && !w.starts_with("--") && w.len() > 1 {
+                if rw.dynamic_prog {
+                    return Some(NestedShellTarget::DynamicFail);
+                }
                 let is_minus = w.starts_with('-');
                 let bytes = w.as_bytes();
                 let mut k = 1usize;
@@ -2361,19 +2634,7 @@ fn classify_shell_invocation(
                         break;
                     }
                     if is_minus && bytes[k] == b'c' {
-                        if rw.dynamic_prog {
-                            return Some(NestedShellTarget::DynamicFail);
-                        }
-                        if k + 1 < bytes.len() {
-                            return Some(NestedShellTarget::InlineScript(w[k + 1..].to_string()));
-                        }
-                        let Some(scr) = cmd_words.get(j + 1) else {
-                            return Some(NestedShellTarget::DynamicFail);
-                        };
-                        if scr.dynamic_prog {
-                            return Some(NestedShellTarget::DynamicFail);
-                        }
-                        return Some(NestedShellTarget::InlineScript(scr.text.clone()));
+                        c_flag = true;
                     }
                     if is_minus && bytes[k] == b's' {
                         stdin_flag = true;
@@ -2389,20 +2650,57 @@ fn classify_shell_invocation(
             }
             break;
         }
+        if c_flag {
+            let Some(scr) = cmd_words.get(j) else {
+                return Some(NestedShellTarget::DynamicFail);
+            };
+            if scr.dynamic_prog {
+                return Some(NestedShellTarget::DynamicFail);
+            }
+            let arg0_rw = cmd_words.get(j + 1);
+            let mut dyn_args = arg0_rw.is_some_and(|w| w.dynamic_prog);
+            let arg0 = arg0_rw.map(|w| w.text.clone());
+            let (args, rest_dyn) = if j + 2 <= cmd_words.len() {
+                collect_shell_positional_args(&cmd_words[j + 2..])
+            } else {
+                (Vec::new(), false)
+            };
+            if rest_dyn {
+                dyn_args = true;
+            }
+            return Some(NestedShellTarget::InlineScript {
+                script: scr.text.clone(),
+                arg0,
+                args,
+                dynamic_args: dyn_args,
+            });
+        }
         if !stdin_flag {
             if let Some(script_rw) = cmd_words.get(j) {
                 if script_rw.text != "-" {
                     if script_rw.dynamic_prog {
                         return Some(NestedShellTarget::DynamicFail);
                     }
+                    let (args, dyn_args) = collect_shell_positional_args(&cmd_words[j + 1..]);
                     return Some(NestedShellTarget::ScriptFile {
                         path: script_rw.text.clone(),
                         source_in_place: false,
+                        args: Some(args),
+                        dynamic_args: dyn_args,
                     });
                 }
+                let (args, dyn_args) = collect_shell_positional_args(&cmd_words[j + 1..]);
+                return Some(NestedShellTarget::Stdin {
+                    args,
+                    dynamic_args: dyn_args,
+                });
             }
         }
-        return Some(NestedShellTarget::Stdin);
+        let (args, dyn_args) = collect_shell_positional_args(&cmd_words[j..]);
+        return Some(NestedShellTarget::Stdin {
+            args,
+            dynamic_args: dyn_args,
+        });
     }
     None
 }
@@ -2433,9 +2731,7 @@ fn expand_path(path: &str, cwd: &Path, home: &Path, cwd_known: bool) -> Result<P
         );
     }
     if p.contains(['*', '?', '[']) {
-        return Err(
-            "publish command body path uses wildcard pattern (fail closed)".to_string(),
-        );
+        return Err("publish command body path uses wildcard pattern (fail closed)".to_string());
     }
     let expanded: PathBuf = if let Some(rest) = p.strip_prefix("~/") {
         if !home.is_absolute() {
@@ -2463,13 +2759,9 @@ fn expand_path(path: &str, cwd: &Path, home: &Path, cwd_known: bool) -> Result<P
         }
         home.join(rest)
     } else if p.starts_with('~') {
-        return Err(
-            "publish command body path uses ~user expansion (fail closed)".to_string(),
-        );
+        return Err("publish command body path uses ~user expansion (fail closed)".to_string());
     } else if p.contains('$') {
-        return Err(
-            "publish command body path contains shell variable (fail closed)".to_string(),
-        );
+        return Err("publish command body path contains shell variable (fail closed)".to_string());
     } else {
         PathBuf::from(p)
     };
@@ -2478,7 +2770,10 @@ fn expand_path(path: &str, cwd: &Path, home: &Path, cwd_known: bool) -> Result<P
     } else if cwd_known {
         Ok(cwd.join(expanded))
     } else {
-        Err("publish command body relative path has unknown working directory (fail closed)".to_string())
+        Err(
+            "publish command body relative path has unknown working directory (fail closed)"
+                .to_string(),
+        )
     }
 }
 
@@ -2507,7 +2802,10 @@ fn read_file_with_staged(
             StagedFile::Known(s) => (Some(s.clone()), None),
             StagedFile::Unknown => (
                 None,
-                Some("publish command body file comes from dynamic staged output (fail closed)".to_string()),
+                Some(
+                    "publish command body file comes from dynamic staged output (fail closed)"
+                        .to_string(),
+                ),
             ),
         };
     }
@@ -3065,7 +3363,10 @@ fn extract_static_segment_stdout(
             let mut escapes = false;
             while let Some(rw) = cmd_words.get(j) {
                 let w = rw.text.as_str();
-                if w.starts_with('-') && w.len() > 1 && w[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
+                if w.starts_with('-')
+                    && w.len() > 1
+                    && w[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E'))
+                {
                     for c in w[1..].chars() {
                         match c {
                             'n' => newline = false,
@@ -3112,7 +3413,10 @@ fn extract_static_segment_stdout(
                 j += 1;
             }
             let pos_args = &cmd_words[j..];
-            if pos_args.iter().any(|w| w.text.starts_with('-') && w.text != "-") {
+            if pos_args
+                .iter()
+                .any(|w| w.text.starts_with('-') && w.text != "-")
+            {
                 return None;
             }
             if !pos_args.is_empty() {
@@ -3145,7 +3449,9 @@ fn extract_static_segment_stdout(
             while si < seg.len() {
                 match &seg[si] {
                     ShellTok::Heredoc { body, quoted_delim } => {
-                        if !quoted_delim && has_unquoted_subst_in_heredoc(body) {
+                        if !quoted_delim
+                            && (has_unquoted_subst_in_heredoc(body) || body.contains('$'))
+                        {
                             return None;
                         }
                         saw_redir = true;
@@ -3302,6 +3608,9 @@ struct ShellEvalState {
     shell_cwd_known: bool,
     var_env: std::collections::BTreeMap<String, VarVal>,
     defined_fns: std::collections::BTreeSet<String>,
+    fn_bodies: std::collections::BTreeMap<String, String>,
+    shell_aliases: std::collections::BTreeMap<String, String>,
+    expand_aliases: bool,
     git_aliases: std::collections::BTreeMap<String, String>,
     gh_aliases: std::collections::BTreeMap<String, String>,
     staged_files: std::collections::BTreeMap<PathBuf, StagedFile>,
@@ -3346,6 +3655,330 @@ fn splice_tokens_at_word(
         }
     }
     out
+}
+
+fn parse_shell_alias_tokens(expansion: &str) -> Option<(Vec<ShellTok>, bool)> {
+    let p = parse_shell(expansion);
+    if p.unclosed_quote {
+        return None;
+    }
+    let trailing_space = expansion.ends_with([' ', '\t']);
+    Some((p.toks, trailing_space))
+}
+
+fn splice_shell_tokens_at_word(
+    seg: &[ShellTok],
+    target_seg_idx: usize,
+    replacement_toks: &[ShellTok],
+) -> Vec<ShellTok> {
+    let mut out = Vec::with_capacity(seg.len() + replacement_toks.len());
+    for (idx, tok) in seg.iter().enumerate() {
+        if idx == target_seg_idx {
+            out.extend_from_slice(replacement_toks);
+        } else {
+            out.push(tok.clone());
+        }
+    }
+    out
+}
+
+fn cmd_words_before_suppress_alias(cmd_words: &[ResolvedWord], cmd_start: usize) -> bool {
+    cmd_words[..cmd_start].iter().any(|w| {
+        matches!(
+            w.prog_basename(),
+            Some(
+                "command"
+                    | "builtin"
+                    | "env"
+                    | "exec"
+                    | "nohup"
+                    | "setsid"
+                    | "sudo"
+                    | "timeout"
+                    | "nice"
+                    | "stdbuf"
+                    | "ionice"
+                    | "busybox"
+                    | "watch"
+            )
+        )
+    })
+}
+
+fn cmd_words_before_suppress_function(cmd_words: &[ResolvedWord], cmd_start: usize) -> bool {
+    cmd_words[..cmd_start].iter().any(|w| {
+        matches!(
+            w.prog_basename(),
+            Some(
+                "command"
+                    | "builtin"
+                    | "env"
+                    | "exec"
+                    | "nohup"
+                    | "setsid"
+                    | "sudo"
+                    | "timeout"
+                    | "nice"
+                    | "stdbuf"
+                    | "ionice"
+                    | "busybox"
+                    | "watch"
+            )
+        )
+    })
+}
+
+fn is_valid_shell_alias_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '$', '=', ' ', '\t', '\n', '\'', '"', '`'])
+}
+
+fn mask_shell_function_definitions(
+    cmd: &str,
+) -> (String, std::collections::BTreeMap<String, String>) {
+    let mut out = std::collections::BTreeMap::new();
+    let mut masked = String::with_capacity(cmd.len());
+    let mut last_copy = 0usize;
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut at_cmd_start = true;
+
+    let skip_horiz_ws = |mut p: usize| -> usize {
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        p
+    };
+    let skip_any_ws = |mut p: usize| -> usize {
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t' | b'\r' | b'\n') {
+            p += 1;
+        }
+        p
+    };
+
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if q == b'\'' {
+                if bytes[i] == b'\'' {
+                    quote = None;
+                }
+                i += 1;
+            } else if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+            } else {
+                if bytes[i] == b'"' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        let b = bytes[i];
+        if b == b'#'
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b'{'
+                ))
+        {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            at_cmd_start = true;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            at_cmd_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            at_cmd_start = false;
+            continue;
+        }
+        if matches!(b, b';' | b'\n' | b'&' | b'|' | b'(' | b')' | b'{') {
+            at_cmd_start = true;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            i += 1;
+            continue;
+        }
+
+        if at_cmd_start {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+            {
+                i += 1;
+            }
+            let word = &cmd[start..i];
+            if !word.is_empty() {
+                let mut fn_name_opt: Option<(String, usize)> = None;
+                if word == "function" && i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    let p1 = skip_horiz_ws(i);
+                    let mut p2 = p1;
+                    while p2 < bytes.len()
+                        && (bytes[p2].is_ascii_alphanumeric() || matches!(bytes[p2], b'_' | b'-'))
+                    {
+                        p2 += 1;
+                    }
+                    let nm = &cmd[p1..p2];
+                    if is_valid_shell_ident(nm) {
+                        let mut p3 = skip_horiz_ws(p2);
+                        if p3 + 1 < bytes.len() && bytes[p3] == b'(' {
+                            let p4 = skip_horiz_ws(p3 + 1);
+                            if p4 < bytes.len() && bytes[p4] == b')' {
+                                p3 = p4 + 1;
+                            }
+                        }
+                        let p_brace = skip_any_ws(p3);
+                        if p_brace < bytes.len() && bytes[p_brace] == b'{' {
+                            fn_name_opt = Some((nm.to_string(), p_brace));
+                        }
+                    }
+                } else if is_valid_shell_ident(word) {
+                    let p1 = skip_horiz_ws(i);
+                    if p1 < bytes.len() && bytes[p1] == b'(' {
+                        let p2 = skip_horiz_ws(p1 + 1);
+                        if p2 < bytes.len() && bytes[p2] == b')' {
+                            let p_brace = skip_any_ws(p2 + 1);
+                            if p_brace < bytes.len() && bytes[p_brace] == b'{' {
+                                fn_name_opt = Some((word.to_string(), p_brace));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((fn_name, brace_pos)) = fn_name_opt {
+                    let mut depth_b = 1usize;
+                    let mut k = brace_pos + 1;
+                    let mut bq: Option<u8> = None;
+                    while k < bytes.len() && depth_b > 0 {
+                        if let Some(q) = bq {
+                            if q == b'\'' {
+                                if bytes[k] == b'\'' {
+                                    bq = None;
+                                }
+                                k += 1;
+                            } else if bytes[k] == b'\\' {
+                                k = (k + 2).min(bytes.len());
+                            } else {
+                                if bytes[k] == b'"' {
+                                    bq = None;
+                                }
+                                k += 1;
+                            }
+                            continue;
+                        }
+                        match bytes[k] {
+                            b'\'' | b'"' => {
+                                bq = Some(bytes[k]);
+                                k += 1;
+                            }
+                            b'\\' => {
+                                k = (k + 2).min(bytes.len());
+                            }
+                            b'#' if matches!(
+                                bytes[k - 1],
+                                b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b'{'
+                            ) =>
+                            {
+                                while k < bytes.len() && bytes[k] != b'\n' {
+                                    k += 1;
+                                }
+                            }
+                            b'{' => {
+                                depth_b += 1;
+                                k += 1;
+                            }
+                            b'}' => {
+                                depth_b -= 1;
+                                if depth_b == 0 {
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            _ => {
+                                k += 1;
+                            }
+                        }
+                    }
+                    if depth_b == 0 {
+                        let body = cmd[brace_pos + 1..k].to_string();
+                        out.insert(fn_name.clone(), body);
+                        masked.push_str(&cmd[last_copy..start]);
+                        masked.push_str("__klaw_defun__ ");
+                        masked.push_str(&fn_name);
+                        let nl_cnt = cmd[start..=k].bytes().filter(|&ch| ch == b'\n').count();
+                        for _ in 0..nl_cnt {
+                            masked.push('\n');
+                        }
+                        last_copy = k + 1;
+                        i = k + 1;
+                        at_cmd_start = true;
+                        continue;
+                    }
+                }
+            }
+            at_cmd_start = false;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    masked.push_str(&cmd[last_copy..]);
+    (masked, out)
+}
+
+fn bind_positional_env(
+    var_env: &mut std::collections::BTreeMap<String, VarVal>,
+    arg0: Option<&str>,
+    args: &[String],
+    dynamic_args: bool,
+    clear_high_slots: bool,
+) {
+    if let Some(a0) = arg0 {
+        if dynamic_args {
+            var_env.insert("0".to_string(), VarVal::Dynamic);
+        } else {
+            var_env.insert("0".to_string(), VarVal::Literal(a0.to_string()));
+        }
+    }
+    if clear_high_slots {
+        let pos_keys: Vec<String> = var_env
+            .keys()
+            .filter(|k| {
+                matches!(k.as_str(), "@" | "*" | "#")
+                    || (!k.is_empty() && k != &"0" && k.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .cloned()
+            .collect();
+        for k in pos_keys {
+            var_env.remove(&k);
+        }
+    }
+    if dynamic_args {
+        var_env.insert("@".to_string(), VarVal::Dynamic);
+        var_env.insert("*".to_string(), VarVal::Dynamic);
+        var_env.insert("#".to_string(), VarVal::Dynamic);
+        for idx in 1..=args.len().max(9) {
+            var_env.insert(idx.to_string(), VarVal::Dynamic);
+        }
+        return;
+    }
+    let joined = args.join(" ");
+    var_env.insert("@".to_string(), VarVal::Literal(joined.clone()));
+    var_env.insert("*".to_string(), VarVal::Literal(joined));
+    var_env.insert("#".to_string(), VarVal::Literal(args.len().to_string()));
+    for (idx0, val) in args.iter().enumerate() {
+        var_env.insert((idx0 + 1).to_string(), VarVal::Literal(val.clone()));
+    }
 }
 
 fn parse_alias_expansion_words(expansion: &str) -> Option<Vec<String>> {
@@ -3438,11 +4071,15 @@ fn bash_texts(cmd: &str, base_cwd: &Path, home: &Path) -> Option<(Vec<String>, V
     Some((texts, state.hits))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_nested_child_script(
     script: &str,
     child_cwd: &Path,
     child_cwd_known: bool,
     source_in_place: bool,
+    arg0: Option<&str>,
+    pos_args: Option<&[String]>,
+    dynamic_pos_args: bool,
     home: &Path,
     parent: &mut ShellEvalState,
     depth: usize,
@@ -3450,13 +4087,66 @@ fn run_nested_child_script(
     if source_in_place {
         parent.shell_cwd = child_cwd.to_path_buf();
         parent.shell_cwd_known = child_cwd_known;
+        let saved_pos: Vec<(String, Option<VarVal>)> = if pos_args.is_some() || dynamic_pos_args {
+            let mut keys: Vec<String> = vec!["@".to_string(), "*".to_string(), "#".to_string()];
+            for idx in 1..=pos_args.map_or(9, |a| a.len().max(9)) {
+                keys.push(idx.to_string());
+            }
+            for k in parent.var_env.keys() {
+                if !k.is_empty()
+                    && k != "0"
+                    && k.bytes().all(|b| b.is_ascii_digit())
+                    && !keys.contains(k)
+                {
+                    keys.push(k.clone());
+                }
+            }
+            let snap = keys
+                .into_iter()
+                .map(|k| {
+                    let v = parent.var_env.get(&k).cloned();
+                    (k, v)
+                })
+                .collect();
+            bind_positional_env(
+                &mut parent.var_env,
+                None,
+                pos_args.unwrap_or(&[]),
+                dynamic_pos_args,
+                true,
+            );
+            snap
+        } else {
+            Vec::new()
+        };
         eval_shell_into(script, home, parent, depth + 1);
+        for (k, prev) in saved_pos {
+            match prev {
+                Some(v) => {
+                    parent.var_env.insert(k, v);
+                }
+                None => {
+                    parent.var_env.remove(&k);
+                }
+            }
+        }
     } else {
+        let mut child_env = parent.var_env.clone();
+        bind_positional_env(
+            &mut child_env,
+            arg0.or(Some("sh")),
+            pos_args.unwrap_or(&[]),
+            dynamic_pos_args,
+            true,
+        );
         let mut child = ShellEvalState {
             shell_cwd: child_cwd.to_path_buf(),
             shell_cwd_known: child_cwd_known,
-            var_env: parent.var_env.clone(),
+            var_env: child_env,
             defined_fns: parent.defined_fns.clone(),
+            fn_bodies: parent.fn_bodies.clone(),
+            shell_aliases: std::collections::BTreeMap::new(),
+            expand_aliases: false,
             git_aliases: parent.git_aliases.clone(),
             gh_aliases: parent.gh_aliases.clone(),
             staged_files: parent.staged_files.clone(),
@@ -3484,20 +4174,27 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
         );
         return;
     }
-    let parsed = parse_shell(cmd);
-    let mut segments: Vec<(Vec<ShellTok>, Option<String>)> = Vec::new();
+    let (masked_cmd, extracted_fns) = mask_shell_function_definitions(cmd);
+    let parsed = parse_shell(&masked_cmd);
+    let mut segments: Vec<(Vec<ShellTok>, Option<String>, bool)> = Vec::new();
     let mut cur_seg: Vec<ShellTok> = Vec::new();
+    let mut seg_at_line_start = true;
     for tok in parsed.toks {
         if let ShellTok::Op(ref op) = tok {
             if is_separator_op(op) {
-                segments.push((std::mem::take(&mut cur_seg), Some(op.clone())));
+                segments.push((
+                    std::mem::take(&mut cur_seg),
+                    Some(op.clone()),
+                    seg_at_line_start,
+                ));
+                seg_at_line_start = op == "\n";
                 continue;
             }
         }
         cur_seg.push(tok);
     }
     if !cur_seg.is_empty() {
-        segments.push((cur_seg, None));
+        segments.push((cur_seg, None, seg_at_line_start));
     }
 
     type SubshellSnapshot = (
@@ -3506,12 +4203,26 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
         bool,
         std::collections::BTreeMap<String, String>,
         std::collections::BTreeMap<String, String>,
+        std::collections::BTreeMap<String, String>,
+        bool,
     );
     let mut subshell_stack: Vec<SubshellSnapshot> = Vec::new();
     let mut in_array_assign = false;
     let mut prev_pipe_stdout: Option<Option<String>> = None;
+    let mut line_active_shell_aliases = if state.expand_aliases {
+        state.shell_aliases.clone()
+    } else {
+        std::collections::BTreeMap::new()
+    };
 
-    for (orig_seg, trailing_op) in &segments {
+    for (orig_seg, trailing_op, at_line_start) in &segments {
+        if *at_line_start {
+            line_active_shell_aliases = if state.expand_aliases {
+                state.shell_aliases.clone()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+        }
         let incoming_pipe = prev_pipe_stdout.take();
 
         if orig_seg.is_empty() {
@@ -3523,17 +4234,21 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                         state.shell_cwd_known,
                         state.git_aliases.clone(),
                         state.gh_aliases.clone(),
+                        state.shell_aliases.clone(),
+                        state.expand_aliases,
                     ));
                 }
                 Some(")") => {
                     if in_array_assign {
                         in_array_assign = false;
-                    } else if let Some((ve, sc, sk, ga, gha)) = subshell_stack.pop() {
+                    } else if let Some((ve, sc, sk, ga, gha, sa, ea)) = subshell_stack.pop() {
                         state.var_env = ve;
                         state.shell_cwd = sc;
                         state.shell_cwd_known = sk;
                         state.git_aliases = ga;
                         state.gh_aliases = gha;
+                        state.shell_aliases = sa;
+                        state.expand_aliases = ea;
                     }
                 }
                 Some("|" | "|&") => {
@@ -3560,13 +4275,16 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
         if trailing_op.as_deref() == Some("(") {
             let raw_w = segment_raw_command_words(orig_seg);
             if raw_w.len() == 1 && is_valid_shell_ident(&raw_w[0].1.text) {
-                state.defined_fns.insert(raw_w[0].1.text.clone());
+                let fname = raw_w[0].1.text.clone();
+                state.defined_fns.insert(fname.clone());
+                if let Some(body) = extracted_fns.get(&fname) {
+                    state.fn_bodies.insert(fname, body.clone());
+                }
                 continue;
             }
-            if raw_w
-                .last()
-                .is_some_and(|(_, sw)| sw.text.ends_with('=') && split_shell_assignment(&sw.text).is_some())
-            {
+            if raw_w.last().is_some_and(|(_, sw)| {
+                sw.text.ends_with('=') && split_shell_assignment(&sw.text).is_some()
+            }) {
                 for (_, sw) in &raw_w {
                     if let Some((id, _)) = split_shell_assignment(&sw.text) {
                         state.var_env.insert(id.to_string(), VarVal::Dynamic);
@@ -3579,6 +4297,9 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
 
         let mut active_seg: Vec<ShellTok> = orig_seg.clone();
         let mut alias_iter = 0usize;
+        let mut shell_alias_min_cmd_pos = 0usize;
+        let mut shell_alias_chained = false;
+        let mut expanded_shell_aliases = std::collections::BTreeSet::new();
         let mut handled_by_nested = false;
 
         let (
@@ -3601,6 +4322,9 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
             let mut prefix = scan_cmd_prefix(&resolved_words, &state.defined_fns);
             if let Some(ref fn_name) = prefix.defined_fn_name {
                 state.defined_fns.insert(fn_name.clone());
+                if let Some(body) = extracted_fns.get(fn_name) {
+                    state.fn_bodies.insert(fn_name.clone(), body.clone());
+                }
             }
 
             // Compute wrapper working directory so nested shells / aliases see `env -C` / `sudo -D`
@@ -3637,13 +4361,46 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                 );
             }
 
-            if let Some(ref env_script) = prefix.env_split_script {
-                let mut env_child_state = state.clone();
-                env_child_state.var_env = seg_env.clone();
+            if !prefix.find_exec_scripts.is_empty() {
                 for (_, k, v) in &prefix.assign_indices {
-                    env_child_state
-                        .var_env
-                        .insert(k.clone(), VarVal::Literal(v.clone()));
+                    state.record_assignment_text(k, v);
+                }
+                for sub_scr in &prefix.find_exec_scripts {
+                    run_nested_child_script(
+                        sub_scr,
+                        &pre_cwd,
+                        pre_cwd_known,
+                        false,
+                        None,
+                        None,
+                        false,
+                        home,
+                        state,
+                        depth,
+                    );
+                }
+                handled_by_nested = true;
+                break (
+                    resolved_words,
+                    seg_env,
+                    leading_assigns,
+                    prefix,
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                    String::new(),
+                    String::new(),
+                    0,
+                    false,
+                );
+            }
+
+            if let Some(ref env_script) = prefix.env_split_script {
+                let mut saved_assigns = Vec::new();
+                for (_, k, v) in &prefix.assign_indices {
+                    let prev = state.var_env.insert(k.clone(), VarVal::Literal(v.clone()));
+                    saved_assigns.push((k.clone(), prev));
                     state.record_assignment_text(k, v);
                 }
                 run_nested_child_script(
@@ -3651,10 +4408,23 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                     &pre_cwd,
                     pre_cwd_known,
                     false,
+                    None,
+                    None,
+                    false,
                     home,
                     state,
                     depth,
                 );
+                for (k, prev) in saved_assigns {
+                    match prev {
+                        Some(v) => {
+                            state.var_env.insert(k, v);
+                        }
+                        None => {
+                            state.var_env.remove(&k);
+                        }
+                    }
+                }
                 handled_by_nested = true;
                 break (
                     resolved_words,
@@ -3709,9 +4479,175 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                 );
             };
 
-            // Nested shell / `.` / `source` / `eval` handling (BLK-2)
-            if let Some(shell_target) = classify_shell_invocation(&resolved_words, cmd_start) {
+            // BLK-3: Bash `alias` expansion when `shopt -s expand_aliases` was active before this line
+            if !line_active_shell_aliases.is_empty() && cmd_start >= shell_alias_min_cmd_pos {
+                let raw_cmd_sw = raw_words
+                    .iter()
+                    .find(|&&(si, _)| si == prog_rw.seg_idx)
+                    .map(|&(_, sw)| sw);
+                let is_unquoted_alias_word = raw_cmd_sw.is_some_and(|sw| {
+                    !sw.quoted_or_escaped
+                        && !sw.has_var
+                        && !sw.has_cmd_subst
+                        && !sw.has_glob
+                        && !sw.text.contains('/')
+                });
+                let suppressed_by_command_or_builtin = !shell_alias_chained
+                    && cmd_words_before_suppress_alias(&resolved_words, cmd_start);
+                if is_unquoted_alias_word
+                    && !suppressed_by_command_or_builtin
+                    && !expanded_shell_aliases.contains(&prog)
+                {
+                    if let Some(exp) = line_active_shell_aliases.get(&prog).cloned() {
+                        if alias_iter < 8 {
+                            if let Some((rep_toks, trailing_ws)) = parse_shell_alias_tokens(&exp) {
+                                if !rep_toks
+                                    .iter()
+                                    .any(|t| matches!(t, ShellTok::Op(op) if is_separator_op(op)))
+                                {
+                                    expanded_shell_aliases.insert(prog.clone());
+                                    let rep_word_cnt = rep_toks
+                                        .iter()
+                                        .filter(|t| matches!(t, ShellTok::Word(_)))
+                                        .count();
+                                    active_seg = splice_shell_tokens_at_word(
+                                        &active_seg,
+                                        prog_rw.seg_idx,
+                                        &rep_toks,
+                                    );
+                                    if trailing_ws && rep_word_cnt > 0 {
+                                        shell_alias_min_cmd_pos = cmd_start + rep_word_cnt;
+                                        shell_alias_chained = true;
+                                        expanded_shell_aliases.clear();
+                                    } else {
+                                        shell_alias_min_cmd_pos = cmd_start;
+                                        shell_alias_chained = false;
+                                    }
+                                    alias_iter += 1;
+                                    continue;
+                                }
+                                // Compound/multi-segment alias body: splice and re-evaluate in-place
+                                let mut full_cmd = exp.clone();
+                                for extra in &resolved_words[cmd_start + 1..] {
+                                    full_cmd.push(' ');
+                                    full_cmd.push_str(&single_quote_escape(&extra.text));
+                                }
+                                run_nested_child_script(
+                                    &full_cmd,
+                                    &pre_cwd,
+                                    pre_cwd_known,
+                                    true,
+                                    None,
+                                    None,
+                                    false,
+                                    home,
+                                    state,
+                                    depth,
+                                );
+                                handled_by_nested = true;
+                                break (
+                                    resolved_words,
+                                    seg_env,
+                                    leading_assigns,
+                                    prefix,
+                                    false,
+                                    false,
+                                    String::new(),
+                                    0,
+                                    String::new(),
+                                    String::new(),
+                                    0,
+                                    false,
+                                );
+                            }
+                        }
+                        state.push_hit(
+                            "shell alias expansion is recursive or unparseable (fail closed)",
+                        );
+                        break (
+                            resolved_words,
+                            seg_env,
+                            leading_assigns,
+                            prefix,
+                            false,
+                            false,
+                            String::new(),
+                            0,
+                            String::new(),
+                            String::new(),
+                            0,
+                            true,
+                        );
+                    }
+                }
+            }
+
+            // BLK-1: Defined shell function invocation with positional argument binding (`$1`, `$@`, `$*`, `$#`)
+            if state.defined_fns.contains(&prog)
+                && !prog_rw.text.contains('/')
+                && !cmd_words_before_suppress_function(&resolved_words, cmd_start)
+            {
                 for (_, k, v) in &prefix.assign_indices {
+                    state.record_assignment_text(k, v);
+                }
+                let (fn_args, fn_dyn) =
+                    collect_shell_positional_args(&resolved_words[cmd_start + 1..]);
+                if let Some(fn_body) = state.fn_bodies.get(&prog).cloned() {
+                    let mut saved_assigns = Vec::new();
+                    for (_, k, v) in &prefix.assign_indices {
+                        let prev = state.var_env.insert(k.clone(), VarVal::Literal(v.clone()));
+                        saved_assigns.push((k.clone(), prev));
+                    }
+                    run_nested_child_script(
+                        &fn_body,
+                        &pre_cwd,
+                        pre_cwd_known,
+                        true,
+                        None,
+                        Some(&fn_args),
+                        fn_dyn,
+                        home,
+                        state,
+                        depth,
+                    );
+                    for (k, prev) in saved_assigns {
+                        match prev {
+                            Some(v) => {
+                                state.var_env.insert(k, v);
+                            }
+                            None => {
+                                state.var_env.remove(&k);
+                            }
+                        }
+                    }
+                } else {
+                    state.push_hit(
+                        "shell function body could not be statically extracted for positional argument binding (fail closed)",
+                    );
+                }
+                handled_by_nested = true;
+                break (
+                    resolved_words,
+                    seg_env,
+                    leading_assigns,
+                    prefix,
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                    String::new(),
+                    String::new(),
+                    0,
+                    false,
+                );
+            }
+
+            // Nested shell / `.` / `source` / `eval` handling (BLK-1 & BLK-2)
+            if let Some(shell_target) = classify_shell_invocation(&resolved_words, cmd_start) {
+                let mut saved_assigns = Vec::new();
+                for (_, k, v) in &prefix.assign_indices {
+                    let prev = state.var_env.insert(k.clone(), VarVal::Literal(v.clone()));
+                    saved_assigns.push((k.clone(), prev));
                     state.record_assignment_text(k, v);
                 }
                 match shell_target {
@@ -3720,12 +4656,20 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                             "nested shell script uses dynamic substitution or missing argument (fail closed)",
                         );
                     }
-                    NestedShellTarget::InlineScript(inner) => {
+                    NestedShellTarget::InlineScript {
+                        script: inner,
+                        arg0,
+                        args,
+                        dynamic_args,
+                    } => {
                         run_nested_child_script(
                             &inner,
                             &pre_cwd,
                             pre_cwd_known,
                             false,
+                            arg0.as_deref(),
+                            Some(&args),
+                            dynamic_args,
                             home,
                             state,
                             depth,
@@ -3734,6 +4678,8 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                     NestedShellTarget::ScriptFile {
                         path,
                         source_in_place,
+                        args,
+                        dynamic_args,
                     } => {
                         let (content, err_hit) = read_file_with_staged(
                             &path,
@@ -3746,18 +4692,22 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                             state.push_hit(err);
                         }
                         if let Some(script_text) = content {
+                            let arg0_opt = (!source_in_place).then_some(path.as_str());
                             run_nested_child_script(
                                 &script_text,
                                 &pre_cwd,
                                 pre_cwd_known,
                                 source_in_place,
+                                arg0_opt,
+                                args.as_deref(),
+                                dynamic_args,
                                 home,
                                 state,
                                 depth,
                             );
                         }
                     }
-                    NestedShellTarget::Stdin => {
+                    NestedShellTarget::Stdin { args, dynamic_args } => {
                         let mut found_stdin_script = false;
                         let mut si = 0usize;
                         while si < active_seg.len() {
@@ -3774,6 +4724,9 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                                         &pre_cwd,
                                         pre_cwd_known,
                                         false,
+                                        None,
+                                        Some(&args),
+                                        dynamic_args,
                                         home,
                                         state,
                                         depth,
@@ -3793,6 +4746,9 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                                                     &pre_cwd,
                                                     pre_cwd_known,
                                                     false,
+                                                    None,
+                                                    Some(&args),
+                                                    dynamic_args,
                                                     home,
                                                     state,
                                                     depth,
@@ -3807,6 +4763,9 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                                                 &pre_cwd,
                                                 pre_cwd_known,
                                                 false,
+                                                None,
+                                                Some(&args),
+                                                dynamic_args,
                                                 home,
                                                 state,
                                                 depth,
@@ -3839,6 +4798,9 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                                                 &pre_cwd,
                                                 pre_cwd_known,
                                                 false,
+                                                None,
+                                                Some(&args),
+                                                dynamic_args,
                                                 home,
                                                 state,
                                                 depth,
@@ -3864,6 +4826,9 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                                         &pre_cwd,
                                         pre_cwd_known,
                                         false,
+                                        None,
+                                        Some(&args),
+                                        dynamic_args,
                                         home,
                                         state,
                                         depth,
@@ -3873,6 +4838,16 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                                     ),
                                 }
                             }
+                        }
+                    }
+                }
+                for (k, prev) in saved_assigns {
+                    match prev {
+                        Some(v) => {
+                            state.var_env.insert(k, v);
+                        }
+                        None => {
+                            state.var_env.remove(&k);
                         }
                     }
                 }
@@ -3930,7 +4905,9 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                                 if kt.len() > 6 && kt[..6].eq_ignore_ascii_case("alias.") {
                                     inline_git_aliases
                                         .insert(kt[6..].to_ascii_lowercase(), v.to_string());
-                                    prefix.wrapper_strip_indices.push(resolved_words[gw].seg_idx);
+                                    prefix
+                                        .wrapper_strip_indices
+                                        .push(resolved_words[gw].seg_idx);
                                     prefix.wrapper_strip_indices.push(kv_w.seg_idx);
                                 }
                             }
@@ -3963,7 +4940,9 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                             if kt.len() > 6 && kt[..6].eq_ignore_ascii_case("alias.") {
                                 inline_git_aliases
                                     .insert(kt[6..].to_ascii_lowercase(), v.to_string());
-                                prefix.wrapper_strip_indices.push(resolved_words[gw].seg_idx);
+                                prefix
+                                    .wrapper_strip_indices
+                                    .push(resolved_words[gw].seg_idx);
                             }
                         }
                     }
@@ -4033,16 +5012,25 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
 
                 if let Some(exp) = alias_target {
                     if let Some(shell_body) = exp.strip_prefix('!') {
+                        let (extra_args, extra_dyn) =
+                            collect_shell_positional_args(&resolved_words[g_pos + 1..]);
                         let mut sh_cmd = shell_body.to_string();
                         for extra in &resolved_words[g_pos + 1..] {
                             sh_cmd.push(' ');
-                            sh_cmd.push_str(&single_quote_escape(&extra.text));
+                            if extra.dynamic_prog {
+                                sh_cmd.push_str("\"$__KLAW_DYN_ARG__\"");
+                            } else {
+                                sh_cmd.push_str(&single_quote_escape(&extra.text));
+                            }
                         }
                         run_nested_child_script(
                             &sh_cmd,
                             &tmp_cwd,
                             tmp_known,
                             false,
+                            Some(shell_body),
+                            Some(&extra_args),
+                            extra_dyn,
                             home,
                             state,
                             depth,
@@ -4107,10 +5095,8 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                         )
                     });
                     if !is_read_or_unset {
-                        let non_flags: Vec<&ResolvedWord> = rest
-                            .iter()
-                            .filter(|w| !w.text.starts_with('-'))
-                            .collect();
+                        let non_flags: Vec<&ResolvedWord> =
+                            rest.iter().filter(|w| !w.text.starts_with('-')).collect();
                         if non_flags.len() >= 2 {
                             let key = non_flags[non_flags.len() - 2].text.trim();
                             let val = &non_flags[non_flags.len() - 1].text;
@@ -4209,16 +5195,25 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                         .cloned();
                     if let Some(exp) = alias_target {
                         if let Some(shell_body) = exp.strip_prefix('!') {
+                            let (extra_args, extra_dyn) =
+                                collect_shell_positional_args(&resolved_words[j + 1..]);
                             let mut sh_cmd = shell_body.to_string();
                             for extra in &resolved_words[j + 1..] {
                                 sh_cmd.push(' ');
-                                sh_cmd.push_str(&single_quote_escape(&extra.text));
+                                if extra.dynamic_prog {
+                                    sh_cmd.push_str("\"$__KLAW_DYN_ARG__\"");
+                                } else {
+                                    sh_cmd.push_str(&single_quote_escape(&extra.text));
+                                }
                             }
                             run_nested_child_script(
                                 &sh_cmd,
                                 &pre_cwd,
                                 pre_cwd_known,
                                 false,
+                                Some(shell_body),
+                                Some(&extra_args),
+                                extra_dyn,
                                 home,
                                 state,
                                 depth,
@@ -4241,11 +5236,8 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                         }
                         if alias_iter < 4 {
                             if let Some(rep_words) = parse_alias_expansion_words(&exp) {
-                                active_seg = splice_tokens_at_word(
-                                    &active_seg,
-                                    sub_rw.seg_idx,
-                                    &rep_words,
-                                );
+                                active_seg =
+                                    splice_tokens_at_word(&active_seg, sub_rw.seg_idx, &rep_words);
                                 alias_iter += 1;
                                 continue;
                             }
@@ -4480,14 +5472,18 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                     state.shell_cwd_known,
                     state.git_aliases.clone(),
                     state.gh_aliases.clone(),
+                    state.shell_aliases.clone(),
+                    state.expand_aliases,
                 ));
             } else if trailing_op.as_deref() == Some(")") {
-                if let Some((ve, sc, sk, ga, gha)) = subshell_stack.pop() {
+                if let Some((ve, sc, sk, ga, gha, sa, ea)) = subshell_stack.pop() {
                     state.var_env = ve;
                     state.shell_cwd = sc;
                     state.shell_cwd_known = sk;
                     state.git_aliases = ga;
                     state.gh_aliases = gha;
+                    state.shell_aliases = sa;
+                    state.expand_aliases = ea;
                 }
             }
             continue;
@@ -4556,24 +5552,21 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                     state.shell_cwd_known = false;
                 }
                 Some(target) => {
-                    match expand_path(
-                        &target.text,
-                        &state.shell_cwd,
-                        home,
-                        state.shell_cwd_known,
-                    ) {
+                    match expand_path(&target.text, &state.shell_cwd, home, state.shell_cwd_known) {
                         Ok(p) => state.shell_cwd = p,
                         Err(_) => state.shell_cwd_known = false,
                     }
                 }
             }
             if trailing_op.as_deref() == Some(")") {
-                if let Some((ve, sc, sk, ga, gha)) = subshell_stack.pop() {
+                if let Some((ve, sc, sk, ga, gha, sa, ea)) = subshell_stack.pop() {
                     state.var_env = ve;
                     state.shell_cwd = sc;
                     state.shell_cwd_known = sk;
                     state.git_aliases = ga;
                     state.gh_aliases = gha;
+                    state.shell_aliases = sa;
+                    state.expand_aliases = ea;
                 }
             }
             continue;
@@ -4593,10 +5586,177 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                 }
             }
 
-            if matches!(prog, "export" | "declare" | "typeset" | "local" | "readonly") {
+            if prog == "__klaw_defun__" {
+                if let Some(fn_rw) = cmd_words.get(cmd_start + 1) {
+                    state.defined_fns.insert(fn_rw.text.clone());
+                    if let Some(body) = extracted_fns.get(&fn_rw.text) {
+                        state.fn_bodies.insert(fn_rw.text.clone(), body.clone());
+                    }
+                }
+            } else if prog == "shopt" {
+                let mut mode: Option<bool> = None;
+                let mut past_dd = false;
+                for rw in &cmd_words[cmd_start + 1..] {
+                    let t = rw.text.as_str();
+                    if !past_dd && t == "--" {
+                        past_dd = true;
+                        continue;
+                    }
+                    if !past_dd && t.starts_with('-') && t.len() > 1 {
+                        for b in t.as_bytes()[1..].iter() {
+                            match *b {
+                                b's' => mode = Some(true),
+                                b'u' => mode = Some(false),
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if t == "expand_aliases" {
+                        if let Some(m) = mode {
+                            state.expand_aliases = m;
+                        }
+                    }
+                }
+            } else if prog == "alias" {
+                let mut past_dd = false;
+                for rw in &cmd_words[cmd_start + 1..] {
+                    let t = rw.text.as_str();
+                    if !past_dd && t == "--" {
+                        past_dd = true;
+                        continue;
+                    }
+                    if !past_dd && t.starts_with('-') {
+                        continue;
+                    }
+                    if let Some((name, val)) = t.split_once('=') {
+                        if is_valid_shell_alias_name(name) {
+                            if rw.dynamic_prog {
+                                state
+                                    .shell_aliases
+                                    .insert(name.to_string(), "'".to_string());
+                            } else {
+                                state
+                                    .shell_aliases
+                                    .insert(name.to_string(), val.to_string());
+                            }
+                            state.var_texts.push(val.to_string());
+                            state.assigned_vals.push(val.to_string());
+                        }
+                    }
+                }
+            } else if prog == "unalias" {
+                let mut clear_all = false;
+                let mut names = Vec::new();
+                let mut past_dd = false;
+                for rw in &cmd_words[cmd_start + 1..] {
+                    let t = rw.text.as_str();
+                    if !past_dd && t == "--" {
+                        past_dd = true;
+                        continue;
+                    }
+                    if !past_dd && t.starts_with('-') && t.len() > 1 {
+                        if t.as_bytes()[1..].contains(&b'a') {
+                            clear_all = true;
+                        }
+                        continue;
+                    }
+                    names.push(t);
+                }
+                if clear_all {
+                    state.shell_aliases.clear();
+                } else {
+                    for n in names {
+                        state.shell_aliases.remove(n);
+                    }
+                }
+            } else if prog == "set" {
+                let after = &cmd_words[cmd_start + 1..];
+                let mut si = 0usize;
+                let mut saw_dd = false;
+                let mut dynamic_opt = false;
+                while si < after.len() {
+                    let t = after[si].text.as_str();
+                    if t == "--" {
+                        saw_dd = true;
+                        si += 1;
+                        break;
+                    }
+                    if t == "-" {
+                        si += 1;
+                        break;
+                    }
+                    if (t.starts_with('-') || t.starts_with('+')) && t.len() > 1 {
+                        if after[si].dynamic_prog {
+                            dynamic_opt = true;
+                        }
+                        if matches!(t, "-o" | "+o") {
+                            si += 2;
+                        } else {
+                            si += 1;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if dynamic_opt {
+                    bind_positional_env(&mut state.var_env, None, &[], true, true);
+                } else if saw_dd || si < after.len() {
+                    let (new_pos, new_dyn) = collect_shell_positional_args(&after[si..]);
+                    bind_positional_env(&mut state.var_env, None, &new_pos, new_dyn, true);
+                    for a in &new_pos {
+                        state.var_texts.push(a.clone());
+                        state.assigned_vals.push(a.clone());
+                    }
+                }
+            } else if prog == "shift" {
+                let shift_n = match cmd_words.get(cmd_start + 1) {
+                    None => Ok(1usize),
+                    Some(rw) if !rw.dynamic_prog => rw.text.parse::<usize>().map_err(|_| ()),
+                    Some(_) => Err(()),
+                };
+                match shift_n {
+                    Ok(n) => {
+                        let cur_cnt = match state.var_env.get("#") {
+                            Some(VarVal::Literal(s)) => s.parse::<usize>().ok(),
+                            None => Some(0),
+                            _ => None,
+                        };
+                        if let Some(cnt) = cur_cnt {
+                            if n <= cnt {
+                                let mut rem = Vec::new();
+                                let mut any_dyn = false;
+                                for idx in (n + 1)..=cnt {
+                                    match state.var_env.get(&idx.to_string()) {
+                                        Some(VarVal::Literal(v)) => rem.push(v.clone()),
+                                        _ => {
+                                            any_dyn = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                bind_positional_env(&mut state.var_env, None, &rem, any_dyn, true);
+                            }
+                        } else {
+                            bind_positional_env(&mut state.var_env, None, &[], true, true);
+                        }
+                    }
+                    Err(()) => {
+                        bind_positional_env(&mut state.var_env, None, &[], true, true);
+                    }
+                }
+            }
+
+            if matches!(
+                prog,
+                "export" | "declare" | "typeset" | "local" | "readonly"
+            ) {
                 for &(_, sw) in &raw_words_for_assign {
                     if let Some((ident, is_append, rhs)) = split_shell_assignment_ext(&sw.text) {
-                        let is_arr = sw.text.split_once('=').is_some_and(|(l, _)| l.contains('['));
+                        let is_arr = sw
+                            .text
+                            .split_once('=')
+                            .is_some_and(|(l, _)| l.contains('['));
                         let vval = evaluate_rhs_var_val(rhs, sw, &state.var_env);
                         let rec = match &vval {
                             VarVal::Literal(s) => s.clone(),
@@ -4607,22 +5767,47 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                     }
                 }
             } else if matches!(prog, "for" | "select") {
-                if let Some(vname) = cmd_words.get(cmd_start + 1) {
-                    if is_valid_shell_ident(&vname.text) {
-                        state.var_env.insert(vname.text.clone(), VarVal::Dynamic);
-                    }
-                }
+                let mut static_items: Option<Vec<String>> = None;
                 if let Some(in_rel) = cmd_words[cmd_start + 1..]
                     .iter()
                     .position(|w| w.text == "in")
                 {
-                    for item in &cmd_words[cmd_start + 1 + in_rel + 1..] {
+                    let items_slice = &cmd_words[cmd_start + 1 + in_rel + 1..];
+                    let mut all_static = true;
+                    let mut joined_items = Vec::new();
+                    for item in items_slice {
+                        if item.dynamic_prog || item.has_glob {
+                            all_static = false;
+                        } else {
+                            joined_items.push(item.text.clone());
+                        }
                         state.var_texts.push(item.text.clone());
                         state.assigned_vals.push(item.text.clone());
                     }
+                    if all_static {
+                        static_items = Some(joined_items);
+                    }
                 }
-            } else if prog == "printf"
-                && cmd_words[cmd_start + 1..].iter().any(|w| w.text == "-v")
+                if let Some(vname) = cmd_words.get(cmd_start + 1) {
+                    if is_valid_shell_ident(&vname.text) {
+                        match static_items {
+                            Some(items) if !items.is_empty() => {
+                                state
+                                    .var_env
+                                    .insert(vname.text.clone(), VarVal::Literal(items.join("\n")));
+                            }
+                            Some(_) => {
+                                state
+                                    .var_env
+                                    .insert(vname.text.clone(), VarVal::Literal(String::new()));
+                            }
+                            None => {
+                                state.var_env.insert(vname.text.clone(), VarVal::Dynamic);
+                            }
+                        }
+                    }
+                }
+            } else if prog == "printf" && cmd_words[cmd_start + 1..].iter().any(|w| w.text == "-v")
             {
                 let after = &cmd_words[cmd_start + 1..];
                 if let Some(vpos) = after.iter().position(|w| w.text == "-v") {
@@ -4637,12 +5822,12 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                                 .map(|w| w.text.as_str())
                                 .collect();
                             if !after[fmt_idx..].iter().any(|w| w.dynamic_prog) {
-                                if let Some(formatted) =
-                                    format_shell_printf(&fmt_rw.text, &f_args)
+                                if let Some(formatted) = format_shell_printf(&fmt_rw.text, &f_args)
                                 {
-                                    state
-                                        .var_env
-                                        .insert(var_rw.text.clone(), VarVal::Literal(formatted.clone()));
+                                    state.var_env.insert(
+                                        var_rw.text.clone(),
+                                        VarVal::Literal(formatted.clone()),
+                                    );
                                     state.record_assignment_text(&var_rw.text, &formatted);
                                 } else {
                                     state.var_env.insert(var_rw.text.clone(), VarVal::Dynamic);
@@ -4675,7 +5860,9 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                             state.assigned_vals.push(body.clone());
                             if let Some(ref vn) = read_target_var {
                                 let first_line = body.lines().next().unwrap_or("").to_string();
-                                state.var_env.insert(vn.clone(), VarVal::Literal(first_line));
+                                state
+                                    .var_env
+                                    .insert(vn.clone(), VarVal::Literal(first_line));
                             }
                         }
                         ShellTok::Op(op) if op == "<<<" => {
@@ -4721,14 +5908,18 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                     state.shell_cwd_known,
                     state.git_aliases.clone(),
                     state.gh_aliases.clone(),
+                    state.shell_aliases.clone(),
+                    state.expand_aliases,
                 ));
             } else if trailing_op.as_deref() == Some(")") {
-                if let Some((ve, sc, sk, ga, gha)) = subshell_stack.pop() {
+                if let Some((ve, sc, sk, ga, gha, sa, ea)) = subshell_stack.pop() {
                     state.var_env = ve;
                     state.shell_cwd = sc;
                     state.shell_cwd_known = sk;
                     state.git_aliases = ga;
                     state.gh_aliases = gha;
+                    state.shell_aliases = sa;
+                    state.expand_aliases = ea;
                 }
             }
             continue;
@@ -4788,10 +5979,7 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
             );
         }
 
-        let cmd_start_seg_idx = cmd_words
-            .get(cmd_start)
-            .map(|rw| rw.seg_idx)
-            .unwrap_or(0);
+        let cmd_start_seg_idx = cmd_words.get(cmd_start).map(|rw| rw.seg_idx).unwrap_or(0);
 
         if is_git {
             let global_end = git_subcmd_pos.min(cmd_words.len());
@@ -4936,8 +6124,89 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
         };
 
         // Positional file arguments for `gh gist create/new/edit` and `gh release create/new/upload` (BLK-3),
-        // plus `gh alias import [<file>|-]`.
-        if is_gh && gh_subcmd == "alias" && gh_act == "import" {
+        // plus `gh alias import [<file>|-]` and `gh variable set --env-file <file>`.
+        if is_gh && gh_subcmd == "variable" && gh_act == "set" {
+            let mut m = gh_act_pos + 1;
+            let mut past_dd = false;
+            let mut saw_body = false;
+            let mut pos_count = 0usize;
+            while m < cmd_words.len() {
+                let rw = &cmd_words[m];
+                let t = rw.text.as_str();
+                if !past_dd && t == "--" {
+                    past_dd = true;
+                    m += 1;
+                    continue;
+                }
+                if !past_dd && t != "-" && t.starts_with('-') {
+                    if matches!(t, "-b" | "--body") {
+                        saw_body = true;
+                        m += 2;
+                        continue;
+                    }
+                    if t.starts_with("-b") || t.starts_with("--body=") {
+                        saw_body = true;
+                        m += 1;
+                        continue;
+                    }
+                    if matches!(t, "-f" | "--env-file") {
+                        saw_body = true;
+                        if let Some(nxt) = cmd_words.get(m + 1) {
+                            state
+                                .files
+                                .push((nxt.text.clone(), eff_cwd.clone(), eff_cwd_known));
+                            stripped_seg_indices.insert(rw.seg_idx);
+                            stripped_seg_indices.insert(nxt.seg_idx);
+                        } else {
+                            state.push_hit("gh variable set --env-file missing path (fail closed)");
+                        }
+                        m += 2;
+                        continue;
+                    }
+                    if let Some(fp) = t
+                        .strip_prefix("--env-file=")
+                        .or_else(|| t.strip_prefix("-f").filter(|r| !r.is_empty()))
+                    {
+                        saw_body = true;
+                        state
+                            .files
+                            .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                        stripped_seg_indices.insert(rw.seg_idx);
+                        m += 1;
+                        continue;
+                    }
+                    if matches!(
+                        t,
+                        "-e" | "--env" | "-o" | "--org" | "-r" | "--repos" | "-v" | "--visibility"
+                    ) {
+                        m += 2;
+                        continue;
+                    }
+                    m += 1;
+                    continue;
+                }
+                pos_count += 1;
+                m += 1;
+            }
+            if !saw_body && pos_count <= 1 {
+                let has_redir_stdin = active_seg.iter().any(|tk| {
+                    matches!(tk, ShellTok::Heredoc { .. })
+                        || matches!(tk, ShellTok::Op(op) if matches!(op.as_str(), "<" | "<<<"))
+                });
+                if !has_redir_stdin {
+                    if let Some(ref piped_opt) = incoming_pipe {
+                        match piped_opt {
+                            Some(s) => state.texts.push(s.clone()),
+                            None => state.push_hit(
+                                "gh variable set piped stdin cannot be statically inspected (fail closed)",
+                            ),
+                        }
+                    } else {
+                        state.push_hit("gh variable set without --body reads stdin (fail closed)");
+                    }
+                }
+            }
+        } else if is_gh && gh_subcmd == "alias" && gh_act == "import" {
             let mut pos_found = false;
             for rw in cmd_words.iter().skip(gh_act_pos + 1) {
                 if rw.text == "--" {
@@ -5087,19 +6356,45 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                 continue;
             }
             match &active_seg[i] {
-                ShellTok::Heredoc { body, .. } => {
-                    state.texts.push(body.clone());
+                ShellTok::Heredoc { body, quoted_delim } => {
+                    if *quoted_delim {
+                        state.texts.push(body.clone());
+                    } else {
+                        match expand_unquoted_heredoc_body(body, &seg_env) {
+                            Ok(expanded) => state.texts.push(expanded),
+                            Err(()) => state.push_hit(
+                                "unquoted heredoc into publish command uses dynamic substitution or unresolved variable (fail closed)",
+                            ),
+                        }
+                    }
                     i += 1;
                 }
                 ShellTok::Op(op) => {
                     if op == "<" {
                         match active_seg.get(i + 1) {
                             Some(ShellTok::Word(target)) => {
-                                state.files.push((
-                                    target.text.clone(),
-                                    state.shell_cwd.clone(),
-                                    state.shell_cwd_known,
-                                ));
+                                if target.has_cmd_subst {
+                                    state.push_hit(
+                                        "publish command input redirection uses command substitution (fail closed)",
+                                    );
+                                } else if target.has_var {
+                                    match expand_var_string(&target.text, &seg_env) {
+                                        Ok(p) => state.files.push((
+                                            p,
+                                            state.shell_cwd.clone(),
+                                            state.shell_cwd_known,
+                                        )),
+                                        Err(_) => state.push_hit(
+                                            "publish command input redirection uses unresolved variable (fail closed)",
+                                        ),
+                                    }
+                                } else {
+                                    state.files.push((
+                                        target.text.clone(),
+                                        state.shell_cwd.clone(),
+                                        state.shell_cwd_known,
+                                    ));
+                                }
                                 i += 2;
                                 continue;
                             }
@@ -5111,14 +6406,25 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                         }
                     } else if op == "<<<" {
                         if let Some(ShellTok::Word(target)) = active_seg.get(i + 1) {
-                            state.texts.push(target.text.clone());
+                            if target.has_cmd_subst {
+                                state.push_hit(
+                                    "publish command here-string uses command substitution (fail closed)",
+                                );
+                            } else if target.has_var {
+                                match expand_var_string(&target.text, &seg_env) {
+                                    Ok(s) => state.texts.push(s),
+                                    Err(_) => state.push_hit(
+                                        "publish command here-string uses unresolved variable (fail closed)",
+                                    ),
+                                }
+                            } else {
+                                state.texts.push(target.text.clone());
+                            }
                             i += 2;
                             continue;
                         }
-                    } else if matches!(
-                        op.as_str(),
-                        ">" | ">>" | ">|" | ">&" | "<&" | "<<" | "<<-"
-                    ) && matches!(active_seg.get(i + 1), Some(ShellTok::Word(_)))
+                    } else if matches!(op.as_str(), ">" | ">>" | ">|" | ">&" | "<&" | "<<" | "<<-")
+                        && matches!(active_seg.get(i + 1), Some(ShellTok::Word(_)))
                     {
                         i += 2;
                         continue;
@@ -5126,11 +6432,23 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                     i += 1;
                 }
                 ShellTok::Word(sw) => {
+                    let mut unresolved_word_var = false;
                     let expanded_t = if sw.has_var && !sw.has_cmd_subst {
-                        expand_var_string(&sw.text, &seg_env).unwrap_or_else(|_| sw.text.clone())
+                        match expand_var_string(&sw.text, &seg_env) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                unresolved_word_var = true;
+                                sw.text.clone()
+                            }
+                        }
                     } else {
                         sw.text.clone()
                     };
+                    if (sw.has_cmd_subst || unresolved_word_var) && i > cmd_start_seg_idx {
+                        state.push_hit(
+                            "publish command argument uses unresolved variable or positional parameter (fail closed)",
+                        );
+                    }
                     let t = expanded_t.as_str();
 
                     if past_double_dash {
@@ -5144,12 +6462,19 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                         i += 1;
                         continue;
                     }
+                    let mut nxt_word_unresolved = false;
                     let nxt_word_expanded = match active_seg.get(i + 1) {
                         Some(ShellTok::Word(nw)) if !stripped_seg_indices.contains(&(i + 1)) => {
-                            if nw.has_var && !nw.has_cmd_subst {
+                            if nw.has_cmd_subst {
+                                nxt_word_unresolved = true;
+                                Some(nw.text.clone())
+                            } else if nw.has_var {
                                 match expand_var_string(&nw.text, &seg_env) {
                                     Ok(s) => Some(s),
-                                    Err(_) => Some(nw.text.clone()),
+                                    Err(_) => {
+                                        nxt_word_unresolved = true;
+                                        Some(nw.text.clone())
+                                    }
                                 }
                             } else {
                                 Some(nw.text.clone())
@@ -5160,7 +6485,12 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                     let nxt_word = nxt_word_expanded.as_deref();
 
                     if is_file_flag(t, is_git, git_sub_str) {
-                        if let Some(fp) = nxt_word {
+                        if nxt_word_unresolved {
+                            state.push_hit(
+                                "publish command body-file path uses unresolved variable or positional parameter (fail closed)",
+                            );
+                            i += 2;
+                        } else if let Some(fp) = nxt_word {
                             state
                                 .files
                                 .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
@@ -5173,8 +6503,7 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                         }
                         continue;
                     }
-                    if let Some(attached_opt) =
-                        split_short_git_file_cluster(t, is_git, git_sub_str)
+                    if let Some(attached_opt) = split_short_git_file_cluster(t, is_git, git_sub_str)
                     {
                         match attached_opt {
                             Some(attached_path) => {
@@ -5187,9 +6516,11 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                             }
                             None => {
                                 if let Some(fp) = nxt_word {
-                                    state
-                                        .files
-                                        .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    state.files.push((
+                                        fp.to_string(),
+                                        eff_cwd.clone(),
+                                        eff_cwd_known,
+                                    ));
                                     i += 2;
                                 } else {
                                     state.push_hit(
@@ -5215,9 +6546,11 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                             }
                             if let Some((k, v)) = nxt.split_once('=') {
                                 if let Some(fp) = v.strip_prefix('@') {
-                                    state
-                                        .files
-                                        .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    state.files.push((
+                                        fp.to_string(),
+                                        eff_cwd.clone(),
+                                        eff_cwd_known,
+                                    ));
                                     kept.push(k.to_string());
                                 } else {
                                     kept.push(nxt.to_string());
@@ -5256,9 +6589,11 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                         if flag == "-F" || (!is_git && FIELD_FLAGS.contains(&flag)) {
                             if let Some((k, v)) = val.split_once('=') {
                                 if let Some(fp) = v.strip_prefix('@') {
-                                    state
-                                        .files
-                                        .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    state.files.push((
+                                        fp.to_string(),
+                                        eff_cwd.clone(),
+                                        eff_cwd_known,
+                                    ));
                                     kept.push(k.to_string());
                                 } else {
                                     kept.push(val.to_string());
@@ -5312,9 +6647,11 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                         if let Some(rest) = t.strip_prefix("-f").filter(|r| !r.is_empty()) {
                             if let Some((k, v)) = rest.split_once('=') {
                                 if let Some(fp) = v.strip_prefix('@') {
-                                    state
-                                        .files
-                                        .push((fp.to_string(), eff_cwd.clone(), eff_cwd_known));
+                                    state.files.push((
+                                        fp.to_string(),
+                                        eff_cwd.clone(),
+                                        eff_cwd_known,
+                                    ));
                                     kept.push(k.to_string());
                                     i += 1;
                                     continue;
@@ -5325,7 +6662,8 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
 
                     // Strip attached short value flags (`-b<val>`, `-m<val>`, `-n<val>`, etc.)
                     // so leading ASCII letter does not defeat `\b` word-boundary rules.
-                    if t.starts_with('-') && !t.starts_with("--") && t.len() > 2 && !t.contains('=') {
+                    if t.starts_with('-') && !t.starts_with("--") && t.len() > 2 && !t.contains('=')
+                    {
                         let first_ch = t[1..].chars().next().unwrap_or('\0');
                         if matches!(first_ch, 'b' | 'm' | 'n' | 't' | 'd' | 'c' | 'a' | 'r') {
                             kept.push(t[1 + first_ch.len_utf8()..].to_string());
@@ -5351,14 +6689,18 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                 state.shell_cwd_known,
                 state.git_aliases.clone(),
                 state.gh_aliases.clone(),
+                state.shell_aliases.clone(),
+                state.expand_aliases,
             ));
         } else if trailing_op.as_deref() == Some(")") {
-            if let Some((ve, sc, sk, ga, gha)) = subshell_stack.pop() {
+            if let Some((ve, sc, sk, ga, gha, sa, ea)) = subshell_stack.pop() {
                 state.var_env = ve;
                 state.shell_cwd = sc;
                 state.shell_cwd_known = sk;
                 state.git_aliases = ga;
                 state.gh_aliases = gha;
+                state.shell_aliases = sa;
+                state.expand_aliases = ea;
             }
         }
     }
@@ -5543,24 +6885,20 @@ mod tests {
         // Configured KLAW_SENSITIVE_PATTERNS takes precedence over default HOME file.
         let env_file = home.join("override-patterns.txt");
         fs::write(&env_file, "override-only-token\n").unwrap();
-        assert!(
-            !scan_text_with_env(
-                "see override-only-token",
-                &home,
-                Some(env_file.as_os_str()),
-                None
-            )
-            .is_empty()
-        );
-        assert!(
-            scan_text_with_env(
-                "deploy to INTERNAL-HOST-EXAMPLE now",
-                &home,
-                Some(env_file.as_os_str()),
-                None
-            )
-            .is_empty()
-        );
+        assert!(!scan_text_with_env(
+            "see override-only-token",
+            &home,
+            Some(env_file.as_os_str()),
+            None
+        )
+        .is_empty());
+        assert!(scan_text_with_env(
+            "deploy to INTERNAL-HOST-EXAMPLE now",
+            &home,
+            Some(env_file.as_os_str()),
+            None
+        )
+        .is_empty());
 
         let _ = fs::remove_dir_all(&home);
     }
@@ -5718,8 +7056,7 @@ mod tests {
             let clean = dir.join("clean.md");
             fs::write(&clean, "intro\nclean\n").unwrap();
             let home = Path::new("/nonexistent-home-example");
-            let mk =
-                |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            let mk = |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
             assert!(!guard_hits(
                 &mk(format!(
                     "gh issue create --title t --body-file {}",
@@ -5947,8 +7284,7 @@ mod tests {
             let clean = dir.join("clean.md");
             fs::write(&clean, "intro\nclean\n").unwrap();
             let home = Path::new("/nonexistent-home-example");
-            let mk =
-                |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            let mk = |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
             for cmd in [
                 format!("gh api repos/o/r/issues --field body=@{}", leak.display()),
                 format!("gh api repos/o/r/issues --field=body=@{}", leak.display()),
@@ -6038,8 +7374,7 @@ mod tests {
             let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
             let srv = ["", "data", "example", "probe"].join("/");
             let home = Path::new("/nonexistent-home-example");
-            let mk =
-                |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            let mk = |cmd: String| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
             assert!(!guard_hits(
                 &mk(format!("gh -H github.com issue create -t t -b \"{tok}\"")),
                 home,
@@ -6200,11 +7535,7 @@ mod tests {
             let tok = ["ghp", "abcdefghijklmnopqrstuvwxyz123456"].join("_");
             let home = Path::new("/nonexistent-home-example");
             let op_pat = td.join("op-pat.txt");
-            fs::write(
-                &op_pat,
-                format!("{}\n", regex::escape(&sh_path(&td))),
-            )
-            .unwrap();
+            fs::write(&op_pat, format!("{}\n", regex::escape(&sh_path(&td)))).unwrap();
             let mk = |cwd: &Path, cmd: String| {
                 serde_json::json!({
                     "cwd": cwd.to_string_lossy(),
@@ -6298,7 +7629,10 @@ mod tests {
             fs::write(repo.join("msg.txt"), "CLEAN_REPO\n").unwrap();
             assert!(
                 guard_hits(
-                    &mk(&outside, format!("git --git-dir=\"{git_dir_s}\" commit -F msg.txt")),
+                    &mk(
+                        &outside,
+                        format!("git --git-dir=\"{git_dir_s}\" commit -F msg.txt")
+                    ),
                     home,
                     Some(&op_pat)
                 )
@@ -6310,7 +7644,11 @@ mod tests {
             // 3. `git tag` & `git notes` with `--git-dir` + `--work-tree` from `outside`:
             //    Neither subcommand sets `NEED_WORK_TREE`, so Git reads `outside/msg.txt`!
             fs::write(repo.join("msg.txt"), "CLEAN_REPO_DECOY\n").unwrap();
-            fs::write(outside.join("msg.txt"), format!("OUTSIDE_TAG_SECRET {tok}\n")).unwrap();
+            fs::write(
+                outside.join("msg.txt"),
+                format!("OUTSIDE_TAG_SECRET {tok}\n"),
+            )
+            .unwrap();
             run_git(
                 &outside,
                 &[
@@ -6373,7 +7711,9 @@ mod tests {
                 format!("env --chdir=\"{sub_s}\" git commit -F msg.txt"),
                 format!("env --chdir \"{sub_s}\" git commit -F msg.txt"),
                 format!("GIT_DIR=\"{git_dir_s}\" GIT_WORK_TREE=\"{sub_s}\" git commit -F msg.txt"),
-                format!("git --git-dir=\"{git_dir_s}\" -c core.worktree=\"{sub_s}\" commit -F msg.txt"),
+                format!(
+                    "git --git-dir=\"{git_dir_s}\" -c core.worktree=\"{sub_s}\" commit -F msg.txt"
+                ),
             ] {
                 assert!(
                     !guard_hits(&mk(&outside, cmd_4.clone()), home, Some(&op_pat)).is_empty(),
@@ -6388,11 +7728,18 @@ mod tests {
                 format!("env --chdir \"{sub_s}\" git commit -F msg.txt"),
             ] {
                 let h = guard_hits(&mk(&outside, clean_4.clone()), home, Some(&op_pat));
-                assert!(h.is_empty(), "clean sub/msg.txt must pass ({clean_4}): {h:?}");
+                assert!(
+                    h.is_empty(),
+                    "clean sub/msg.txt must pass ({clean_4}): {h:?}"
+                );
             }
 
             // 5. Subcommand `-C` boundary, `popd` fail-closed, leading redirection, and `<` shell-cwd redirection:
-            fs::write(repo.join("msg.txt"), format!("ROOT_SECRET_FOR_SUBCMD_C {tok}\n")).unwrap();
+            fs::write(
+                repo.join("msg.txt"),
+                format!("ROOT_SECRET_FOR_SUBCMD_C {tok}\n"),
+            )
+            .unwrap();
             fs::write(sub.join("msg.txt"), "CLEAN_SUB_DECOY\n").unwrap();
             assert!(
                 !guard_hits(
@@ -6405,7 +7752,10 @@ mod tests {
             );
             assert!(
                 !guard_hits(
-                    &mk(&repo, "pushd sub && popd && git commit -F msg.txt".to_string()),
+                    &mk(
+                        &repo,
+                        "pushd sub && popd && git commit -F msg.txt".to_string()
+                    ),
                     home,
                     None
                 )
@@ -6416,7 +7766,10 @@ mod tests {
                 guard_hits(
                     &mk(
                         &repo,
-                        format!("pushd sub && popd && git commit -F \"{}\"", sh_path(&sub.join("msg.txt")))
+                        format!(
+                            "pushd sub && popd && git commit -F \"{}\"",
+                            sh_path(&sub.join("msg.txt"))
+                        )
                     ),
                     home,
                     Some(&op_pat)
@@ -6435,7 +7788,10 @@ mod tests {
             );
             assert!(
                 guard_hits(
-                    &mk(&repo, "</dev/null gh pr comment 33 -b 'clean note'".to_string()),
+                    &mk(
+                        &repo,
+                        "</dev/null gh pr comment 33 -b 'clean note'".to_string()
+                    ),
                     home,
                     None
                 )
@@ -6526,7 +7882,8 @@ mod tests {
                     &tok_suffix[..10],
                     &tok_suffix[10..]
                 ),
-                "export A=secret-local-; declare B=marker; gh pr comment 33 -b \"$A$B\"".to_string(),
+                "export A=secret-local-; declare B=marker; gh pr comment 33 -b \"$A$B\""
+                    .to_string(),
                 "S=(secret-local-marker); gh pr comment 33 -b \"${S[0]}\"".to_string(),
                 "for S in secret-local-marker; do gh pr comment 33 -b \"$S\"; done".to_string(),
                 "printf -v S '%s' secret-local-marker; gh pr comment 33 -b \"$S\"".to_string(),
@@ -6649,11 +8006,7 @@ mod tests {
             let dash_pat = root.join("-dash-patterns.txt");
             fs::write(&leak_file, "asset payload secret-r3-marker\n").unwrap();
             fs::write(&clean_file, "clean public asset payload\n").unwrap();
-            fs::write(
-                &leak_script,
-                "gh pr comment 33 -b 'secret-r3-marker'\n",
-            )
-            .unwrap();
+            fs::write(&leak_script, "gh pr comment 33 -b 'secret-r3-marker'\n").unwrap();
             fs::write(&clean_script, "gh pr comment 33 -b 'clean note'\n").unwrap();
             fs::write(&dash_pat, "secret-r3-marker\n").unwrap();
 
@@ -6817,6 +8170,174 @@ mod tests {
                 ]),
                 2
             );
+
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn inv10_positional_params_c_flag_clusters_bash_aliases_wrappers_and_gh_variable_disk_aliases()
+    {
+        with_isolated_local_patterns(|| {
+            let uniq = format!(
+                "klaw_gov_r4_inv10_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(&uniq);
+            let home_dir = root.join("home");
+            let gh_cfg = home_dir.join(".config/gh");
+            fs::create_dir_all(&gh_cfg).unwrap();
+            fs::write(
+                gh_cfg.join("config.yml"),
+                "aliases:\n    diskvw: pr view\n    disksh: '!gh pr comment 33 -b \"$1\"'\n    diskrec: diskrec\n",
+            )
+            .unwrap();
+
+            let arg_script = root.join("arg_pub.sh");
+            let env_leak = root.join("vars_leak.env");
+            let env_clean = root.join("vars_clean.env");
+            fs::write(&arg_script, "gh pr comment 33 -b \"$1\"\n").unwrap();
+            fs::write(&env_leak, "API_INFO=PROBE_SECRET_1234\n").unwrap();
+            fs::write(&env_clean, "API_INFO=public_clean_value\n").unwrap();
+
+            let op_pat = root.join("op_patterns.txt");
+            fs::write(
+                &op_pat,
+                format!(
+                    "{}\nPROBE_SECRET_[0-9]+\n",
+                    regex::escape(&root.to_string_lossy())
+                ),
+            )
+            .unwrap();
+
+            let arg_script_s = arg_script.to_string_lossy().into_owned();
+            let mk = |cwd: &Path, cmd: String| {
+                serde_json::json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": cmd}
+                })
+            };
+
+            let blocked_cases: Vec<String> = vec![
+                // BLK-1: shell positional parameters ($1..$9, $@, $*, $0, ${N}, set --, shift, functions, bash -c, script, source)
+                "f() { gh pr comment 33 -b \"$1\"; }; f PROBE_SECRET_1234".to_string(),
+                "f() { gh pr comment 33 -b $1; }; f PROBE_SECRET_1234".to_string(),
+                "f() { gh pr comment 33 -b \"$@\"; }; f PROBE_SECRET_1234".to_string(),
+                "f() { gh pr comment 33 -b \"$*\"; }; f PROBE_SECRET_1234".to_string(),
+                "function f { shift; gh pr comment 33 -b \"$1\"; }; f clean PROBE_SECRET_1234"
+                    .to_string(),
+                "set -- PROBE_SECRET_1234; gh pr comment 33 -b \"$1\"".to_string(),
+                "bash -c 'gh pr comment 33 -b \"$1\"' _ PROBE_SECRET_1234".to_string(),
+                "bash -c 'gh pr comment 33 -b \"$@\"' -- PROBE_SECRET_1234".to_string(),
+                "bash -c 'gh pr comment 33 -b \"$0\"' PROBE_SECRET_1234".to_string(),
+                "bash -c 'gh pr comment 33 -b \"${1}\"' _ PROBE_SECRET_1234".to_string(),
+                "sh -c 'gh pr comment 33 -b \"$1\"' _ PROBE_SECRET_1234".to_string(),
+                "bash -lc 'gh pr comment 33 -b \"$1\"' _ PROBE_SECRET_1234".to_string(),
+                "env bash -c 'gh pr comment 33 -b \"$1\"' _ PROBE_SECRET_1234".to_string(),
+                format!("bash \"{arg_script_s}\" PROBE_SECRET_1234"),
+                format!(". \"{arg_script_s}\" PROBE_SECRET_1234"),
+                // Unresolved positional parameter in top-level publish command fails closed
+                "gh pr comment 33 -b \"$1\"".to_string(),
+                "gh pr comment 33 -F \"$1\"".to_string(),
+                "f() { gh variable set X <<EOF\n$1\nEOF\n}; f PROBE_SECRET_1234".to_string(),
+                "f() { gh variable set X <<< \"$1\"; }; f PROBE_SECRET_1234".to_string(),
+                "f() { gh pr comment 33 -b \"${10}\"; }; f a b c d e f g h i PROBE_SECRET_1234"
+                    .to_string(),
+                // BLK-2: `-c` not last in short flag cluster (`-ce`, `-cx`, `-xce`, `-cve`, `sh -ce`)
+                "bash -ce 'gh pr comment 33 -b PROBE_SECRET_1234'".to_string(),
+                "bash -cx 'gh pr comment 33 -b PROBE_SECRET_1234'".to_string(),
+                "sh -ce 'gh pr comment 33 -b PROBE_SECRET_1234'".to_string(),
+                "bash -xce 'gh pr comment 33 -b PROBE_SECRET_1234'".to_string(),
+                "bash -cve 'gh pr comment 33 -b PROBE_SECRET_1234'".to_string(),
+                "bash -ce 'gh pr comment 33 -b \"$1\"' _ PROBE_SECRET_1234".to_string(),
+                // BLK-3: bash `alias` + `shopt -s expand_aliases` (including trailing-space chaining)
+                "shopt -s expand_aliases\nalias g='gh pr comment 33 -b'\ng PROBE_SECRET_1234"
+                    .to_string(),
+                "shopt -s expand_aliases\nalias run='env '\nalias g='gh pr comment 33 -b'\nrun g PROBE_SECRET_1234"
+                    .to_string(),
+                // BLK-4: `find -exec`/`-execdir`/`-ok`/`-okdir`, `watch`, `busybox sh -c`
+                "find . -maxdepth 0 -exec gh pr comment 33 -b PROBE_SECRET_1234 \\;".to_string(),
+                "find . -maxdepth 0 -execdir gh pr comment 33 -b PROBE_SECRET_1234 \\;".to_string(),
+                "find . -maxdepth 0 -ok gh pr comment 33 -b PROBE_SECRET_1234 \\;".to_string(),
+                "find . -maxdepth 0 -exec gh pr comment 33 -F {} +".to_string(),
+                "watch -n 1 gh pr comment 33 -b PROBE_SECRET_1234".to_string(),
+                "watch -x gh pr comment 33 -b PROBE_SECRET_1234".to_string(),
+                "busybox sh -c 'gh pr comment 33 -b PROBE_SECRET_1234'".to_string(),
+                "busybox ash -ce 'gh pr comment 33 -b PROBE_SECRET_1234'".to_string(),
+                // validNB-1: `gh variable set` plaintext publish channel (`--body`, `-b`, `--env-file`, stdin)
+                "gh variable set X --body PROBE_SECRET_1234".to_string(),
+                "gh variable set X -b PROBE_SECRET_1234".to_string(),
+                "gh variable set --env-file vars_leak.env".to_string(),
+                "echo PROBE_SECRET_1234 | gh variable set X".to_string(),
+                // validNB-2: disk `gh` aliases (`!shell` with positional `$1` + recursive fail-closed)
+                "gh disksh PROBE_SECRET_1234".to_string(),
+                "gh diskrec 33".to_string(),
+            ];
+
+            for cmd in &blocked_cases {
+                let hits = guard_hits(&mk(&root, cmd.clone()), &home_dir, Some(&op_pat));
+                assert!(
+                    !hits.is_empty(),
+                    "must block Round 4 bypass/negative case: {cmd}"
+                );
+            }
+
+            let allowed_cases: Vec<String> = vec![
+                // Clean counterparts for BLK-1..BLK-4 + validNB-1..2
+                "f() { gh pr comment 33 -b \"$1\"; }; f 'clean note'".to_string(),
+                "f() { gh pr comment 33 -b \"${1}\"; }; f 'clean braced note'".to_string(),
+                "f() { gh pr comment 33 -b \"${10}\"; }; f a b c d e f g h i 'clean tenth'"
+                    .to_string(),
+                "f() { gh pr comment 33 -b \"$@\"; }; f clean note".to_string(),
+                "f() { gh pr comment 33 -b \"${@}\"; }; f clean braced".to_string(),
+                "f() { gh variable set X <<EOF\n$1\nEOF\n}; f 'clean_heredoc_val'".to_string(),
+                "f() { gh variable set X <<< \"$1\"; }; f 'clean_herestring_val'".to_string(),
+                "function f { shift; gh pr comment 33 -b \"$1\"; }; f PROBE_SECRET_1234 'clean after shift'"
+                    .to_string(),
+                "set -- 'clean note'; gh pr comment 33 -b \"$1\"".to_string(),
+                "bash -c \"gh pr comment 33 -b \\\"\\$1\\\"\" _ 'clean note'".to_string(),
+                "bash -c \"gh pr comment 33 -b \\\"\\$0\\\"\" 'clean note'".to_string(),
+                format!("bash \"{arg_script_s}\" 'clean note'"),
+                format!(". \"{arg_script_s}\" 'clean note'"),
+                "bash -ce \"gh pr comment 33 -b 'clean note'\"".to_string(),
+                "bash -xce \"gh pr comment 33 -b 'clean note'\"".to_string(),
+                // Without `expand_aliases`, non-interactive bash does NOT expand aliases;
+                // and with `expand_aliases`, clean body or `unalias` passes cleanly.
+                "alias g='gh pr comment 33 -b'\ng PROBE_SECRET_1234".to_string(),
+                "shopt -s expand_aliases\nalias g='gh pr comment 33 -b'\ng 'clean note'"
+                    .to_string(),
+                "shopt -s expand_aliases\nalias g='gh pr comment 33 -b'\nunalias g\ng PROBE_SECRET_1234"
+                    .to_string(),
+                "shopt -s expand_aliases\nalias g='gh pr comment 33 -b'\nshopt -u expand_aliases\ng PROBE_SECRET_1234"
+                    .to_string(),
+                "find . -maxdepth 0 -exec gh pr comment 33 -b 'clean note' \\;".to_string(),
+                "find . -maxdepth 0 -exec echo PROBE_SECRET_1234 \\;".to_string(),
+                "watch -n 1 gh pr comment 33 -b 'clean note'".to_string(),
+                "watch -n 1 echo PROBE_SECRET_1234".to_string(),
+                "busybox sh -c \"gh pr comment 33 -b 'clean note'\"".to_string(),
+                "gh variable set X --body 'public_clean_value'".to_string(),
+                "gh variable set --env-file vars_clean.env".to_string(),
+                "gh variable list --json name | grep PROBE_SECRET_1234".to_string(),
+                "gh variable get X | grep PROBE_SECRET_1234".to_string(),
+                // validNB-2 (kills M8!): without `load_disk_gh_aliases`, `diskvw` falls back to conservative publish
+                // and scans `PROBE_SECRET_1234`, failing this assertion! With `load_disk_gh_aliases`, `diskvw` resolves
+                // to read-only `pr view`, so piping/grepping or non-publish args pass cleanly.
+                "gh diskvw 33 --json body | grep PROBE_SECRET_1234".to_string(),
+                "gh disksh 'clean note'".to_string(),
+            ];
+
+            for cmd in &allowed_cases {
+                let hits = guard_hits(&mk(&root, cmd.clone()), &home_dir, Some(&op_pat));
+                assert!(
+                    hits.is_empty(),
+                    "clean Round 4 counterpart must pass ({cmd}): {hits:?}"
+                );
+            }
 
             let _ = fs::remove_dir_all(&root);
         });
