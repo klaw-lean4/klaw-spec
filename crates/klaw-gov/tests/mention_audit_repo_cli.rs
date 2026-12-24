@@ -3,7 +3,15 @@ use std::process::Command;
 
 #[test]
 fn inv10_mention_audit_repo_cli_subprocess_json_table_and_fail_closed_controls() {
-    let bin = env!("CARGO_BIN_EXE_klaw-gov");
+    // Resolve `CARGO_BIN_EXE_klaw-gov` at runtime instead of with `env!`: a compile-time
+    // lookup breaks any build where cargo does not inject the variable at compile time
+    // (e.g. the aarch64 Rust 1.100.1 environment), while cargo always sets it for the
+    // integration test process it launches.
+    let bin = std::env::var("CARGO_BIN_EXE_klaw-gov").unwrap_or_else(|err| {
+        panic!(
+            "CARGO_BIN_EXE_klaw-gov is not set ({err}); run this integration test through `cargo test` so cargo provides the klaw-gov binary path"
+        )
+    });
     let tmp = std::env::temp_dir().join(format!(
         "klaw_gov_ma_cli_{}_{}",
         std::process::id(),
@@ -127,7 +135,7 @@ fn inv10_mention_audit_repo_cli_subprocess_json_table_and_fail_closed_controls()
         p
     };
 
-    let json_out = Command::new(bin)
+    let json_out = Command::new(&bin)
         .args([
             "mention-audit",
             "--repo",
@@ -160,7 +168,7 @@ fn inv10_mention_audit_repo_cli_subprocess_json_table_and_fail_closed_controls()
     let violations = parsed["violations"].as_array().unwrap();
     assert_eq!(violations.len(), 2, "parsed={parsed}");
 
-    let table_out = Command::new(bin)
+    let table_out = Command::new(&bin)
         .args([
             "mention-audit",
             "--repo",
@@ -182,7 +190,7 @@ fn inv10_mention_audit_repo_cli_subprocess_json_table_and_fail_closed_controls()
     let fail_gh = fail_dir.join("gh");
     std::fs::write(&fail_gh, "#!/bin/sh\necho 'auth error' >&2\nexit 1\n").unwrap();
     std::fs::set_permissions(&fail_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let fail_out = Command::new(bin)
+    let fail_out = Command::new(&bin)
         .args(["mention-audit", "--repo", "owner/repo", "--format", "json"])
         .env("PATH", make_path(&fail_dir))
         .output()
@@ -192,7 +200,7 @@ fn inv10_mention_audit_repo_cli_subprocess_json_table_and_fail_closed_controls()
     let empty_gh = empty_dir.join("gh");
     std::fs::write(&empty_gh, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&empty_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let empty_out = Command::new(bin)
+    let empty_out = Command::new(&bin)
         .args(["mention-audit", "--repo", "owner/repo", "--format", "json"])
         .env("PATH", make_path(&empty_dir))
         .output()
