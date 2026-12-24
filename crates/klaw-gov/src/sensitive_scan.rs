@@ -12829,4 +12829,267 @@ mod tests {
             let _ = fs::remove_dir_all(&td);
         });
     }
+
+    #[test]
+    fn inv10_issue33_validnb1_check_sh_cargo_target_dir_and_atomic_cache_copy() {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::PermissionsExt;
+
+            let td = temp_dir("validnb1_cache_bin");
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap();
+            let check_src = fs::read_to_string(repo_root.join("scripts/check.sh")).unwrap();
+            let hook_src =
+                fs::read_to_string(repo_root.join(".claude/hooks/sensitive-guard.sh")).unwrap();
+            let settings_val: Value = serde_json::from_str(
+                &fs::read_to_string(repo_root.join(".claude/settings.json")).unwrap(),
+            )
+            .unwrap();
+            let settings_cmd = settings_val["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let real_gov = {
+                let mut cur = std::env::current_exe().unwrap();
+                cur.pop();
+                if cur.ends_with("deps") {
+                    cur.pop();
+                }
+                let cand = cur.join("klaw-gov");
+                if cand.is_file() {
+                    cand
+                } else {
+                    repo_root.join("target/debug/klaw-gov")
+                }
+            };
+            assert!(
+                real_gov.is_file(),
+                "expected built klaw-gov binary at {}",
+                real_gov.display()
+            );
+
+            let wt = td.join("ephemeral-wt");
+            let home = td.join("home");
+            let ext_target = td.join("external-target");
+            let fake_bin = td.join("fake-bin");
+            fs::create_dir_all(wt.join("scripts")).unwrap();
+            fs::create_dir_all(wt.join(".claude/hooks")).unwrap();
+            fs::create_dir_all(home.join(".config/klaw")).unwrap();
+            fs::create_dir_all(home.join(".cache/klaw")).unwrap();
+            fs::create_dir_all(ext_target.join("debug")).unwrap();
+            fs::create_dir_all(&fake_bin).unwrap();
+
+            fs::write(
+                home.join(".config/klaw/sensitive-patterns.txt"),
+                "CACHE_SECRET_[0-9]+\n",
+            )
+            .unwrap();
+            fs::write(wt.join("scripts/check.sh"), &check_src).unwrap();
+            fs::set_permissions(
+                wt.join("scripts/check.sh"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            fs::write(wt.join(".claude/hooks/sensitive-guard.sh"), &hook_src).unwrap();
+            fs::set_permissions(
+                wt.join(".claude/hooks/sensitive-guard.sh"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            fs::copy(
+                repo_root.join(".claude/settings.json"),
+                wt.join(".claude/settings.json"),
+            )
+            .unwrap();
+            fs::copy(&real_gov, ext_target.join("debug/klaw-gov")).unwrap();
+            fs::set_permissions(
+                ext_target.join("debug/klaw-gov"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+
+            // Pre-seed a dangling symlink to prove atomic replacement (`mv -f`) does not follow/leave symlinks.
+            let cache_bin = home.join(".cache/klaw/klaw-gov");
+            std::os::unix::fs::symlink(td.join("nonexistent-target-bin"), &cache_bin).unwrap();
+
+            // Stub `cargo` so `scripts/check.sh` exercises its exact cache refresh block with `CARGO_TARGET_DIR`.
+            let stub_cargo = fake_bin.join("cargo");
+            fs::write(&stub_cargo, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&stub_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let path_with_stub = format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let st = Command::new("bash")
+                .arg("scripts/check.sh")
+                .current_dir(&wt)
+                .env("HOME", &home)
+                .env_remove("XDG_CACHE_HOME")
+                .env("CARGO_TARGET_DIR", &ext_target)
+                .env("PATH", &path_with_stub)
+                .status()
+                .unwrap();
+            assert!(
+                st.success(),
+                "check.sh with external CARGO_TARGET_DIR failed"
+            );
+
+            let sym_meta = fs::symlink_metadata(&cache_bin).unwrap();
+            assert!(
+                !sym_meta.file_type().is_symlink() && sym_meta.is_file(),
+                "cached klaw-gov must be a regular standalone binary, not a symlink"
+            );
+
+            // C1/C3a: In-repo hook resolves via external CARGO_TARGET_DIR when repo-local target/ is absent.
+            let clean_payload = serde_json::json!({
+                "cwd": wt,
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test --locked"}
+            })
+            .to_string();
+            let leak_payload = serde_json::json!({
+                "cwd": wt,
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh pr comment 33 -b 'CACHE_SECRET_42'"}
+            })
+            .to_string();
+            let run_hook = |bin: &Path,
+                            args: &[&str],
+                            cwd: &Path,
+                            home_p: &Path,
+                            ctd: Option<&Path>,
+                            payload: &str|
+             -> (i32, String) {
+                let mut c = Command::new(bin);
+                c.args(args)
+                    .current_dir(cwd)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", home_p)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                if let Some(t) = ctd {
+                    c.env("CARGO_TARGET_DIR", t);
+                }
+                let mut child = c.spawn().unwrap();
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(payload.as_bytes())
+                    .unwrap();
+                let out = child.wait_with_output().unwrap();
+                (
+                    out.status.code().unwrap_or(1),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            };
+
+            let (rc_ok, _) = run_hook(
+                &wt.join(".claude/hooks/sensitive-guard.sh"),
+                &[],
+                &wt,
+                &home,
+                Some(&ext_target),
+                &clean_payload,
+            );
+            assert_eq!(rc_ok, 0);
+            let (rc_blk, _) = run_hook(
+                &wt.join(".claude/hooks/sensitive-guard.sh"),
+                &[],
+                &wt,
+                &home,
+                Some(&ext_target),
+                &leak_payload,
+            );
+            assert_eq!(rc_blk, 2);
+
+            // C2/C3b: Delete BOTH `CARGO_TARGET_DIR` AND the entire worktree; cached binary remains executable
+            // and `.claude/settings.json` fallback outside the deleted worktree still enforces the guard.
+            fs::remove_dir_all(&ext_target).unwrap();
+            let (rc_hook_cached, _) = run_hook(
+                &wt.join(".claude/hooks/sensitive-guard.sh"),
+                &[],
+                &wt,
+                &home,
+                None,
+                &clean_payload,
+            );
+            assert_eq!(rc_hook_cached, 0);
+
+            fs::remove_dir_all(&wt).unwrap();
+            assert!(
+                cache_bin.is_file(),
+                "cached klaw-gov must survive worktree and CARGO_TARGET_DIR deletion"
+            );
+            let outside_cwd = td.join("outside-cwd");
+            fs::create_dir_all(&outside_cwd).unwrap();
+            let outside_clean = serde_json::json!({
+                "cwd": outside_cwd,
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"}
+            })
+            .to_string();
+            let outside_leak = serde_json::json!({
+                "cwd": outside_cwd,
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh pr comment 33 -b 'CACHE_SECRET_99'"}
+            })
+            .to_string();
+            let (rc_set_ok, _) = run_hook(
+                Path::new("/bin/sh"),
+                &["-c", &format!("exec {settings_cmd}")],
+                &outside_cwd,
+                &home,
+                None,
+                &outside_clean,
+            );
+            assert_eq!(rc_set_ok, 0);
+            let (rc_set_blk, _) = run_hook(
+                Path::new("/bin/sh"),
+                &["-c", &format!("exec {settings_cmd}")],
+                &outside_cwd,
+                &home,
+                None,
+                &outside_leak,
+            );
+            assert_eq!(rc_set_blk, 2);
+
+            // C4 (Cue blk-2 negative control): isolated empty HOME + no target/ + minimal PATH fails closed with exit 2.
+            let bare_wt = td.join("bare-wt");
+            let empty_home = td.join("empty-home");
+            fs::create_dir_all(bare_wt.join(".claude/hooks")).unwrap();
+            fs::create_dir_all(&empty_home).unwrap();
+            fs::write(bare_wt.join(".claude/hooks/sensitive-guard.sh"), &hook_src).unwrap();
+            fs::set_permissions(
+                bare_wt.join(".claude/hooks/sensitive-guard.sh"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let (rc_missing, err_missing) = run_hook(
+                &bare_wt.join(".claude/hooks/sensitive-guard.sh"),
+                &[],
+                &bare_wt,
+                &empty_home,
+                None,
+                &clean_payload,
+            );
+            assert_eq!(rc_missing, 2);
+            assert!(
+                err_missing.contains("klaw-gov binary not found"),
+                "unexpected missing-binary error: {err_missing}"
+            );
+
+            let _ = fs::remove_dir_all(&td);
+        }
+    }
 }
