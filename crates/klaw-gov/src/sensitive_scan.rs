@@ -14616,9 +14616,9 @@ mod tests {
         cargo: &OsStr,
     ) -> PathBuf {
         let exe = std::env::current_exe().expect("current test executable path");
-        let (profile_dir_opt, profile) = match resolve_test_exe_profile_dir(&exe) {
-            Some((dir, prof)) => (Some(dir), prof),
-            None => (None, "debug"),
+        let profile = match resolve_test_exe_profile_dir(&exe) {
+            Some((_, prof)) => prof,
+            None => "debug",
         };
         let mut errors: Vec<String> = Vec::new();
         // validNB1: never trust an existing `<profile_dir>/klaw-gov` (nor any
@@ -14626,21 +14626,20 @@ mod tests {
         // stale or planted fake `exit 0` binary is reused as-is. Wipe the
         // package's artifacts and recompile `klaw-gov` from the current source
         // tree, then use the executable path cargo reports in its JSON output.
-        if let Some(ref profile_dir) = profile_dir_opt {
-            if let Some(target_dir) = profile_dir.parent() {
-                match cargo_clean_klaw_gov(repo_root, target_dir, cargo) {
-                    Ok(()) => match build_fresh_klaw_gov_bin(repo_root, target_dir, profile, cargo)
-                    {
-                        Ok(built) => return built,
-                        Err(e) => errors.push(e),
-                    },
-                    Err(e) => errors.push(e),
-                }
-            }
-        }
-        // Fallback for layouts without a deps/build profile dir or a failed
-        // active-target rebuild: compile fresh in an isolated scratch target dir.
+        // The clean/build runs in an isolated scratch target dir: cleaning the
+        // active test target dir would delete sibling test binaries that cargo
+        // still has to run after the unit tests (e.g. the develop
+        // `tests/mention_audit_repo_cli.rs` integration test, PR #34).
         let fresh_target = scratch_dir.join("ondemand-target");
+        match cargo_clean_klaw_gov(repo_root, &fresh_target, cargo) {
+            Ok(()) => match build_fresh_klaw_gov_bin(repo_root, &fresh_target, profile, cargo) {
+                Ok(built) => return built,
+                Err(e) => errors.push(e),
+            },
+            Err(e) => errors.push(e),
+        }
+        // Fallback for a failed clean/build in the isolated target dir: clear it
+        // and compile fresh once more.
         match fs::remove_dir_all(&fresh_target) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -14710,17 +14709,28 @@ mod tests {
                 .unwrap()
                 .to_string();
 
-            // validNB1 regression: overwrite `<profile_dir>/klaw-gov` in place with a fake
-            // `exit 0` script (as `cp`/shell redirection would, which also corrupts cargo's
-            // hardlinked artifact). The resolver must wipe it via `cargo clean` and return
-            // a freshly compiled binary.
-            let (planted_dir, _) = resolve_test_exe_profile_dir(
-                &std::env::current_exe().expect("current test executable path"),
-            )
-            .expect("test executable must live under deps/ or build/");
+            // validNB1 regression: pre-seed the resolver's isolated target dir with a
+            // stale `<profile_dir>/klaw-gov` fake `exit 0` script (as `cp`/shell
+            // redirection would, which also corrupts cargo's hardlinked artifact).
+            // The resolver must wipe it via `cargo clean` and return a freshly
+            // compiled binary. The clean/build must NOT touch the active test target
+            // dir: that would delete sibling test binaries cargo still has to run
+            // (e.g. `tests/mention_audit_repo_cli.rs`, PR #34).
+            let fresh_target = td.join("ondemand-target");
+            let planted_dir = fresh_target.join("debug");
+            fs::create_dir_all(&planted_dir).unwrap();
             let planted_fake = planted_dir.join("klaw-gov");
             fs::write(&planted_fake, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(&planted_fake, fs::Permissions::from_mode(0o755)).unwrap();
+            let active_profile_dir = resolve_test_exe_profile_dir(
+                &std::env::current_exe().expect("current test executable path"),
+            )
+            .expect("test executable must live under deps/ or build/")
+            .0;
+            let active_target_dir = active_profile_dir
+                .parent()
+                .expect("profile dir must have a target dir parent")
+                .to_path_buf();
 
             // validNB1 trace: record every cargo invocation so the test proves the
             // resolver really runs `cargo clean -p klaw-gov --target-dir <active>`
@@ -14762,7 +14772,13 @@ mod tests {
             assert_eq!(
                 fs::canonicalize(&real_gov).unwrap(),
                 fs::canonicalize(&planted_fake).unwrap(),
-                "fresh build must replace the planted stale binary at the profile dir"
+                "fresh build must replace the planted stale binary at the isolated profile dir"
+            );
+            assert!(
+                !real_gov.starts_with(&active_target_dir),
+                "build must stay in the isolated scratch target dir {}, not the active target dir {}",
+                fresh_target.display(),
+                active_target_dir.display()
             );
             let planted_after = fs::read(&planted_fake).unwrap();
             assert!(
@@ -14794,9 +14810,6 @@ mod tests {
                 clean_idx < build_idx,
                 "`cargo clean -p klaw-gov` must run before the fresh build; cargo trace: {trace:?}"
             );
-            let active_target_dir = planted_dir
-                .parent()
-                .expect("profile dir must have a target dir parent");
             for (label, line) in [
                 ("clean", invocations[clean_idx]),
                 ("build", invocations[build_idx]),
@@ -14810,9 +14823,9 @@ mod tests {
                 }
                 assert_eq!(
                     target_arg.map(PathBuf::from),
-                    Some(active_target_dir.to_path_buf()),
-                    "{label} must target the active profile dir parent {}; cargo trace: {trace:?}",
-                    active_target_dir.display()
+                    Some(fresh_target.clone()),
+                    "{label} must target the isolated scratch target dir {}; cargo trace: {trace:?}",
+                    fresh_target.display()
                 );
             }
 
