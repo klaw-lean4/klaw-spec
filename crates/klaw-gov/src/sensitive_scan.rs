@@ -14389,71 +14389,170 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn resolve_or_build_klaw_gov_bin(repo_root: &Path, scratch_dir: &Path) -> PathBuf {
-        if let Some(p) = std::env::var_os("CARGO_BIN_EXE_klaw-gov").map(PathBuf::from) {
-            if p.is_file() {
-                return p;
-            }
+    fn build_fresh_klaw_gov_bin(
+        repo_root: &Path,
+        target_dir: &Path,
+        profile: &str,
+        cargo: &OsStr,
+    ) -> Result<PathBuf, String> {
+        let mut cmd = Command::new(cargo);
+        cmd.args([
+            "build",
+            "--locked",
+            "-p",
+            "klaw-gov",
+            "--bin",
+            "klaw-gov",
+            "--message-format=json-render-diagnostics",
+        ]);
+        if profile == "release" {
+            cmd.arg("--release");
         }
+        cmd.arg("--target-dir")
+            .arg(target_dir)
+            .current_dir(repo_root)
+            .env_remove("CARGO_TARGET_DIR");
+        let out = cmd.output().map_err(|e| {
+            format!(
+                "failed to spawn cargo `{}` (target_dir={}): {e}",
+                cargo.to_string_lossy(),
+                target_dir.display()
+            )
+        })?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let diag = format!(
+            "status={} exit_code={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out.status,
+            out.status.code(),
+            stdout,
+            stderr
+        );
+        if !out.status.success() {
+            return Err(format!("cargo build --bin klaw-gov failed: {diag}"));
+        }
+        let executable = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|msg| {
+                if msg.get("reason")?.as_str()? != "compiler-artifact" {
+                    return None;
+                }
+                let target = msg.get("target")?;
+                if target.get("name")?.as_str()? != "klaw-gov" {
+                    return None;
+                }
+                let is_bin = target
+                    .get("kind")?
+                    .as_array()?
+                    .iter()
+                    .any(|k| k.as_str() == Some("bin"));
+                if !is_bin {
+                    return None;
+                }
+                msg.get("executable")?.as_str().map(PathBuf::from)
+            })
+            .ok_or_else(|| {
+                format!("cargo build reported no klaw-gov executable artifact: {diag}")
+            })?;
+        if !executable.is_file() {
+            return Err(format!(
+                "cargo reported klaw-gov executable {} but it is missing: {diag}",
+                executable.display()
+            ));
+        }
+        Ok(executable)
+    }
+
+    #[cfg(unix)]
+    fn resolve_or_build_klaw_gov_bin(repo_root: &Path, scratch_dir: &Path) -> PathBuf {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        resolve_or_build_klaw_gov_bin_with_cargo(repo_root, scratch_dir, &cargo)
+    }
+
+    #[cfg(unix)]
+    fn cargo_clean_klaw_gov(
+        repo_root: &Path,
+        target_dir: &Path,
+        cargo: &OsStr,
+    ) -> Result<(), String> {
+        let mut cmd = Command::new(cargo);
+        cmd.args(["clean", "--locked", "-p", "klaw-gov"]);
+        cmd.arg("--target-dir")
+            .arg(target_dir)
+            .current_dir(repo_root)
+            .env_remove("CARGO_TARGET_DIR");
+        let out = cmd.output().map_err(|e| {
+            format!(
+                "failed to spawn cargo clean `{}` (target_dir={}): {e}",
+                cargo.to_string_lossy(),
+                target_dir.display()
+            )
+        })?;
+        if !out.status.success() {
+            return Err(format!(
+                "cargo clean -p klaw-gov failed: status={} exit_code={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                out.status,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn resolve_or_build_klaw_gov_bin_with_cargo(
+        repo_root: &Path,
+        scratch_dir: &Path,
+        cargo: &OsStr,
+    ) -> PathBuf {
         let exe = std::env::current_exe().expect("current test executable path");
         let (profile_dir_opt, profile) = match resolve_test_exe_profile_dir(&exe) {
             Some((dir, prof)) => (Some(dir), prof),
             None => (None, "debug"),
         };
+        let mut errors: Vec<String> = Vec::new();
+        // validNB1: never trust an existing `<profile_dir>/klaw-gov` (nor any
+        // pre-existing cargo artifact): cargo does not checksum artifacts, so a
+        // stale or planted fake `exit 0` binary is reused as-is. Wipe the
+        // package's artifacts and recompile `klaw-gov` from the current source
+        // tree, then use the executable path cargo reports in its JSON output.
         if let Some(ref profile_dir) = profile_dir_opt {
-            let cand = profile_dir.join("klaw-gov");
-            if cand.is_file() {
-                return cand;
+            if let Some(target_dir) = profile_dir.parent() {
+                match cargo_clean_klaw_gov(repo_root, target_dir, cargo) {
+                    Ok(()) => match build_fresh_klaw_gov_bin(repo_root, target_dir, profile, cargo)
+                    {
+                        Ok(built) => return built,
+                        Err(e) => errors.push(e),
+                    },
+                    Err(e) => errors.push(e),
+                }
             }
         }
-        let target_dir = profile_dir_opt
-            .as_ref()
-            .filter(|d| d.file_name().and_then(|n| n.to_str()) == Some(profile))
-            .and_then(|d| d.parent().map(Path::to_path_buf))
-            .or_else(|| {
-                std::env::var_os("CARGO_TARGET_DIR")
-                    .filter(|v| !v.is_empty())
-                    .map(|v| {
-                        let p = PathBuf::from(v);
-                        if p.is_absolute() {
-                            p
-                        } else {
-                            repo_root.join(p)
-                        }
-                    })
-            })
-            .unwrap_or_else(|| scratch_dir.join("ondemand-target"));
-
-        let build_in = |tdir: &Path| -> Option<PathBuf> {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let mut cmd = Command::new(cargo);
-            cmd.args(["build", "--locked", "-p", "klaw-gov", "--bin", "klaw-gov"]);
-            if profile == "release" {
-                cmd.arg("--release");
-            }
-            cmd.arg("--target-dir")
-                .arg(tdir)
-                .current_dir(repo_root)
-                .env_remove("CARGO_TARGET_DIR");
-            let out = cmd.output().ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let built = tdir.join(profile).join("klaw-gov");
-            built.is_file().then_some(built)
-        };
-
-        if let Some(built) = build_in(&target_dir) {
-            return built;
+        // Fallback for layouts without a deps/build profile dir or a failed
+        // active-target rebuild: compile fresh in an isolated scratch target dir.
+        let fresh_target = scratch_dir.join("ondemand-target");
+        match fs::remove_dir_all(&fresh_target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errors.push(format!(
+                "failed to clear fresh build dir {}: {e}",
+                fresh_target.display()
+            )),
         }
-        let fallback_td = scratch_dir.join("ondemand-target");
-        build_in(&fallback_td).unwrap_or_else(|| {
-            panic!(
-                "failed to locate or build klaw-gov binary (target_dir={}, fallback={})",
-                target_dir.display(),
-                fallback_td.display()
-            )
-        })
+        match build_fresh_klaw_gov_bin(repo_root, &fresh_target, profile, cargo) {
+            Ok(built) => built,
+            Err(e) => {
+                errors.push(e);
+                panic!(
+                    "failed to build fresh klaw-gov binary (repo_root={}, profile={}):\n{}",
+                    repo_root.display(),
+                    profile,
+                    errors.join("\n")
+                )
+            }
+        }
     }
 
     #[test]
@@ -14503,11 +14602,34 @@ mod tests {
                 .unwrap()
                 .to_string();
 
+            // validNB1 regression: overwrite `<profile_dir>/klaw-gov` in place with a fake
+            // `exit 0` script (as `cp`/shell redirection would, which also corrupts cargo's
+            // hardlinked artifact). The resolver must wipe it via `cargo clean` and return
+            // a freshly compiled binary.
+            let (planted_dir, _) = resolve_test_exe_profile_dir(
+                &std::env::current_exe().expect("current test executable path"),
+            )
+            .expect("test executable must live under deps/ or build/");
+            let planted_fake = planted_dir.join("klaw-gov");
+            fs::write(&planted_fake, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&planted_fake, fs::Permissions::from_mode(0o755)).unwrap();
+
             let real_gov = resolve_or_build_klaw_gov_bin(repo_root, &td);
             assert!(
                 real_gov.is_file(),
                 "expected built klaw-gov binary at {}",
                 real_gov.display()
+            );
+            let real_bytes = fs::read(&real_gov).unwrap();
+            assert!(
+                real_bytes.len() > 1_000_000 && !real_bytes.starts_with(b"#!"),
+                "resolver reused the planted fake `exit 0` script at {} instead of a fresh build",
+                real_gov.display()
+            );
+            assert_eq!(
+                fs::canonicalize(&real_gov).unwrap(),
+                fs::canonicalize(&planted_fake).unwrap(),
+                "fresh build must replace the planted stale binary at the profile dir"
             );
 
             let wt = td.join("ephemeral-wt");
@@ -14733,6 +14855,55 @@ mod tests {
             assert!(
                 err_missing.contains("klaw-gov binary not found"),
                 "unexpected missing-binary error: {err_missing}"
+            );
+
+            let _ = fs::remove_dir_all(&td);
+        }
+    }
+
+    #[test]
+    fn inv10_issue33_validnb2_fresh_build_failure_reports_status_and_streams() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use std::panic::{catch_unwind, AssertUnwindSafe};
+
+            let td = temp_dir("validnb2_build_diag");
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap();
+            let stub_dir = td.join("stub-bin");
+            fs::create_dir_all(&stub_dir).unwrap();
+            let stub_cargo = stub_dir.join("cargo-fail");
+            fs::write(
+                &stub_cargo,
+                "#!/bin/sh\nif [ \"$1\" = \"clean\" ]; then exit 0; fi\necho STUB_BUILD_STDOUT_DIAG\necho STUB_BUILD_STDERR_DIAG >&2\nexit 7\n",
+            )
+            .unwrap();
+            fs::set_permissions(&stub_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                resolve_or_build_klaw_gov_bin_with_cargo(repo_root, &td, stub_cargo.as_os_str())
+            }))
+            .expect_err("failing fresh build must panic");
+            let msg = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            assert!(
+                msg.contains("exit status: 7") || msg.contains("exit_code=Some(7)"),
+                "panic message must include the failing exit status: {msg}"
+            );
+            assert!(
+                msg.contains("STUB_BUILD_STDOUT_DIAG"),
+                "panic message must include cargo stdout: {msg}"
+            );
+            assert!(
+                msg.contains("STUB_BUILD_STDERR_DIAG"),
+                "panic message must include cargo stderr: {msg}"
             );
 
             let _ = fs::remove_dir_all(&td);
