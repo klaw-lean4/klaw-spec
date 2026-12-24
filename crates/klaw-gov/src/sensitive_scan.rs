@@ -14372,12 +14372,118 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    fn resolve_test_exe_profile_dir(exe: &Path) -> Option<(PathBuf, &'static str)> {
+        let marker_dir = exe.ancestors().find(|d| {
+            matches!(
+                d.file_name().and_then(|n| n.to_str()),
+                Some("deps" | "build")
+            )
+        })?;
+        let profile_dir = marker_dir.parent()?.to_path_buf();
+        let profile = match profile_dir.file_name().and_then(|n| n.to_str()) {
+            Some("release") => "release",
+            _ => "debug",
+        };
+        Some((profile_dir, profile))
+    }
+
+    #[cfg(unix)]
+    fn resolve_or_build_klaw_gov_bin(repo_root: &Path, scratch_dir: &Path) -> PathBuf {
+        if let Some(p) = std::env::var_os("CARGO_BIN_EXE_klaw-gov").map(PathBuf::from) {
+            if p.is_file() {
+                return p;
+            }
+        }
+        let exe = std::env::current_exe().expect("current test executable path");
+        let (profile_dir_opt, profile) = match resolve_test_exe_profile_dir(&exe) {
+            Some((dir, prof)) => (Some(dir), prof),
+            None => (None, "debug"),
+        };
+        if let Some(ref profile_dir) = profile_dir_opt {
+            let cand = profile_dir.join("klaw-gov");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        let target_dir = profile_dir_opt
+            .as_ref()
+            .filter(|d| d.file_name().and_then(|n| n.to_str()) == Some(profile))
+            .and_then(|d| d.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                std::env::var_os("CARGO_TARGET_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        let p = PathBuf::from(v);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            repo_root.join(p)
+                        }
+                    })
+            })
+            .unwrap_or_else(|| scratch_dir.join("ondemand-target"));
+
+        let build_in = |tdir: &Path| -> Option<PathBuf> {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let mut cmd = Command::new(cargo);
+            cmd.args(["build", "--locked", "-p", "klaw-gov", "--bin", "klaw-gov"]);
+            if profile == "release" {
+                cmd.arg("--release");
+            }
+            cmd.arg("--target-dir")
+                .arg(tdir)
+                .current_dir(repo_root)
+                .env_remove("CARGO_TARGET_DIR");
+            let out = cmd.output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let built = tdir.join(profile).join("klaw-gov");
+            built.is_file().then_some(built)
+        };
+
+        if let Some(built) = build_in(&target_dir) {
+            return built;
+        }
+        let fallback_td = scratch_dir.join("ondemand-target");
+        build_in(&fallback_td).unwrap_or_else(|| {
+            panic!(
+                "failed to locate or build klaw-gov binary (target_dir={}, fallback={})",
+                target_dir.display(),
+                fallback_td.display()
+            )
+        })
+    }
+
     #[test]
     fn inv10_issue33_validnb1_check_sh_cargo_target_dir_and_atomic_cache_copy() {
         #[cfg(unix)]
         {
             use std::io::Write;
             use std::os::unix::fs::PermissionsExt;
+
+            assert_eq!(
+                resolve_test_exe_profile_dir(Path::new(
+                    "/tmp/klaw-spec-pr33-target/debug/build/klaw-gov/9f01a2b3/out/klaw_gov-9f01a2b3"
+                )),
+                Some((PathBuf::from("/tmp/klaw-spec-pr33-target/debug"), "debug"))
+            );
+            assert_eq!(
+                resolve_test_exe_profile_dir(Path::new(
+                    "/tmp/klaw-spec-pr33-target/release/build/klaw-gov/9f01a2b3/out/klaw_gov-9f01a2b3"
+                )),
+                Some((
+                    PathBuf::from("/tmp/klaw-spec-pr33-target/release"),
+                    "release"
+                ))
+            );
+            assert_eq!(
+                resolve_test_exe_profile_dir(Path::new(
+                    "/tmp/klaw-spec-pr33-target/debug/deps/klaw_gov-9f01a2b3"
+                )),
+                Some((PathBuf::from("/tmp/klaw-spec-pr33-target/debug"), "debug"))
+            );
 
             let td = temp_dir("validnb1_cache_bin");
             let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -14397,19 +14503,7 @@ mod tests {
                 .unwrap()
                 .to_string();
 
-            let real_gov = {
-                let mut cur = std::env::current_exe().unwrap();
-                cur.pop();
-                if cur.ends_with("deps") {
-                    cur.pop();
-                }
-                let cand = cur.join("klaw-gov");
-                if cand.is_file() {
-                    cand
-                } else {
-                    repo_root.join("target/debug/klaw-gov")
-                }
-            };
+            let real_gov = resolve_or_build_klaw_gov_bin(repo_root, &td);
             assert!(
                 real_gov.is_file(),
                 "expected built klaw-gov binary at {}",
