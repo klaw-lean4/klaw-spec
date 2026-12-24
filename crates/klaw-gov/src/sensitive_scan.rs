@@ -14465,12 +14465,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn resolve_or_build_klaw_gov_bin(repo_root: &Path, scratch_dir: &Path) -> PathBuf {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        resolve_or_build_klaw_gov_bin_with_cargo(repo_root, scratch_dir, &cargo)
-    }
-
-    #[cfg(unix)]
     fn cargo_clean_klaw_gov(
         repo_root: &Path,
         target_dir: &Path,
@@ -14614,7 +14608,32 @@ mod tests {
             fs::write(&planted_fake, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(&planted_fake, fs::Permissions::from_mode(0o755)).unwrap();
 
-            let real_gov = resolve_or_build_klaw_gov_bin(repo_root, &td);
+            // validNB1 trace: record every cargo invocation so the test proves the
+            // resolver really runs `cargo clean -p klaw-gov --target-dir <active>`
+            // before `cargo build ... --bin klaw-gov`. Cargo can rebuild the stale
+            // artifact on its own, so only the call order separates a real clean
+            // from a no-op/skipped clean mutant.
+            let trace_dir = td.join("cargo-trace");
+            fs::create_dir_all(&trace_dir).unwrap();
+            let trace_log = trace_dir.join("invocations.log");
+            let real_cargo = std::env::var_os("CARGO")
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("cargo"));
+            let trace_cargo = trace_dir.join("cargo-trace.sh");
+            fs::write(
+                &trace_cargo,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                    trace_log.display(),
+                    real_cargo.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&trace_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let real_gov =
+                resolve_or_build_klaw_gov_bin_with_cargo(repo_root, &td, trace_cargo.as_os_str());
             assert!(
                 real_gov.is_file(),
                 "expected built klaw-gov binary at {}",
@@ -14631,6 +14650,57 @@ mod tests {
                 fs::canonicalize(&planted_fake).unwrap(),
                 "fresh build must replace the planted stale binary at the profile dir"
             );
+            let planted_after = fs::read(&planted_fake).unwrap();
+            assert!(
+                planted_after.len() > 1_000_000 && !planted_after.starts_with(b"#!"),
+                "planted stale exit-0 script must not survive at {}",
+                planted_fake.display()
+            );
+            let trace = fs::read_to_string(&trace_log).unwrap_or_default();
+            let invocations: Vec<&str> = trace.lines().collect();
+            let clean_idx = invocations.iter().position(|l| {
+                l.split_whitespace().next() == Some("clean")
+                    && l.contains("-p klaw-gov")
+                    && l.contains("--locked")
+                    && l.contains("--target-dir")
+            });
+            let build_idx = invocations.iter().position(|l| {
+                l.split_whitespace().next() == Some("build")
+                    && l.contains("-p klaw-gov")
+                    && l.contains("--bin klaw-gov")
+                    && l.contains("--locked")
+            });
+            let clean_idx = clean_idx.unwrap_or_else(|| {
+                panic!("resolver did not run `cargo clean --locked -p klaw-gov --target-dir <active>` before building; cargo trace: {trace:?}")
+            });
+            let build_idx = build_idx.unwrap_or_else(|| {
+                panic!("resolver did not run `cargo build --locked -p klaw-gov --bin klaw-gov`; cargo trace: {trace:?}")
+            });
+            assert!(
+                clean_idx < build_idx,
+                "`cargo clean -p klaw-gov` must run before the fresh build; cargo trace: {trace:?}"
+            );
+            let active_target_dir = planted_dir
+                .parent()
+                .expect("profile dir must have a target dir parent");
+            for (label, line) in [
+                ("clean", invocations[clean_idx]),
+                ("build", invocations[build_idx]),
+            ] {
+                let mut tokens = line.split_whitespace();
+                let mut target_arg = None;
+                while let Some(tok) = tokens.next() {
+                    if tok == "--target-dir" {
+                        target_arg = tokens.next();
+                    }
+                }
+                assert_eq!(
+                    target_arg.map(PathBuf::from),
+                    Some(active_target_dir.to_path_buf()),
+                    "{label} must target the active profile dir parent {}; cargo trace: {trace:?}",
+                    active_target_dir.display()
+                );
+            }
 
             let wt = td.join("ephemeral-wt");
             let home = td.join("home");
