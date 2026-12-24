@@ -23,7 +23,7 @@ fn main() {
         "deps-check" => deps_check::run(),
         "supply-chain-check" => supply_chain::run(&args[1..]),
         "mention-audit" => mention_audit::run(&args[1..]),
-        "sensitive-guard" => sensitive_scan::run_guard(),
+        "sensitive-guard" => sensitive_scan::run_guard(&args[1..]),
         other => {
             eprintln!("klaw-gov: unknown subcommand `{other}`");
             2
