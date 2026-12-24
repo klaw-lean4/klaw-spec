@@ -6713,8 +6713,152 @@ fn curl_payload_option(tok: &str) -> Option<(CurlPayloadKind, Option<String>)> {
     None
 }
 
+/// Outcome of locating the default curlrc file that a `curl` invocation reads
+/// when no leading `-q`/`--disable` turns it off.
+enum CurlDefaultConfig {
+    /// The first curl parameter is `-q`/`--disable`; no default curlrc is read.
+    Disabled,
+    /// Default curlrc locations were resolvable and none of them exists.
+    Absent,
+    /// The first existing default curlrc file (curl reads only the first hit).
+    Present(PathBuf),
+    /// The default curlrc location cannot be established; fail closed.
+    Unresolved(String),
+}
+
+/// Value of an environment variable that selects the default curlrc location,
+/// preferring command-scoped assignments over the inherited shell and process
+/// environment.
+enum CurlRcEnv {
+    Unset,
+    Literal(String),
+    Dynamic,
+}
+
+/// True when the very first parameter passed to `curl` turns off the default
+/// curlrc file: `-q`, `--disable`, or a short-option cluster starting with `q`
+/// (for example `-qs`). Only the first parameter has this effect in curl.
+fn curl_default_config_disabled(cmd_words: &[ResolvedWord], cmd_start: usize) -> bool {
+    let Some(first) = cmd_words.get(cmd_start + 1) else {
+        return false;
+    };
+    let t = first.text.as_str();
+    if t == "--disable" {
+        return true;
+    }
+    match t.strip_prefix('-') {
+        Some(rest) if !rest.is_empty() && !rest.starts_with('-') => rest.starts_with('q'),
+        _ => false,
+    }
+}
+
+fn curl_rc_env_var(
+    name: &str,
+    seg_env: &std::collections::BTreeMap<String, VarVal>,
+    prefix: &PrefixScan,
+) -> CurlRcEnv {
+    if let Some((_, _, v)) = prefix
+        .assign_indices
+        .iter()
+        .rev()
+        .find(|(_, k, _)| k == name)
+    {
+        return if v.is_empty() {
+            CurlRcEnv::Unset
+        } else {
+            CurlRcEnv::Literal(v.clone())
+        };
+    }
+    if prefix.dynamic_assign_indices.iter().any(|(_, k)| k == name) {
+        return CurlRcEnv::Dynamic;
+    }
+    match seg_env.get(name) {
+        Some(VarVal::Literal(v)) => {
+            if v.is_empty() {
+                CurlRcEnv::Unset
+            } else {
+                CurlRcEnv::Literal(v.clone())
+            }
+        }
+        Some(VarVal::Unset) => CurlRcEnv::Unset,
+        Some(_) => CurlRcEnv::Dynamic,
+        None => match std::env::var(name) {
+            Ok(v) if v.is_empty() => CurlRcEnv::Unset,
+            Ok(v) => CurlRcEnv::Literal(v),
+            Err(std::env::VarError::NotPresent) => CurlRcEnv::Unset,
+            Err(std::env::VarError::NotUnicode(_)) => CurlRcEnv::Dynamic,
+        },
+    }
+}
+
+/// Locates the default curlrc that curl would read for this invocation.
+/// curl searches `$CURL_HOME/.curlrc`, `$XDG_CONFIG_HOME/curlrc`, `$HOME/.curlrc`
+/// in order and reads only the first existing file; empty variables fall through
+/// to the next location. This also checks the dot-file spelling under
+/// `XDG_CONFIG_HOME` conservatively.
+fn resolve_curl_default_config(
+    cmd_words: &[ResolvedWord],
+    cmd_start: usize,
+    seg_env: &std::collections::BTreeMap<String, VarVal>,
+    prefix: &PrefixScan,
+    cwd: &Path,
+    cwd_known: bool,
+    home: &Path,
+) -> CurlDefaultConfig {
+    if curl_default_config_disabled(cmd_words, cmd_start) {
+        return CurlDefaultConfig::Disabled;
+    }
+    let candidates = [
+        ("CURL_HOME", ".curlrc"),
+        ("XDG_CONFIG_HOME", "curlrc"),
+        ("XDG_CONFIG_HOME", ".curlrc"),
+        ("HOME", ".curlrc"),
+    ];
+    let mut any_location = false;
+    for (var, file) in candidates {
+        match curl_rc_env_var(var, seg_env, prefix) {
+            CurlRcEnv::Unset => continue,
+            CurlRcEnv::Dynamic => {
+                return CurlDefaultConfig::Unresolved(format!(
+                    "curl default config location ({var}) uses dynamic substitution or unresolved variable (fail closed)"
+                ));
+            }
+            CurlRcEnv::Literal(base) => {
+                any_location = true;
+                let raw = if base.ends_with('/') {
+                    format!("{base}{file}")
+                } else {
+                    format!("{base}/{file}")
+                };
+                let full = match expand_path(&raw, cwd, home, cwd_known) {
+                    Ok(p) => p,
+                    Err(e) => return CurlDefaultConfig::Unresolved(e),
+                };
+                match fs::metadata(&full) {
+                    Ok(_) => return CurlDefaultConfig::Present(full),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        return CurlDefaultConfig::Unresolved(
+                            "curl default config file cannot be inspected (fail closed)"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if any_location {
+        CurlDefaultConfig::Absent
+    } else {
+        CurlDefaultConfig::Unresolved(
+            "curl default config location cannot be determined (fail closed)".to_string(),
+        )
+    }
+}
+
 /// True when a `curl` invocation sends outbound payload data (body/form/upload) or
-/// reads its request from a config source (`-K`/`--config`).
+/// reads an explicit config source (`-K`/`--config`). Reading an implicit default
+/// curlrc is decided alongside this at the call site.
 fn curl_command_sends_data(cmd_words: &[ResolvedWord], cmd_start: usize) -> bool {
     let mut j = cmd_start + 1;
     while j < cmd_words.len() {
@@ -6909,6 +7053,7 @@ fn collect_curl_payload_ref(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_curl_payload_files(
     cmd_words: &[ResolvedWord],
     cmd_start: usize,
@@ -6916,6 +7061,8 @@ fn collect_curl_payload_files(
     eff_cwd_known: bool,
     home: &Path,
     incoming_pipe: Option<&Option<String>>,
+    seg_env: &std::collections::BTreeMap<String, VarVal>,
+    prefix: &PrefixScan,
     state: &mut ShellEvalState,
 ) {
     let mut j = cmd_start + 1;
@@ -6970,6 +7117,39 @@ fn collect_curl_payload_files(
             continue;
         }
         j += 1;
+    }
+    // Implicit curlrc: curl reads the default config file unless the first
+    // parameter is `-q`/`--disable`. Its entries are scanned like `-K` config.
+    match resolve_curl_default_config(
+        cmd_words,
+        cmd_start,
+        seg_env,
+        prefix,
+        eff_cwd,
+        eff_cwd_known,
+        home,
+    ) {
+        CurlDefaultConfig::Disabled | CurlDefaultConfig::Absent => {}
+        CurlDefaultConfig::Unresolved(reason) => state.push_hit(reason),
+        CurlDefaultConfig::Present(path) => {
+            let path_str = path.to_string_lossy().into_owned();
+            let (content, err_hit) =
+                read_file_with_staged(&path_str, eff_cwd, home, eff_cwd_known, &state.staged_files);
+            if let Some(reason) = err_hit {
+                state.push_hit(reason);
+            }
+            if let Some(content) = content {
+                collect_curl_config_text(
+                    &content,
+                    eff_cwd,
+                    eff_cwd_known,
+                    home,
+                    incoming_pipe,
+                    state,
+                    0,
+                );
+            }
+        }
     }
 }
 
@@ -10013,7 +10193,23 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                 );
             }
 
-            if prog == "curl" && curl_command_sends_data(&resolved_words, cmd_start) {
+            let reads_curl_default_config = prog == "curl"
+                && matches!(
+                    resolve_curl_default_config(
+                        &resolved_words,
+                        cmd_start,
+                        &seg_env,
+                        &prefix,
+                        &pre_cwd,
+                        pre_cwd_known,
+                        home,
+                    ),
+                    CurlDefaultConfig::Present(_) | CurlDefaultConfig::Unresolved(_)
+                );
+            if prog == "curl"
+                && (curl_command_sends_data(&resolved_words, cmd_start)
+                    || reads_curl_default_config)
+            {
                 break (
                     resolved_words,
                     seg_env,
@@ -10987,6 +11183,8 @@ fn eval_shell_into(cmd: &str, home: &Path, state: &mut ShellEvalState, depth: us
                 eff_cwd_known,
                 home,
                 incoming_pipe.as_ref(),
+                &seg_env,
+                &prefix,
                 state,
             );
         } else if is_gh && gh_subcmd == "variable" && gh_act == "set" {
@@ -15679,6 +15877,339 @@ mod tests {
             }
 
             let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    const CHILD_CURLRC_MODE_ENV: &str = "KLAW_GOV_TEST_CURLRC_CHILD_MODE";
+    const CHILD_CURLRC_PAT_ENV: &str = "KLAW_GOV_TEST_CURLRC_CHILD_PAT";
+    const CHILD_CURLRC_REPO_ENV: &str = "KLAW_GOV_TEST_CURLRC_CHILD_REPO";
+
+    #[test]
+    fn inv10_issue33_validnb_curlrc_implicit_config() {
+        // validNB1 (head c6dde6f1): curl reads the default curlrc
+        // ($CURL_HOME/.curlrc, $XDG_CONFIG_HOME/curlrc, $HOME/.curlrc) unless the
+        // first parameter is -q/--disable. Before this fix only explicit -K was
+        // scanned, so a default curlrc carrying a data marker was allowed (rc=0).
+        // Positives block, clean/absent curlrc and leading -q controls pass.
+        if let Ok(mode) = std::env::var(CHILD_CURLRC_MODE_ENV) {
+            with_isolated_local_patterns(|| {
+                let repo = PathBuf::from(std::env::var(CHILD_CURLRC_REPO_ENV).unwrap_or_default());
+                let pat = PathBuf::from(std::env::var(CHILD_CURLRC_PAT_ENV).unwrap_or_default());
+                let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+                let hits_for = |cmd: &str| {
+                    let val = serde_json::json!({
+                        "cwd": repo,
+                        "tool_name": "Bash",
+                        "tool_input": {"command": cmd}
+                    });
+                    guard_hits(&val, &home, Some(&pat))
+                };
+                match mode.as_str() {
+                    "curl_home_env" | "xdg_config_home_env" => {
+                        let hits = hits_for("curl -sS https://example.invalid");
+                        assert!(
+                            !hits.is_empty(),
+                            "ambient {mode} marker curlrc must block: {hits:?}"
+                        );
+                        assert!(
+                            hits_for("curl -q -sS https://example.invalid").is_empty(),
+                            "ambient {mode} with leading -q must pass"
+                        );
+                    }
+                    "no_home" => {
+                        let hits = hits_for("curl -sS https://example.invalid");
+                        assert!(
+                            hits.iter().any(|h| {
+                                h.contains("curl default config location cannot be determined")
+                            }),
+                            "missing HOME must fail closed: {hits:?}"
+                        );
+                    }
+                    other => panic!("unknown child mode: {other}"),
+                }
+            });
+            return;
+        }
+
+        with_isolated_local_patterns(|| {
+            let td = temp_dir("issue33_curlrc");
+            let repo = td.join("repo");
+            fs::create_dir_all(repo.join("scripts")).unwrap();
+            assert!(std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success());
+            let pat = td.join("pat.txt");
+            fs::write(&pat, "secret-local-marker\n").unwrap();
+            fs::write(
+                repo.join("clean.curlrc"),
+                "url = https://example.invalid\nsilent\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("marker.curlrc"),
+                "data = \"secret-local-marker\"\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("scripts/run_curl.sh"),
+                "#!/usr/bin/env bash\nset -e\ncurl -sS https://example.invalid\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("scripts/run_curl_q.sh"),
+                "#!/usr/bin/env bash\nset -e\ncurl -q -sS https://example.invalid\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("scripts/run_clean.sh"),
+                "#!/usr/bin/env bash\nset -e\necho clean\n",
+            )
+            .unwrap();
+
+            let mk_dir = |name: &str| {
+                let d = td.join(name);
+                fs::create_dir_all(&d).unwrap();
+                d
+            };
+            let home_empty = mk_dir("home_empty");
+            let home_clean = mk_dir("home_clean");
+            fs::write(
+                home_clean.join(".curlrc"),
+                "url = https://example.invalid\nsilent\n",
+            )
+            .unwrap();
+            let home_marker = mk_dir("home_marker");
+            fs::write(
+                home_marker.join(".curlrc"),
+                "data = \"secret-local-marker\"\n",
+            )
+            .unwrap();
+            let curl_home_marker = mk_dir("curl_home_marker");
+            fs::write(
+                curl_home_marker.join(".curlrc"),
+                "data = \"secret-local-marker\"\n",
+            )
+            .unwrap();
+            let curl_home_clean = mk_dir("curl_home_clean");
+            fs::write(
+                curl_home_clean.join(".curlrc"),
+                "url = https://example.invalid\n",
+            )
+            .unwrap();
+            let xdg_marker = mk_dir("xdg_marker");
+            fs::write(
+                xdg_marker.join("curlrc"),
+                "data = \"secret-local-marker\"\n",
+            )
+            .unwrap();
+            let xdg_dot_marker = mk_dir("xdg_dot_marker");
+            fs::write(
+                xdg_dot_marker.join(".curlrc"),
+                "data = \"secret-local-marker\"\n",
+            )
+            .unwrap();
+            let xdg_clean = mk_dir("xdg_clean");
+            fs::write(xdg_clean.join("curlrc"), "silent\n").unwrap();
+            let home_ref = mk_dir("home_ref");
+            fs::write(home_ref.join(".curlrc"), "data = @leak.txt\n").unwrap();
+            fs::write(home_ref.join("leak.txt"), "secret-local-marker\n").unwrap();
+            let home_nested = mk_dir("home_nested");
+            fs::write(home_nested.join(".curlrc"), "config = inner.curlrc\n").unwrap();
+            fs::write(
+                home_nested.join("inner.curlrc"),
+                "data = \"secret-local-marker\"\n",
+            )
+            .unwrap();
+            let home_upload = mk_dir("home_upload");
+            fs::write(home_upload.join(".curlrc"), "upload-file = leak.txt\n").unwrap();
+            fs::write(home_upload.join("leak.txt"), "secret-local-marker\n").unwrap();
+            let home_ip = mk_dir("home_ip");
+            let priv_ip = ["10", "0", "0", "7"].join(".");
+            fs::write(home_ip.join(".curlrc"), format!("data = \"{priv_ip}\"\n")).unwrap();
+            let home_comment = mk_dir("home_comment");
+            fs::write(home_comment.join(".curlrc"), "# comment only\n").unwrap();
+
+            let blocked = |home: &Path, cmd: &str| -> bool {
+                let val = serde_json::json!({
+                    "cwd": repo,
+                    "tool_name": "Bash",
+                    "tool_input": {"command": cmd}
+                });
+                !guard_hits(&val, home, Some(&pat)).is_empty()
+            };
+
+            // 1. Positives: default curlrc payload entries block without -K/-d on argv.
+            for (home, cmd) in [
+                (&home_marker, "curl -sS https://example.invalid"),
+                (&home_marker, "curl -sS -q https://example.invalid"),
+                (&home_marker, "curl -sq https://example.invalid"),
+                (
+                    &home_marker,
+                    "curl --no-disable -sS https://example.invalid",
+                ),
+                (
+                    &home_marker,
+                    "curl -sS https://example.invalid | head -c 100",
+                ),
+                (&home_marker, "bash -c 'curl -sS https://example.invalid'"),
+                (&home_ref, "curl -sS https://example.invalid"),
+                (&home_nested, "curl -sS https://example.invalid"),
+                (&home_upload, "curl -sS https://example.invalid"),
+                (&home_ip, "curl -sS https://example.invalid"),
+            ] {
+                assert!(
+                    blocked(home, cmd),
+                    "implicit curlrc payload must block: {cmd}"
+                );
+            }
+            // curl reads the default curlrc even when an explicit -K is also given.
+            assert!(blocked(
+                &home_marker,
+                "curl -sS -K clean.curlrc https://example.invalid"
+            ));
+
+            // 2. Negatives: leading -q/--disable (or a `-q...` cluster) skips the default curlrc;
+            //    explicit -K remains inspected.
+            for cmd in [
+                "curl -q -sS https://example.invalid",
+                "curl --disable https://example.invalid",
+                "curl -qs https://example.invalid",
+                "curl -q -sS -K clean.curlrc https://example.invalid",
+            ] {
+                assert!(
+                    !blocked(&home_marker, cmd),
+                    "leading -q/--disable must skip the default curlrc: {cmd}"
+                );
+            }
+            assert!(blocked(
+                &home_marker,
+                "curl -q -sS -K marker.curlrc https://example.invalid"
+            ));
+
+            // 3. Negatives: clean or absent default curlrc stays allowed.
+            for home in [&home_clean, &home_empty, &home_comment] {
+                assert!(
+                    !blocked(home, "curl -sS https://example.invalid"),
+                    "clean/absent default curlrc must pass: {}",
+                    home.display()
+                );
+            }
+            // Non-curl commands are unaffected by a marker curlrc.
+            assert!(!blocked(&home_marker, "echo clean command"));
+            assert!(!blocked(&home_marker, "gh pr comment 33 -b 'clean body'"));
+
+            // 4. Command-scoped CURL_HOME / XDG_CONFIG_HOME select the default curlrc;
+            //    the first existing file in curl's search order wins.
+            let ch_marker = curl_home_marker.display();
+            let ch_clean = curl_home_clean.display();
+            let xdg_m = xdg_marker.display();
+            let xdg_d = xdg_dot_marker.display();
+            let xdg_c = xdg_clean.display();
+            for (home, cmd) in [
+                (
+                    &home_empty,
+                    format!("CURL_HOME={ch_marker} curl -sS https://example.invalid"),
+                ),
+                (
+                    &home_clean,
+                    format!("CURL_HOME={ch_marker} curl -sS https://example.invalid"),
+                ),
+                (
+                    &home_empty,
+                    format!("XDG_CONFIG_HOME={xdg_m} curl -sS https://example.invalid"),
+                ),
+                (
+                    &home_empty,
+                    format!("XDG_CONFIG_HOME={xdg_d} curl -sS https://example.invalid"),
+                ),
+                (
+                    &home_empty,
+                    format!("env CURL_HOME={ch_marker} curl -sS https://example.invalid"),
+                ),
+            ] {
+                assert!(
+                    blocked(home, &cmd),
+                    "CURL_HOME/XDG_CONFIG_HOME marker curlrc must block: {cmd}"
+                );
+            }
+            for (home, cmd) in [
+                (
+                    &home_marker,
+                    format!("CURL_HOME={ch_marker} curl -q -sS https://example.invalid"),
+                ),
+                (
+                    &home_marker,
+                    format!("CURL_HOME={ch_clean} curl -sS https://example.invalid"),
+                ),
+                (
+                    &home_clean,
+                    format!("XDG_CONFIG_HOME={xdg_c} curl -sS https://example.invalid"),
+                ),
+            ] {
+                assert!(
+                    !blocked(home, &cmd),
+                    "clean CURL_HOME/XDG curlrc or leading -q must pass: {cmd}"
+                );
+            }
+
+            // 5. Trusted repo scripts, subshells and fail-closed dynamic locations.
+            assert!(blocked(&home_marker, "bash scripts/run_curl.sh"));
+            assert!(!blocked(&home_marker, "bash scripts/run_curl_q.sh"));
+            assert!(!blocked(&home_marker, "bash scripts/run_clean.sh"));
+            assert!(blocked(&home_marker, "(curl -sS https://example.invalid)"));
+            assert!(blocked(
+                &home_empty,
+                "CURL_HOME=$(mktemp -d) curl -sS https://example.invalid"
+            ));
+
+            // 6. Ambient process environment (CURL_HOME, XDG_CONFIG_HOME, missing HOME)
+            //    is covered in a child test process so no process env is mutated here.
+            let exe = std::env::current_exe().expect("test binary path");
+            let spawn_child = |mode: &str, home: Option<&Path>, envs: &[(&str, &Path)]| {
+                let mut c = Command::new(&exe);
+                c.args([
+                    "--exact",
+                    "sensitive_scan::tests::inv10_issue33_validnb_curlrc_implicit_config",
+                    "--nocapture",
+                ])
+                .current_dir(&repo)
+                .env_remove("KLAW_SENSITIVE_PATTERNS")
+                .env_remove("CURL_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("HOME")
+                .env(CHILD_CURLRC_MODE_ENV, mode)
+                .env(CHILD_CURLRC_PAT_ENV, &pat)
+                .env(CHILD_CURLRC_REPO_ENV, &repo);
+                if let Some(h) = home {
+                    c.env("HOME", h);
+                }
+                for (k, v) in envs {
+                    c.env(k, v);
+                }
+                let out = c.output().expect("spawn child test process");
+                assert!(
+                    out.status.success(),
+                    "child mode {mode} failed: stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            spawn_child(
+                "curl_home_env",
+                Some(&home_clean),
+                &[("CURL_HOME", &curl_home_marker)],
+            );
+            spawn_child(
+                "xdg_config_home_env",
+                Some(&home_clean),
+                &[("XDG_CONFIG_HOME", &xdg_marker)],
+            );
+            spawn_child("no_home", None, &[]);
+
+            let _ = fs::remove_dir_all(&td);
         });
     }
 }
