@@ -212,6 +212,7 @@ pub fn strip_non_mentions(body: &str) -> String {
             // 문단 경계에서는 인라인 코드 쌍을 이어 붙이지 않는다.
             // 인용 안에서 열린 펜스·미닫힘 주석도 인용과 함께 끝난다.
             inline_tick = None;
+            span_comment = false;
             quote_lazy = false;
             code_block = false;
             blank_before = true;
@@ -253,6 +254,7 @@ pub fn strip_non_mentions(body: &str) -> String {
                     quote_lazy = false;
                     if content.trim().is_empty() {
                         inline_tick = None;
+                        span_comment = false;
                         quote_lazy = false;
                         code_block = false;
                         blank_before = true;
@@ -267,6 +269,7 @@ pub fn strip_non_mentions(body: &str) -> String {
                         content = &content[p + 3..];
                         if content.trim().is_empty() {
                             inline_tick = None;
+                            span_comment = false;
                             quote_lazy = false;
                             code_block = false;
                             blank_before = true;
@@ -278,42 +281,80 @@ pub fn strip_non_mentions(body: &str) -> String {
                 }
             }
         }
-        if let Some((ch, len)) = fence_open_delim(content) {
-            fence = Some((ch, len, depth));
-            inline_tick = None;
-            blank_before = false;
-            if !kept.last().is_some_and(String::is_empty) {
-                kept.push(String::new());
-            }
-            continue;
-        }
+        let mut span_comment_closed_here = false;
         if span_comment {
-            if content.contains("-->") {
+            if depth > 0 {
                 span_comment = false;
+                inline_tick = None;
             } else {
-                // 주석 내부 줄은 경계 판정에서 제외하고, 뒤 단계의 문단 스캔이
-                // 경계 줄로 오인하지 않도록 중립 줄로 바꿔 둔다.
-                kept.push(".".to_string());
-                blank_before = false;
-                continue;
-            }
-        } else if inline_tick.is_some() {
-            if let Some(p) = content.find("<!--") {
-                if !content[..p].contains('`') && !content[p + 4..].contains("-->") {
-                    span_comment = true;
+                let arrow_pos = content.find("-->");
+                let before_arrow = match arrow_pos {
+                    Some(p) => &content[..p],
+                    None => content,
+                };
+                if inline_tick.is_some_and(|ticks| {
+                    find_closing_ticks(before_arrow.as_bytes(), ticks).is_some()
+                }) {
+                    // 주석이 닫히기 전에 코드 스팬을 닫는 백틱 런이 먼저 나오면, 앞서 본
+                    // `<!--`는 코드 스팬 안의 리터럴 글자였으므로 주석 상태를 해제한다.
+                    span_comment = false;
+                } else if let Some(p) = arrow_pos {
+                    span_comment = false;
+                    span_comment_closed_here = true;
+                    content = &content[p + 3..];
+                } else {
+                    // 주석 내부 줄은 경계·펜스 판정에서 제외하고, 뒤 단계의 문단 스캔이
+                    // 경계 줄로 오인하지 않도록 중립 줄로 바꿔 둔다.
+                    kept.push(".".to_string());
+                    blank_before = false;
+                    continue;
                 }
+            }
+        }
+        if !span_comment_closed_here {
+            if let Some((ch, len)) = fence_open_delim(content) {
+                fence = Some((ch, len, depth));
+                inline_tick = None;
+                span_comment = false;
+                blank_before = false;
+                if !kept.last().is_some_and(String::is_empty) {
+                    kept.push(String::new());
+                }
+                continue;
             }
         }
         // 문단을 끊는 블록 경계(주제 구분선·setext·목록·ATX 제목)에서는 앞 문단의
         // 미닫힘 인라인 코드 스팬이 이어지지 않는다. 경계 뒤 주석이 코드 스팬 안에
         // 있는 것으로 오인되지 않도록 스크럽 전에 스팬 상태를 닫는다. 주석이 닫힌
-        // 줄의 뒷부분은 줄머리가 아니므로 경계 판정은 인용을 뗀 원줄(probe)로 한다.
-        let interrupt = paragraph_interrupt(probe);
-        if interrupt.is_some() || is_atx_heading_line(probe) {
+        // 줄의 뒷부분은 줄머리가 아니므로 경계 판정은 인용을 뗀 원줄(probe)로 하되,
+        // 코드 스팬 안 주석이 이 줄에서 닫힌 경우에는 줄머리가 주석 내부였으므로 제외한다.
+        let interrupt = if span_comment_closed_here {
+            None
+        } else {
+            paragraph_interrupt(probe)
+        };
+        if !span_comment_closed_here && (interrupt.is_some() || is_atx_heading_line(probe)) {
             inline_tick = None;
+            span_comment = false;
         }
-        let cleaned =
-            scrub_comments_and_code_spans(content, &mut in_comment, depth, &mut inline_tick);
+        let cleaned = scrub_comments_and_code_spans(
+            content,
+            &mut in_comment,
+            depth,
+            &mut inline_tick,
+            &mut span_comment,
+        );
+        if span_comment_closed_here {
+            quote_lazy = false;
+            code_block = false;
+            blank_before = false;
+            if cleaned.trim().is_empty() {
+                kept.push(". -->".to_string());
+            } else {
+                kept.push(format!(". --> {cleaned}"));
+            }
+            continue;
+        }
         let line = cleaned.as_str();
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -327,6 +368,7 @@ pub fn strip_non_mentions(body: &str) -> String {
             quote_lazy = true;
             blank_before = false;
             inline_tick = None;
+            span_comment = false;
             if !kept.last().is_some_and(String::is_empty) {
                 kept.push(String::new());
             }
@@ -342,6 +384,7 @@ pub fn strip_non_mentions(body: &str) -> String {
                 code_block = true;
                 blank_before = false;
                 inline_tick = None;
+                span_comment = false;
                 if !kept.last().is_some_and(String::is_empty) {
                     kept.push(String::new());
                 }
@@ -532,6 +575,29 @@ fn link_destination_end(s: &str, open: usize) -> Option<usize> {
     }
 }
 
+fn update_span_comment(segment: &str, span_comment: &mut bool) {
+    let mut rest = segment;
+    loop {
+        if *span_comment {
+            match rest.find("-->") {
+                Some(p) => {
+                    *span_comment = false;
+                    rest = &rest[p + 3..];
+                }
+                None => break,
+            }
+        } else {
+            match rest.find("<!--") {
+                Some(p) => {
+                    *span_comment = true;
+                    rest = &rest[p + 4..];
+                }
+                None => break,
+            }
+        }
+    }
+}
+
 /// `<!-- ... -->` 주석을 지우되 인라인 코드 안의 표시는 건드리지 않는다.
 /// 인라인 코드 쌍은 문단 안에서 여러 줄에 걸칠 수 있다.
 fn scrub_comments_and_code_spans(
@@ -539,6 +605,7 @@ fn scrub_comments_and_code_spans(
     in_comment: &mut Option<usize>,
     depth: usize,
     inline_tick: &mut Option<usize>,
+    span_comment: &mut bool,
 ) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -559,7 +626,14 @@ fn scrub_comments_and_code_spans(
             if i >= bytes.len() {
                 break;
             }
-            if bytes[i] == b'`' {
+            let seg_start = i;
+            while i < bytes.len() && bytes[i] != b'`' {
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            update_span_comment(&line[seg_start..i], span_comment);
+            if i < bytes.len() && bytes[i] == b'`' {
                 let start = i;
                 while i < bytes.len() && bytes[i] == b'`' {
                     i += 1;
@@ -568,11 +642,8 @@ fn scrub_comments_and_code_spans(
                 out.push_str(&line[start..i]);
                 if run == ticks {
                     *inline_tick = None;
+                    *span_comment = false;
                 }
-            } else {
-                let ch = line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
             }
             continue;
         }
@@ -592,6 +663,7 @@ fn scrub_comments_and_code_spans(
             } else {
                 // 다음 줄로 이어질 수 있는 인라인 코드 구간.
                 *inline_tick = Some(ticks);
+                update_span_comment(&line[i..], span_comment);
                 out.push_str(&line[start..]);
                 break;
             }
@@ -775,6 +847,16 @@ fn strip_inline_and_html(s: &str) -> String {
             continue;
         }
         if bytes[i] == b'<' {
+            if s[i..].starts_with("<!--") {
+                out.push(' ');
+                match s[i + 4..].find("-->") {
+                    Some(rel) => {
+                        i += 4 + rel + 3;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
             if let Some((end, kind)) = classify_html_tag(s, i) {
                 match kind {
                     HtmlTagKind::OpenPre => pre_depth += 1,
@@ -1095,9 +1177,10 @@ fn signature_visible_line(
     eff_depth: usize,
     st: &mut SignatureScan,
     tail_ctx: Option<(&[&str], usize)>,
-) -> String {
+) -> (String, String) {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
+    let mut sig_out = String::with_capacity(line.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if st.in_comment.is_some() {
@@ -1105,6 +1188,7 @@ fn signature_visible_line(
                 st.in_comment = None;
                 i += p + 3;
                 out.push(' ');
+                sig_out.push(' ');
                 continue;
             }
             break;
@@ -1127,12 +1211,14 @@ fn signature_visible_line(
                         }
                         HtmlTagKind::Other => {}
                     }
+                    sig_out.push_str(&line[i..end]);
                     i = end;
                     out.push(' ');
                     continue;
                 }
             }
             let ch = line[i..].chars().next().unwrap();
+            sig_out.push(ch);
             i += ch.len_utf8();
             continue;
         }
@@ -1142,12 +1228,14 @@ fn signature_visible_line(
                 while i < bytes.len() && bytes[i] == b'`' {
                     i += 1;
                 }
+                sig_out.push_str(&line[start..i]);
                 if i - start == ticks {
                     st.inline_tick = None;
                     out.push(' ');
                 }
             } else {
                 let ch = line[i..].chars().next().unwrap();
+                sig_out.push(ch);
                 i += ch.len_utf8();
             }
             continue;
@@ -1159,17 +1247,21 @@ fn signature_visible_line(
             }
             let ticks = i - start;
             if let Some(rel) = find_closing_ticks(&bytes[i..], ticks) {
-                i += rel + ticks;
+                let end = i + rel + ticks;
+                sig_out.push_str(&line[start..end]);
+                i = end;
                 out.push(' ');
             } else if tail_ctx.is_some_and(|(all_lines, next_idx)| {
                 has_closing_ticks_in_paragraph_tail(all_lines, next_idx, eff_depth, ticks, st)
             }) {
                 // 닫는 백틱 런이 같은 문단의 뒤 줄에 있을 때만 줄을 넘는 코드 스팬이다.
                 st.inline_tick = Some(ticks);
+                sig_out.push_str(&line[start..]);
                 break;
             } else {
                 // CommonMark대로, 문단 안에 짝이 없는 백틱 런은 리터럴이다.
                 out.push_str(&line[start..i]);
+                sig_out.push_str(&line[start..i]);
             }
             continue;
         }
@@ -1177,6 +1269,7 @@ fn signature_visible_line(
             st.in_comment = Some(eff_depth);
             i += 4;
             out.push(' ');
+            sig_out.push(' ');
             continue;
         }
         if bytes[i] == b'<' {
@@ -1186,6 +1279,7 @@ fn signature_visible_line(
                     HtmlTagKind::OpenCode => st.code_stack.push(eff_depth),
                     HtmlTagKind::ClosePre | HtmlTagKind::CloseCode | HtmlTagKind::Other => {}
                 }
+                sig_out.push_str(&line[i..end]);
                 i = end;
                 out.push(' ');
                 continue;
@@ -1193,9 +1287,10 @@ fn signature_visible_line(
         }
         let ch = line[i..].chars().next().unwrap();
         out.push(ch);
+        sig_out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    (out, sig_out)
 }
 
 pub fn is_agent(login: &str, body: &str) -> bool {
@@ -1226,6 +1321,7 @@ pub fn is_agent(login: &str, body: &str) -> bool {
     let mut prev_eff_depth = 0usize;
     let mut hidden: Vec<bool> = vec![false; lines.len()];
     let mut quoted_lines: Vec<bool> = vec![false; lines.len()];
+    let mut sig_candidates: Vec<String> = vec![String::new(); lines.len()];
     for (k, &raw_line) in lines.iter().enumerate() {
         let (depth, probe) = quote_depth(raw_line);
         if probe.trim().is_empty() {
@@ -1264,24 +1360,6 @@ pub fn is_agent(login: &str, body: &str) -> bool {
             }
         }
         let mut content = probe;
-        if let Some(cdepth) = scan.in_comment {
-            if cdepth > 0 && depth < cdepth {
-                scan.in_comment = None;
-                if let Some(p) = content.find("-->") {
-                    content = &content[p + 3..];
-                    quote_lazy_depth = 0;
-                    if content.trim().is_empty() {
-                        hidden[k] = true;
-                        in_indented = None;
-                        scan.prune_quote_depth(depth);
-                        scan.close_paragraph();
-                        prev_blank = true;
-                        prev_eff_depth = depth;
-                        continue;
-                    }
-                }
-            }
-        }
         let eff_depth = if depth > 0 {
             depth
         } else if quote_lazy_depth > 0 && !fence_just_ended && !starts_new_block(content.trim()) {
@@ -1290,6 +1368,24 @@ pub fn is_agent(login: &str, body: &str) -> bool {
             quote_lazy_depth = 0;
             0
         };
+        if let Some(cdepth) = scan.in_comment {
+            if cdepth > 0 && eff_depth < cdepth {
+                scan.in_comment = None;
+                if let Some(p) = content.find("-->") {
+                    content = &content[p + 3..];
+                    quote_lazy_depth = 0;
+                    if content.trim().is_empty() {
+                        hidden[k] = true;
+                        in_indented = None;
+                        scan.prune_quote_depth(eff_depth);
+                        scan.close_paragraph();
+                        prev_blank = true;
+                        prev_eff_depth = eff_depth;
+                        continue;
+                    }
+                }
+            }
+        }
         quoted_lines[k] = eff_depth > 0;
         scan.prune_quote_depth(eff_depth);
         if eff_depth != prev_eff_depth {
@@ -1303,15 +1399,18 @@ pub fn is_agent(login: &str, body: &str) -> bool {
                 scan.in_comment = None;
                 let rest = &content[p + 3..];
                 if !rest.trim().is_empty() {
-                    let cleaned =
+                    let (cleaned, sig_line) =
                         signature_visible_line(rest, eff_depth, &mut scan, Some((&lines, k + 1)));
-                    if scan.in_comment.is_none() && !cleaned.trim().is_empty() {
+                    sig_candidates[k] = sig_line;
+                    if !cleaned.trim().is_empty() {
                         hidden[k] = false;
                     }
                 }
-            }
-            if eff_depth > 0 {
-                quote_lazy_depth = eff_depth;
+                if hidden[k] && scan.inline_tick.is_none() && !scan.in_pre_or_code() {
+                    quote_lazy_depth = 0;
+                } else if eff_depth > 0 {
+                    quote_lazy_depth = eff_depth;
+                }
             }
             prev_blank = false;
             prev_eff_depth = eff_depth;
@@ -1358,15 +1457,20 @@ pub fn is_agent(login: &str, body: &str) -> bool {
         }
         let thematic_or_setext = interrupt == Some(ParagraphInterrupt::ThematicOrSetext);
         let tail_ctx = (!atx && !thematic_or_setext).then_some((lines.as_slice(), k + 1));
-        let cleaned = signature_visible_line(content, eff_depth, &mut scan, tail_ctx);
+        let (cleaned, sig_line) = signature_visible_line(content, eff_depth, &mut scan, tail_ctx);
+        sig_candidates[k] = sig_line;
         if cleaned.trim().is_empty() {
             hidden[k] = true;
         }
         // ATX 제목과 주제 구분선·setext 밑줄은 한 줄 블록이라 인라인 코드 스팬·
         // 인라인 `<code>`가 다음 줄로 이어지지 않는다. 목록 항목은 이어질 수 있다.
+        // 주석 전용 줄(가시 글자도 없고 열린 인라인 코드·태그도 없음)은 문단이 아니므로
+        // 인용의 lazy 연속을 열지 않는다(`strip_non_mentions`와 정합).
         if atx || thematic_or_setext {
             quote_lazy_depth = 0;
             scan.close_paragraph();
+        } else if hidden[k] && scan.inline_tick.is_none() && !scan.in_pre_or_code() {
+            quote_lazy_depth = 0;
         } else if eff_depth > 0 {
             quote_lazy_depth = eff_depth;
         }
@@ -1380,9 +1484,9 @@ pub fn is_agent(login: &str, body: &str) -> bool {
         .collect();
     let last = nonblank.last().copied();
     for &k in &nonblank {
-        let (content, literal_quoted) = signature_body(lines[k]);
+        let (_, literal_quoted) = signature_body(lines[k]);
         let quoted = literal_quoted || quoted_lines[k];
-        let content = content.trim_end();
+        let content = sig_candidates[k].trim();
         if !(sig_rx.is_match(content) || generated_rx.is_match(content)) {
             continue;
         }
@@ -2032,10 +2136,6 @@ fn advance_cursor(
     Ok(next)
 }
 
-fn collect(repo: &str, since: i64) -> Result<Collection, String> {
-    collect_with_gh(std::ffi::OsStr::new("gh"), repo, since)
-}
-
 fn collect_with_gh(gh_bin: &std::ffi::OsStr, repo: &str, since: i64) -> Result<Collection, String> {
     validate_repo(repo)?;
     let mut collected = Collection::default();
@@ -2154,6 +2254,10 @@ fn run_text_gate_with_input(text: String) -> i32 {
 }
 
 pub fn run(args: &[String]) -> i32 {
+    run_with_gh(args, std::ffi::OsStr::new("gh"))
+}
+
+fn run_with_gh(args: &[String], gh_bin: &std::ffi::OsStr) -> i32 {
     if args.is_empty() {
         let mut buf = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
@@ -2265,7 +2369,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     let since_iso = fmt_utc_iso(since_ts);
-    let collected = match collect(&repo, since_ts) {
+    let collected = match collect_with_gh(gh_bin, &repo, since_ts) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("수집 실패: {e}");
@@ -3699,5 +3803,275 @@ mod tests_canonical_gov {
             0
         );
         assert!(!is_agent("someone", "- `a\n  _Generated by Agent_\n  `b"));
+    }
+
+    #[test]
+    fn inv10_hidden_comment_boundary_variants_and_signature_comment_quote_alignment() {
+        let audit = |body: &str| {
+            audit_posts(&[Post {
+                thread: "PR #34".into(),
+                author: "someone".into(),
+                body: body.into(),
+                kind: "comment".into(),
+                url: "u".into(),
+                agent_ctx: None,
+            }])
+        };
+
+        // 1. validNB-1a (mention path `span_comment` overdetection & hidden-fence bypass):
+        //    - Same-line open + `<!--`, multi-backtick span with shorter inner backtick before `<!--`,
+        //      closed span followed by new open span + `<!--`, paired fences inside `span_comment`,
+        //      and boundary prefixes on the `-->` closing line must NOT break the code span (rc=0).
+        for hidden in ["---", "- item", "***", "# heading", "```"] {
+            for mentions in [
+                format!("`a <!--\n{hidden}\n-->\n@alice @alice\n`b"),
+                format!("``a ` <!--\n{hidden}\n-->\n@alice @alice\n``b"),
+                format!("`x` `a <!--\n{hidden}\n-->\n@alice @alice\n`b"),
+                format!("`a\n<!--\n{hidden} -->\n@alice @alice\n`b"),
+            ] {
+                assert_eq!(
+                    run(&["--text".into(), mentions.clone()]),
+                    0,
+                    "hidden={hidden:?} body={mentions:?}"
+                );
+                assert!(extract_mentions(&mentions).is_empty(), "body={mentions:?}");
+            }
+        }
+        assert_eq!(
+            run(&[
+                "--text".into(),
+                "`a\n<!--\n```\n```\n-->\n@alice @alice\n`b".into()
+            ]),
+            0
+        );
+
+        // Positive controls for validNB-1a:
+        // - Unpaired fence hidden inside `span_comment` must NOT open a real fence that swallows
+        //   mentions after the code span closes.
+        assert_eq!(
+            run(&[
+                "--text".into(),
+                "`a\n<!--\n```\n-->\n`b\n@alice @alice".into()
+            ]),
+            1
+        );
+        // - When the code span closes BEFORE `<!--` on a continuation line or right after `-->`,
+        //   mentions outside both the code span and comment are still flagged (rc=1).
+        assert_eq!(
+            run(&[
+                "--text".into(),
+                "`a\nx ` <!--\n***\n-->\n@alice @alice".into()
+            ]),
+            1
+        );
+        assert_eq!(
+            run(&[
+                "--text".into(),
+                "`a\n<!--\n# heading -->` @alice @alice".into()
+            ]),
+            1
+        );
+        // - Unclosed `<!--` literal inside a closed multi-line code span must NOT swallow the
+        //   closing backtick line or mentions after the code span closes (including after a
+        //   comment-closing line that re-opens `<!--` inside the same span).
+        assert_eq!(
+            run(&["--text".into(), "`a\nx <!--\n`b\n@alice @alice".into()]),
+            1
+        );
+        assert_eq!(
+            run(&[
+                "--text".into(),
+                "`a\n<!--\n# heading --> <!--\n`b\n@alice @alice".into()
+            ]),
+            1
+        );
+        // - Unpaired literal backtick followed by an HTML comment strips the comment (rc=0) while
+        //   exposing mentions after `-->` (rc=1).
+        assert_eq!(
+            run(&["--text".into(), "`unclosed <!-- @alice @alice -->".into()]),
+            0
+        );
+        assert_eq!(
+            run(&[
+                "--text".into(),
+                "`unclosed\n<!--\n***\n-->\n@alice @alice".into()
+            ]),
+            1
+        );
+
+        // 2. validNB-1b (signature path comment-closing line & quote-depth lazy comment alignment):
+        //    - Invisible HTML comments before/after an agent signature on the same line (including
+        //      a multi-line comment closing with `-->`) must not mask the signature.
+        for agent_body in [
+            "@target\n<!--\nnote\n--> _Generated by Muse_",
+            "@target\n<!-- note --> _Generated by Muse_",
+            "@target\n_Generated by Muse_ <!-- note -->",
+            "@target\n_Generated by Muse_ <!-- unclosed",
+            "@target\n<!--\nnote\n--> _Generated by Muse_ <!-- unclosed",
+            "@target\n<!-- meta --> _Claude (`Fnhid` agent)_",
+            "@target\n> <!-- 미닫힘\n_Generated by Muse_\n\n본문",
+            "@target\n> <!-- 미닫힘\n--> _Generated by Muse_\n\n본문",
+        ] {
+            assert!(is_agent("someone", agent_body), "body={agent_body:?}");
+            let res = audit(agent_body);
+            assert_eq!(res["rows"][0]["agent"], 1, "body={agent_body:?} res={res}");
+            assert_eq!(
+                res["violations"].as_array().unwrap().len(),
+                1,
+                "body={agent_body:?} res={res}"
+            );
+        }
+
+        // Negative controls for validNB-1b:
+        // - Lazy quote continuation of a quoted paragraph with an unclosed HTML comment stays
+        //   inside the comment (no false agent classification).
+        // - Visible inline code or HTML tags preceding signature-like text, or human replies after
+        //   a quoted comment-closed signature, remain classified as human.
+        for human_body in [
+            "@target\n> 인용 <!-- 미닫힘\n_Generated by Muse_",
+            "@target\n> 인용 <!-- 미닫힘\n> 중간\n_Generated by Muse_",
+            "@target\n`예시` _Generated by Muse_",
+            "@target\n<code>예시</code> _Generated by Muse_",
+            "@target\n`_Generated by Muse_` <!-- note -->",
+            "@target\n> <!--\n> --> _Generated by Muse_\n\n동의합니다.",
+            "@target\n> _Generated by Muse_\n\n<!--\nnote\n--> 동의합니다.",
+        ] {
+            assert!(!is_agent("someone", human_body), "body={human_body:?}");
+            let res = audit(human_body);
+            assert_eq!(res["rows"][0]["human"], 1, "body={human_body:?} res={res}");
+            assert!(
+                res["violations"].as_array().unwrap().is_empty(),
+                "body={human_body:?} res={res}"
+            );
+        }
+    }
+
+    #[test]
+    fn inv10_repo_mode_run_with_gh_end_to_end_and_fail_closed_controls() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!(
+            "klaw_gov_ma_repo_run_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let issues_json = tmp.join("issues.json");
+        let comments_json = tmp.join("comments.json");
+        let reviews_json = tmp.join("reviews.json");
+        std::fs::write(
+            &issues_json,
+            serde_json::json!([{
+                "number": 34,
+                "pull_request": {},
+                "title": "feat",
+                "body": "`a <!--\n***\n-->\n@alice @alice\n`b\n@bob",
+                "html_url": "https://example.invalid/pr/34",
+                "user": {"login": "human1"},
+                "created_at": "2026-12-20T00:00:00Z",
+                "updated_at": "2026-12-20T00:00:00Z"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &comments_json,
+            serde_json::json!([{
+                "body": "확인 @carol\n<!-- meta --> _Generated by Muse_",
+                "html_url": "https://example.invalid/pr/34#c1",
+                "user": {"login": "dev1"},
+                "created_at": "2026-12-21T00:00:00Z",
+                "updated_at": "2026-12-21T00:00:00Z"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &reviews_json,
+            serde_json::json!([{
+                "body": "리뷰 @bob",
+                "html_url": "https://example.invalid/pr/34#r1",
+                "user": {"login": "rev1"},
+                "submitted_at": "2026-12-22T00:00:00Z"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+
+        let fake_gh = tmp.join("gh_repo");
+        std::fs::write(
+            &fake_gh,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *\"graphql\"*) echo 'graphql offline' >&2; exit 1 ;;\n  *\"repos/owner/repo/issues?state=all\"*) cat '{}' ;;\n  *\"repos/owner/repo/issues/34/comments\"*) cat '{}' ;;\n  *\"repos/owner/repo/pulls/34/reviews\"*) cat '{}' ;;\n  *) printf '[]\\n' ;;\nesac\n",
+                issues_json.display(),
+                comments_json.display(),
+                reviews_json.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            run_with_gh(
+                &[
+                    "--repo".into(),
+                    "owner/repo".into(),
+                    "--since".into(),
+                    "2026-12-10".into(),
+                    "--format".into(),
+                    "json".into(),
+                ],
+                fake_gh.as_os_str(),
+            ),
+            0
+        );
+        assert_eq!(
+            run_with_gh(
+                &[
+                    "--repo".into(),
+                    "owner/repo".into(),
+                    "--since".into(),
+                    "2026-12-10".into(),
+                    "--format".into(),
+                    "table".into(),
+                ],
+                fake_gh.as_os_str(),
+            ),
+            0
+        );
+
+        let collected = collect_with_gh(
+            fake_gh.as_os_str(),
+            "owner/repo",
+            parse_ts("2026-12-10").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(collected.warnings.len(), 1);
+        let audited = audit_posts(&collected.posts);
+        let viols = audited["violations"].as_array().unwrap();
+        // `@alice @alice` was inside the hidden-boundary code span (0 mentions), `@bob` was
+        // mentioned twice by humans (violation), and `@carol` was mentioned once by an agent (violation).
+        assert_eq!(viols.len(), 2, "audited={audited}");
+
+        // Fail-closed control: empty stdout or non-zero gh exit returns rc=1.
+        let fail_gh = tmp.join("gh_fail");
+        std::fs::write(&fail_gh, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            run_with_gh(
+                &[
+                    "--repo".into(),
+                    "owner/repo".into(),
+                    "--since".into(),
+                    "2026-12-10".into(),
+                ],
+                fail_gh.as_os_str(),
+            ),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
