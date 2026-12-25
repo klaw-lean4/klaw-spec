@@ -33,9 +33,9 @@
         }
       },
       "required": [
-        "consequence",
+        "reading_id",
         "modality",
-        "reading_id"
+        "consequence"
       ],
       "type": "object"
     },
@@ -72,9 +72,9 @@
       },
       "required": [
         "corpus",
-        "eff_date",
+        "raw_id",
         "mst",
-        "raw_id"
+        "eff_date"
       ],
       "type": "object"
     },
@@ -89,7 +89,7 @@
         },
         {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -120,7 +120,7 @@
       "properties": {
         "clause_index": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "coord": {
@@ -133,17 +133,15 @@
           "type": "array"
         },
         "status": {
-          "enum": [
-            "parsed_readings"
-          ],
+          "const": "parsed_readings",
           "type": "string"
         }
       },
       "required": [
-        "clause_index",
+        "status",
         "coord",
-        "readings",
-        "status"
+        "clause_index",
+        "readings"
       ],
       "type": "object"
     },
@@ -152,7 +150,7 @@
       "properties": {
         "clause_index": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "coord": {
@@ -165,18 +163,16 @@
           "type": "string"
         },
         "status": {
-          "enum": [
-            "formalization_failed"
-          ],
+          "const": "formalization_failed",
           "type": "string"
         }
       },
       "required": [
-        "clause_index",
+        "status",
         "coord",
-        "diagnostic",
+        "clause_index",
         "reason_code",
-        "status"
+        "diagnostic"
       ],
       "type": "object"
     },
@@ -185,7 +181,7 @@
       "properties": {
         "clause_index": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "coord": {
@@ -195,17 +191,15 @@
           "type": "string"
         },
         "status": {
-          "enum": [
-            "skipped_by_envelope"
-          ],
+          "const": "skipped_by_envelope",
           "type": "string"
         }
       },
       "required": [
-        "clause_index",
+        "status",
         "coord",
-        "envelope_reason",
-        "status"
+        "clause_index",
+        "envelope_reason"
       ],
       "type": "object"
     }

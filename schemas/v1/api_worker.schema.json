@@ -14,9 +14,9 @@
     }
   },
   "required": [
-    "payload_sha256",
     "spec_version",
-    "toolchain_sha256"
+    "toolchain_sha256",
+    "payload_sha256"
   ],
   "title": "InputPin",
   "type": "object"

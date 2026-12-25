@@ -14,6 +14,15 @@
 | `store_abi` | [store_abi.md](contracts/v1/store_abi.md) | [store_abi.schema.json](schemas/v1/store_abi.schema.json) | [store_abi.jsonl](vectors/v1/store_abi.jsonl) |
 | `api_worker` | [api_worker.md](contracts/v1/api_worker.md) | [api_worker.schema.json](schemas/v1/api_worker.schema.json) | [api_worker.jsonl](vectors/v1/api_worker.jsonl) |
 | `sem_cache` | [sem_cache.md](contracts/v1/sem_cache.md) | [sem_cache.schema.json](schemas/v1/sem_cache.schema.json) | [sem_cache.jsonl](vectors/v1/sem_cache.jsonl) |
+| `store_export` | [store_export.md](contracts/v1/store_export.md) | [store_export.schema.json](schemas/v1/store_export.schema.json) | [store_export.jsonl](vectors/v1/store_export.jsonl) |
+
+## Schema Generation
+
+`schemas/v1/*.schema.json` is a frozen Draft-07 contract. Regenerate only
+through the canonical entry point `klaw_spec::schema_v1_for::<T>()` (settings:
+`klaw_spec::v1_schema_settings()`), never through schemars defaults, which
+target JSON Schema 2020-12. See the spec-rfc issue for the schemars 1.x
+regeneration record.
 
 ## OpenAPI
 

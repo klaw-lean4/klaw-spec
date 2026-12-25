@@ -6,29 +6,68 @@
       "description": "Final line footer of `sem/_manifest.jsonl` and `shards/_manifest.jsonl`.",
       "properties": {
         "_merkle_root": {
+          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 1,
           "type": "integer"
         },
         "total_bytes": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 1,
           "type": "integer"
         },
         "total_rows": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 1,
           "type": "integer"
         }
       },
       "required": [
         "_merkle_root",
         "count",
-        "total_bytes",
-        "total_rows"
+        "total_rows",
+        "total_bytes"
+      ],
+      "type": "object"
+    },
+    "RulesSnapshot": {
+      "additionalProperties": false,
+      "description": "Wire record of `sem/_rules_snap_<rules_ver>.json` (schema 2).",
+      "properties": {
+        "content_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "kb_json": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "norm_json": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rules_ver": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "schema": {
+          "const": 2,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema",
+        "rules_ver",
+        "content_sha256"
       ],
       "type": "object"
     },
@@ -38,7 +77,7 @@
           "items": [
             {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -46,47 +85,11 @@
               "type": "integer"
             },
             {
+              "minLength": 1,
               "type": "string"
             },
             {
-              "type": "string"
-            },
-            {
-              "type": "boolean"
-            },
-            {
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            {
-              "format": "uint8",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            {
-              "type": "string"
-            }
-          ],
-          "maxItems": 8,
-          "minItems": 8,
-          "type": "array"
-        },
-        {
-          "items": [
-            {
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            {
-              "format": "int64",
-              "type": "integer"
-            },
-            {
-              "type": "string"
-            },
-            {
+              "minLength": 1,
               "type": "string"
             },
             {
@@ -94,16 +97,165 @@
             },
             {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 1,
               "type": "integer"
             }
           ],
           "maxItems": 6,
           "minItems": 6,
           "type": "array"
+        },
+        {
+          "items": [
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "int64",
+              "type": "integer"
+            },
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "format": "uint64",
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "format": "uint8",
+              "maximum": 3,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^(none|unsealed|sha256:[0-9a-f]{16})$",
+              "type": "string"
+            }
+          ],
+          "maxItems": 8,
+          "minItems": 8,
+          "oneOf": [
+            {
+              "items": [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {
+                  "const": 0,
+                  "type": "integer"
+                },
+                {
+                  "const": "none",
+                  "type": "string"
+                }
+              ],
+              "maxItems": 8,
+              "minItems": 8,
+              "type": "array"
+            },
+            {
+              "items": [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {
+                  "const": 1,
+                  "type": "integer"
+                },
+                {
+                  "const": "unsealed",
+                  "type": "string"
+                }
+              ],
+              "maxItems": 8,
+              "minItems": 8,
+              "type": "array"
+            },
+            {
+              "items": [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {
+                  "const": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^sha256:[0-9a-f]{16}$",
+                  "type": "string"
+                }
+              ],
+              "maxItems": 8,
+              "minItems": 8,
+              "type": "array"
+            },
+            {
+              "items": [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {
+                  "const": 2,
+                  "type": "integer"
+                },
+                {
+                  "const": "unsealed",
+                  "type": "string"
+                }
+              ],
+              "maxItems": 8,
+              "minItems": 8,
+              "type": "array"
+            },
+            {
+              "items": [
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {
+                  "const": 3,
+                  "type": "integer"
+                },
+                {
+                  "const": "unsealed",
+                  "type": "string"
+                }
+              ],
+              "maxItems": 8,
+              "minItems": 8,
+              "type": "array"
+            }
+          ],
+          "type": "array"
         }
       ],
-      "description": "Per-article slice index entry in `sem/<law_id>.jsonl` `_meta.arts`. Supports legacy 6-tuple `[pos, code, csig, ssig, future, n_rows]` (conservative fallback on `rules_ver` change) and v1.x 8-tuple `[..., art_dep_flags, art_used_rules_hash]`."
+      "description": "Per-article slice index entry in `sem/<law_id>.jsonl` `_meta.arts`.\nSupports legacy 6-tuple `[pos, code, csig, ssig, future, n_rows]` (conservative fallback on\n`rules_ver` change) and v1.x 8-tuple `[..., art_dep_flags, art_used_rules_hash]`."
     },
     "SemManifestEntry": {
       "additionalProperties": false,
@@ -111,26 +263,28 @@
       "properties": {
         "byte_len": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 1,
           "type": "integer"
         },
         "law_id": {
+          "minLength": 1,
           "type": "string"
         },
         "rows": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 1,
           "type": "integer"
         },
         "sem_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
       "required": [
-        "byte_len",
         "law_id",
+        "sem_sha256",
         "rows",
-        "sem_sha256"
+        "byte_len"
       ],
       "type": "object"
     },
@@ -139,47 +293,66 @@
       "description": "First-line `_meta: true` header record of `sem/<law_id>.jsonl`.",
       "properties": {
         "_meta": {
+          "const": true,
           "type": "boolean"
         },
         "arts": {
           "items": {
             "$ref": "#/definitions/SemArticleTuple"
           },
+          "minItems": 1,
           "type": "array"
         },
         "ast": {
+          "minLength": 1,
           "type": "string"
         },
         "code_ver": {
+          "pattern": "^[0-9a-f]{16}$",
           "type": [
             "string",
             "null"
           ]
         },
+        "has_future": {
+          "description": "Present (and `true`) iff the law contains future-effective articles.\nThe legacy spelling `volatile` is not part of the contract and is rejected\nby `deny_unknown_fields`.",
+          "enum": [
+            true,
+            null
+          ],
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "rows": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 1,
           "type": "integer"
         },
         "rules_ver": {
+          "pattern": "^[0-9a-f]{16}$",
           "type": [
             "string",
             "null"
           ]
         },
         "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "version": {
+          "pattern": "^[0-9a-f]{16}(::[0-9a-f]{16})?$",
           "type": "string"
         }
       },
       "required": [
         "_meta",
+        "sha256",
+        "version",
         "ast",
         "rows",
-        "sha256",
-        "version"
+        "arts"
       ],
       "type": "object"
     },
@@ -189,26 +362,28 @@
       "properties": {
         "byte_len": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 1,
           "type": "integer"
         },
         "rows": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 1,
           "type": "integer"
         },
         "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "shard_file": {
+          "minLength": 1,
           "type": "string"
         }
       },
       "required": [
-        "byte_len",
-        "rows",
+        "shard_file",
         "sha256",
-        "shard_file"
+        "rows",
+        "byte_len"
       ],
       "type": "object"
     }
@@ -222,15 +397,13 @@
           "$ref": "#/definitions/SemMetaHeader"
         },
         "record_kind": {
-          "enum": [
-            "sem_meta"
-          ],
+          "const": "sem_meta",
           "type": "string"
         }
       },
       "required": [
-        "header",
-        "record_kind"
+        "record_kind",
+        "header"
       ],
       "type": "object"
     },
@@ -241,15 +414,13 @@
           "$ref": "#/definitions/SemManifestEntry"
         },
         "record_kind": {
-          "enum": [
-            "sem_manifest_row"
-          ],
+          "const": "sem_manifest_row",
           "type": "string"
         }
       },
       "required": [
-        "entry",
-        "record_kind"
+        "record_kind",
+        "entry"
       ],
       "type": "object"
     },
@@ -260,34 +431,66 @@
           "$ref": "#/definitions/ShardManifestEntry"
         },
         "record_kind": {
-          "enum": [
-            "shard_manifest_row"
-          ],
+          "const": "shard_manifest_row",
           "type": "string"
         }
       },
       "required": [
-        "entry",
-        "record_kind"
+        "record_kind",
+        "entry"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Footer of `sem/_manifest.jsonl` (domain `SEM_MANIFEST_DOMAIN`).",
+      "properties": {
+        "footer": {
+          "$ref": "#/definitions/MerkleManifestFooter"
+        },
+        "record_kind": {
+          "const": "sem_manifest_footer",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record_kind",
+        "footer"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Footer of `shards/_manifest.jsonl` (domain `SHARDS_MANIFEST_DOMAIN`).",
+      "properties": {
+        "footer": {
+          "$ref": "#/definitions/MerkleManifestFooter"
+        },
+        "record_kind": {
+          "const": "shard_manifest_footer",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record_kind",
+        "footer"
       ],
       "type": "object"
     },
     {
       "additionalProperties": false,
       "properties": {
-        "footer": {
-          "$ref": "#/definitions/MerkleManifestFooter"
-        },
         "record_kind": {
-          "enum": [
-            "manifest_footer"
-          ],
+          "const": "rules_snapshot",
           "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/definitions/RulesSnapshot"
         }
       },
       "required": [
-        "footer",
-        "record_kind"
+        "record_kind",
+        "snapshot"
       ],
       "type": "object"
     }

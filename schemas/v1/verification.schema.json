@@ -40,9 +40,9 @@
       },
       "required": [
         "corpus",
-        "eff_date",
+        "raw_id",
         "mst",
-        "raw_id"
+        "eff_date"
       ],
       "type": "object"
     },
@@ -56,6 +56,10 @@
       ],
       "type": "string"
     },
+    "RecordId": {
+      "description": "Content-addressed SHA-256 record identifier (64 lowercase hex chars).",
+      "type": "string"
+    },
     "UnitCoord": {
       "description": "Canonical coordinate of a statutory unit `(DocUid, ArtCode, ParaNo, ItemCode, SubCode)`.",
       "items": [
@@ -67,7 +71,7 @@
         },
         {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -96,7 +100,7 @@
       "$ref": "#/definitions/FindingGrade"
     },
     "id": {
-      "type": "string"
+      "$ref": "#/definitions/RecordId"
     },
     "primary_coord": {
       "$ref": "#/definitions/UnitCoord"
@@ -115,11 +119,11 @@
     }
   },
   "required": [
-    "grade",
     "id",
+    "rule_id",
+    "grade",
     "primary_coord",
     "related_coords",
-    "rule_id",
     "summary"
   ],
   "title": "FindingRecord",

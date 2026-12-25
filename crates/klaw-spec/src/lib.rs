@@ -6,6 +6,7 @@ pub mod sem_cache;
 pub mod sentence_ir;
 pub mod snapshot;
 pub mod store_abi;
+pub mod store_export;
 pub mod verification;
 
 pub use api_worker::InputPin;
@@ -15,14 +16,41 @@ pub use ast::{
 };
 pub use bill_patch::{LegislativePatch, PartialAmendOp};
 pub use common::{Conservation, ConservationError, StreamHeader};
-pub use sem_cache::{MerkleManifestFooter, SemArticleTuple, SemCacheContractRecord, SemManifestEntry, SemMetaHeader, ShardManifestEntry};
+pub use sem_cache::{
+    MerkleManifestFooter, RulesSnapshot, SemArticleTuple, SemCacheContractRecord, SemManifestEntry,
+    SemMetaHeader, ShardManifestEntry,
+};
 pub use sentence_ir::{ClauseParseResult, ClauseReading};
 pub use snapshot::{CorpusKind, SnapshotManifest};
 pub use store_abi::{SectionDigest, StoreManifestHeader};
+pub use store_export::{
+    ExportFileDigest, LeanArtInput, LeanEdgeInput, LeanExportManifest, LeanLawInput,
+    ReportBundleManifest, StoreExportContractRecord, StoreReportMetrics, EMPTYABLE_EXPORT_FILES,
+    EMPTY_FILE_SHA256,
+};
 pub use verification::{
     AmbiguityKind, CitationEdge, ConflictCertificate, DelegationEdge, DelegationTargetKind,
     FindingGrade, FindingRecord, NormRecord, RecordId,
 };
+
+/// Generates the frozen v1 JSON Schema for `T`.
+///
+/// `schemas/v1/*.schema.json` is a frozen Draft-07 contract
+/// (`v1.0.0-rc.1`, see GOVERNANCE.md), so generation must explicitly use
+/// Draft-07 settings. schemars 1.x defaults to JSON Schema 2020-12
+/// (`$defs`, a different `$schema` URI), which would silently change the
+/// contract dialect for every downstream validator (INV-01, INV-06).
+/// All v1 schema generation — the checked-in files and any downstream
+/// regeneration — goes through this function so the settings cannot drift.
+pub fn v1_schema_settings() -> schemars::generate::SchemaSettings {
+    schemars::generate::SchemaSettings::draft07()
+}
+
+pub fn schema_v1_for<T: schemars::JsonSchema>() -> schemars::Schema {
+    v1_schema_settings()
+        .into_generator()
+        .into_root_schema_for::<T>()
+}
 
 /// Validates that an OpenAPI v1 YAML specification documents all required routes,
 /// contains zero remaining `x-klaw-undocumented-legacy-routes` entries, has unique
@@ -510,7 +538,6 @@ pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use schemars::schema_for;
     use std::path::PathBuf;
 
     fn repo_root() -> PathBuf {
@@ -527,35 +554,39 @@ mod tests {
         let schemas: Vec<(&str, serde_json::Value)> = vec![
             (
                 "snapshot.schema.json",
-                serde_json::to_value(schema_for!(SnapshotManifest)).unwrap(),
+                serde_json::to_value(schema_v1_for::<SnapshotManifest>()).unwrap(),
             ),
             (
                 "ast.schema.json",
-                serde_json::to_value(schema_for!(AstUnit)).unwrap(),
+                serde_json::to_value(schema_v1_for::<AstUnit>()).unwrap(),
             ),
             (
                 "bill_patch.schema.json",
-                serde_json::to_value(schema_for!(LegislativePatch)).unwrap(),
+                serde_json::to_value(schema_v1_for::<LegislativePatch>()).unwrap(),
             ),
             (
                 "sentence_ir.schema.json",
-                serde_json::to_value(schema_for!(ClauseParseResult)).unwrap(),
+                serde_json::to_value(schema_v1_for::<ClauseParseResult>()).unwrap(),
             ),
             (
                 "verification.schema.json",
-                serde_json::to_value(schema_for!(FindingRecord)).unwrap(),
+                serde_json::to_value(schema_v1_for::<FindingRecord>()).unwrap(),
             ),
             (
                 "store_abi.schema.json",
-                serde_json::to_value(schema_for!(StoreManifestHeader)).unwrap(),
+                serde_json::to_value(schema_v1_for::<StoreManifestHeader>()).unwrap(),
             ),
             (
                 "api_worker.schema.json",
-                serde_json::to_value(schema_for!(InputPin)).unwrap(),
+                serde_json::to_value(schema_v1_for::<InputPin>()).unwrap(),
+            ),
+            (
+                "store_export.schema.json",
+                serde_json::to_value(schema_v1_for::<StoreExportContractRecord>()).unwrap(),
             ),
             (
                 "sem_cache.schema.json",
-                serde_json::to_value(schema_for!(SemCacheContractRecord)).unwrap(),
+                serde_json::to_value(schema_v1_for::<SemCacheContractRecord>()).unwrap(),
             ),
         ];
 
@@ -587,6 +618,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn schema_v1_generation_stays_draft07_inv10() {
+        // Positive: the frozen v1 dialect and definitions layout are kept,
+        // and CalendarDate keeps its exact string contract.
+        let ast = serde_json::to_value(schema_v1_for::<AstUnit>()).unwrap();
+        assert_eq!(
+            ast["$schema"],
+            serde_json::json!("http://json-schema.org/draft-07/schema#")
+        );
+        assert_eq!(
+            ast["definitions"]["CalendarDate"],
+            serde_json::json!({
+                "format": "date",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "type": "string"
+            })
+        );
+        // Negative: no 2020-12 dialect markers may leak into v1 schemas,
+        // and an out-of-range integer payload stays rejected by the Rust
+        // type the schema describes (u8 maximum is a real bound, INV-10).
+        assert!(ast.get("$defs").is_none(), "2020-12 $defs leaked: {ast}");
+        // Tuple coordinates stay Draft-07 array-form items; prefixItems is
+        // a 2020-12 keyword Draft-07 validators would silently ignore.
+        let coord = &ast["definitions"]["UnitCoord"];
+        assert!(coord["items"].is_array(), "UnitCoord items must be array-form: {coord}");
+        assert!(coord.get("prefixItems").is_none(), "prefixItems leaked: {coord}");
+        let hierarchy = &ast["definitions"]["ScopeEnvelope"]["properties"]["hierarchy_level"];
+        assert_eq!(hierarchy["maximum"], serde_json::json!(255));
+        let bad: Result<ScopeEnvelope, _> = serde_json::from_value(serde_json::json!({
+            "lifecycle": "live",
+            "doc_role": "primary_norm",
+            "hierarchy_level": 256,
+            "norm_semantic_enabled": true,
+            "is_context_skeleton": false,
+            "valid_window": { "from": "2026-01-01", "to": null }
+        }));
+        assert!(bad.is_err(), "hierarchy_level 256 must be rejected");
+        let good: Result<ScopeEnvelope, _> = serde_json::from_value(serde_json::json!({
+            "lifecycle": "live",
+            "doc_role": "primary_norm",
+            "hierarchy_level": 255,
+            "norm_semantic_enabled": true,
+            "is_context_skeleton": false,
+            "valid_window": { "from": "2026-01-01", "to": null }
+        }));
+        assert!(good.is_ok(), "hierarchy_level 255 must be accepted: {good:?}");
     }
 
     fn roundtrip_jsonl<T>(filename: &str)
@@ -625,6 +704,7 @@ mod tests {
         roundtrip_jsonl::<StoreManifestHeader>("store_abi.jsonl");
         roundtrip_jsonl::<InputPin>("api_worker.jsonl");
         roundtrip_jsonl::<SemCacheContractRecord>("sem_cache.jsonl");
+        roundtrip_jsonl::<StoreExportContractRecord>("store_export.jsonl");
     }
 
     #[test]
