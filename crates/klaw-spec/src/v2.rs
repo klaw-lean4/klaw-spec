@@ -387,7 +387,30 @@ fn eval(schema: &Value, inst: &Value, root: &Value, pointer: &str, out: &mut Vec
                     eval(branch, inst, root, pointer, out);
                 }
             } else if let Some(branch) = discriminator_branch(branches, inst, root) {
-                eval(branch, inst, root, pointer, out);
+                let mut sub = Vec::new();
+                eval(branch, inst, root, pointer, &mut sub);
+                if !sub.is_empty() {
+                    out.extend(sub);
+                } else if key == "oneOf" {
+                    let mut passing = 1usize;
+                    for other in branches {
+                        if std::ptr::eq(other, branch) {
+                            continue;
+                        }
+                        let mut other_sub = Vec::new();
+                        eval(other, inst, root, pointer, &mut other_sub);
+                        if other_sub.is_empty() {
+                            passing += 1;
+                        }
+                    }
+                    if passing != 1 {
+                        out.push(violation(
+                            ReasonCode::SchemaTypeOrVariantMismatch,
+                            pointer,
+                            format!("oneOf: {passing} branch(es) matched"),
+                        ));
+                    }
+                }
             } else {
                 let mut passing = 0usize;
                 let mut branch_violations: Vec<Violation> = Vec::new();
@@ -413,6 +436,18 @@ fn eval(schema: &Value, inst: &Value, root: &Value, pointer: &str, out: &mut Vec
                     ));
                 }
             }
+        }
+    }
+
+    if let Some(neg) = s.get("not") {
+        let mut sub = Vec::new();
+        eval(neg, inst, root, pointer, &mut sub);
+        if sub.is_empty() {
+            out.push(violation(
+                ReasonCode::SchemaTypeOrVariantMismatch,
+                pointer,
+                "matched excluded `not` schema",
+            ));
         }
     }
 
@@ -696,11 +731,11 @@ fn tighten_property(module: &str, definition: &str, prop: &str, schema: &mut Val
         "promulgated" => set_pattern(s, "^([0-9]{8})?$"),
         "spec_version" => set_pattern(
             s,
-            "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$",
+            "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
         ),
         "captured_at" => set_pattern(
             s,
-            "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+            "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$",
         ),
         "conflicts_by_grade" => {
             s.insert(
@@ -842,10 +877,9 @@ fn tighten_node(module: &str, definition: &str, node: &mut Value) {
     }
 }
 
-/// Generate the v2 Draft-07 schema for one module from its frozen v1
-/// schema. Panics on an unknown module name (programmer error).
-pub fn schema_v2(module: &str) -> Value {
-    let mut schema = match module {
+/// Fallible v2 Draft-07 schema generator returning `Err` on unknown module names.
+pub fn try_schema_v2(module: &str) -> V2Result<Value> {
+    let raw = match module {
         "snapshot" => serde_json::to_value(crate::schema_v1_for::<crate::SnapshotManifest>()),
         "ast" => serde_json::to_value(crate::schema_v1_for::<crate::AstUnit>()),
         "bill_patch" => serde_json::to_value(crate::schema_v1_for::<crate::LegislativePatch>()),
@@ -859,9 +893,19 @@ pub fn schema_v2(module: &str) -> Value {
         "sem_cache" => {
             serde_json::to_value(crate::schema_v1_for::<crate::SemCacheContractRecord>())
         }
-        other => panic!("unknown v2 module {other}"),
-    }
-    .expect("schema serializes");
+        other => {
+            return Err(semantic(
+                ReasonCode::SemanticVersionOrSealMismatch,
+                format!("unknown v2 module {other}"),
+            ))
+        }
+    };
+    let mut schema = raw.map_err(|e| {
+        semantic(
+            ReasonCode::SemanticVersionOrSealMismatch,
+            format!("schema serialization failed for {module}: {e}"),
+        )
+    })?;
 
     // Definition-level tightening (RecordId, UnitCoord ArtCode).
     if let Some(Value::Object(defs)) = schema.get_mut("definitions") {
@@ -897,7 +941,20 @@ pub fn schema_v2(module: &str) -> Value {
             )),
         );
     }
-    schema
+    Ok(schema)
+}
+
+/// Generate the v2 Draft-07 schema for one module from its frozen v1
+/// schema. Never panics: an unknown module returns a fail-closed
+/// unsatisfiable Draft-07 schema (`{"not": {}}`).
+pub fn schema_v2(module: &str) -> Value {
+    try_schema_v2(module).unwrap_or_else(|_| {
+        json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": format!("unknown klaw-spec v2 module {module}"),
+            "not": {}
+        })
+    })
 }
 
 /// verification v2 root is the union of all public record types
@@ -955,7 +1012,24 @@ fn is_identifier_token(v: &str) -> bool {
         && !v.contains("..")
         && !v.contains('/')
         && !v.contains('\\')
-        && !v.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !v
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_format_char(c))
+}
+
+fn is_windows_reserved_device_name(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or(s);
+    let upper = stem.to_ascii_uppercase();
+    let numbered_device = ["COM", "LPT"].iter().any(|prefix| {
+        matches!(
+            upper.strip_prefix(prefix),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+    });
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered_device
 }
 
 fn check_doc_uid(doc: &crate::DocUid) -> V2Result<()> {
@@ -987,10 +1061,31 @@ fn check_coord(coord: &crate::UnitCoord) -> V2Result<()> {
 }
 
 fn is_format_char(c: char) -> bool {
-    // Unicode Cf/Zl/Zp subset relevant to token spoofing.
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+    // Complete Unicode General_Category Cf (170 code points) + Zl/Zp (U+2028..=U+2029).
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 fn check_nonblank(field: &str, value: &str) -> V2Result<()> {
@@ -1108,10 +1203,20 @@ fn typed<T: serde::de::DeserializeOwned>(module: &str, record: &Value) -> V2Resu
         let msg = e.to_string();
         let code = if msg.contains("date") || msg.contains("day") || msg.contains("month") {
             ReasonCode::SemanticCalendarOrWindowInvalid
+        } else if msg.contains("missing field")
+            || msg.contains("unknown field")
+            || msg.contains("duplicate field")
+        {
+            ReasonCode::SchemaRequiredOrUnknownField
+        } else if msg.contains("out of range")
+            || msg.contains("number too large")
+            || msg.contains("number too small")
+        {
+            ReasonCode::SchemaBoundOutOfRange
         } else {
-            ReasonCode::SemanticVersionOrSealMismatch
+            ReasonCode::SchemaTypeOrVariantMismatch
         };
-        semantic(code, format!("{module} record does not deserialize: {msg}"))
+        V2Error::new(code, format!("{module} record does not deserialize: {msg}"))
     })
 }
 
@@ -1331,23 +1436,11 @@ pub fn validate_v2_semantic(module: &str, record: &Value) -> V2Result<()> {
             let mut seen = BTreeSet::new();
             for section in &h.sections {
                 check_nonblank("section name", &section.name)?;
-                let stem = section
-                    .name
-                    .split('.')
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
                 if section.name == "."
                     || section.name.contains("..")
+                    || section.name.starts_with('.')
                     || section.name.ends_with('.')
-                    || matches!(
-                        stem.as_str(),
-                        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-                    )
-                    || (stem.len() == 4
-                        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                        && stem.as_bytes()[3].is_ascii_digit()
-                        && stem.as_bytes()[3] != b'0')
+                    || is_windows_reserved_device_name(&section.name)
                     || section.name.chars().any(|c| {
                         c.is_control()
                             || c.is_whitespace()
@@ -1410,6 +1503,7 @@ pub fn validate_v2_semantic(module: &str, record: &Value) -> V2Result<()> {
                     p.is_empty()
                         || !p.bytes().all(|b| b.is_ascii_digit())
                         || (p.len() > 1 && p.starts_with('0'))
+                        || p.parse::<u64>().is_err()
                 })
             {
                 return Err(semantic(
@@ -1426,12 +1520,64 @@ pub fn validate_v2_semantic(module: &str, record: &Value) -> V2Result<()> {
             let mut rewritten = record.clone();
             rewrite_store_export_schema_id(&mut rewritten)?;
             let r: crate::StoreExportContractRecord = typed(module, &rewritten)?;
+            match &r {
+                crate::StoreExportContractRecord::ReportMetrics { metrics } => {
+                    for map in [
+                        &metrics.laws_by_kind,
+                        &metrics.edges_by_kind,
+                        &metrics.norms_by_modality,
+                        &metrics.conflicts_by_grade,
+                        &metrics.conflicts_by_kind,
+                        &metrics.cases_by_court,
+                    ] {
+                        if map.keys().any(|k| k.chars().any(is_format_char)) {
+                            return Err(semantic(
+                                ReasonCode::SemanticUnsafeTokenOrFormatChar,
+                                "metrics count map keys must not contain Unicode format characters",
+                            ));
+                        }
+                    }
+                }
+                crate::StoreExportContractRecord::LeanLaw { law } => {
+                    for (field, val) in [
+                        ("law_id", &law.law_id),
+                        ("bare_id", &law.bare_id),
+                        ("kind", &law.kind),
+                        ("mst", &law.mst),
+                    ] {
+                        if !is_identifier_token(val) {
+                            return Err(semantic(
+                                ReasonCode::SemanticUnsafeTokenOrFormatChar,
+                                format!("lean law {field} contains unsafe or format characters"),
+                            ));
+                        }
+                    }
+                    check_nonblank("lean law name", &law.name)?;
+                }
+                crate::StoreExportContractRecord::LeanEdge { edge } => {
+                    for (field, val) in [("src_law", &edge.src_law), ("kind", &edge.kind)] {
+                        if !is_identifier_token(val) {
+                            return Err(semantic(
+                                ReasonCode::SemanticUnsafeTokenOrFormatChar,
+                                format!("lean edge {field} contains unsafe or format characters"),
+                            ));
+                        }
+                    }
+                    if !edge.is_external && !is_identifier_token(&edge.dst_law) {
+                        return Err(semantic(
+                            ReasonCode::SemanticUnsafeTokenOrFormatChar,
+                            "lean edge dst_law contains unsafe or format characters",
+                        ));
+                    }
+                }
+                _ => {}
+            }
             r.validate().map_err(|e| {
                 let code = if e.contains("schema_id") {
                     ReasonCode::SemanticVersionOrSealMismatch
                 } else if e.contains("date") || e.contains("calendar") {
                     ReasonCode::SemanticCalendarOrWindowInvalid
-                } else if e.contains("token") {
+                } else if e.contains("token") || e.contains("format") {
                     ReasonCode::SemanticUnsafeTokenOrFormatChar
                 } else if e.contains("sha256") || e.contains("hex") || e.contains("digest") {
                     ReasonCode::SemanticDigestOrMerkleMismatch
@@ -1445,30 +1591,69 @@ pub fn validate_v2_semantic(module: &str, record: &Value) -> V2Result<()> {
         }
         "sem_cache" => {
             let r: crate::SemCacheContractRecord = typed(module, record)?;
-            if let crate::SemCacheContractRecord::RulesSnapshot { snapshot } = &r {
-                if !is_lower_hex(&snapshot.rules_ver, 16) {
-                    return Err(semantic(
-                        ReasonCode::SemanticVersionOrSealMismatch,
-                        "v2 RulesSnapshot.rules_ver must be 16 lowercase hex; legacy tokens must be regenerated",
-                    ));
-                }
-                for body in [&snapshot.norm_json, &snapshot.kb_json]
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Err(e) = parse_strict_json(body) {
-                        if e.code == ReasonCode::ParseDuplicateJsonKey {
+            match &r {
+                crate::SemCacheContractRecord::SemMeta { header } => {
+                    if header.ast.chars().any(is_format_char) {
+                        return Err(semantic(
+                            ReasonCode::SemanticUnsafeTokenOrFormatChar,
+                            "sem_meta header.ast must not contain Unicode format characters",
+                        ));
+                    }
+                    for entry in &header.arts {
+                        let (csig, ssig) = match entry {
+                            crate::SemArticleTuple::TwoAxisEight(_, _, c, s2, ..)
+                            | crate::SemArticleTuple::LegacySix(_, _, c, s2, ..) => (c, s2),
+                        };
+                        if csig.chars().any(is_format_char) || ssig.chars().any(is_format_char) {
                             return Err(semantic(
-                                ReasonCode::SemanticEmbeddedDuplicateJsonKey,
-                                e.detail,
+                                ReasonCode::SemanticUnsafeTokenOrFormatChar,
+                                "sem_meta header.arts csig/ssig must not contain Unicode format characters",
                             ));
                         }
+                    }
+                }
+                crate::SemCacheContractRecord::SemManifestRow { entry } => {
+                    if entry.law_id.chars().any(is_format_char) {
                         return Err(semantic(
-                            ReasonCode::SemanticVersionOrSealMismatch,
-                            format!("embedded rules body is not valid JSON: {}", e.detail),
+                            ReasonCode::SemanticUnsafeTokenOrFormatChar,
+                            "sem_manifest_row law_id must not contain Unicode format characters",
                         ));
                     }
                 }
+                crate::SemCacheContractRecord::ShardManifestRow { entry } => {
+                    if entry.shard_file.chars().any(is_format_char) {
+                        return Err(semantic(
+                            ReasonCode::SemanticUnsafeTokenOrFormatChar,
+                            "shard_manifest_row shard_file must not contain Unicode format characters",
+                        ));
+                    }
+                }
+                crate::SemCacheContractRecord::RulesSnapshot { snapshot } => {
+                    if !is_lower_hex(&snapshot.rules_ver, 16) {
+                        return Err(semantic(
+                            ReasonCode::SemanticVersionOrSealMismatch,
+                            "v2 RulesSnapshot.rules_ver must be 16 lowercase hex; legacy tokens must be regenerated",
+                        ));
+                    }
+                    for body in [&snapshot.norm_json, &snapshot.kb_json]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Err(e) = parse_strict_json(body) {
+                            if e.code == ReasonCode::ParseDuplicateJsonKey {
+                                return Err(semantic(
+                                    ReasonCode::SemanticEmbeddedDuplicateJsonKey,
+                                    e.detail,
+                                ));
+                            }
+                            return Err(V2Error::new(
+                                ReasonCode::ParseInvalidJsonOrEnvelope,
+                                format!("embedded rules body is not valid JSON: {}", e.detail),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
             r.validate().map_err(|e| {
                 let code = if e.contains("duplicate") {
@@ -1527,6 +1712,27 @@ fn rewrite_store_export_schema_id(record: &mut Value) -> V2Result<()> {
     walk(record)
 }
 
+fn is_sem_meta_envelope(record: &Value) -> bool {
+    record.get("record_kind").and_then(Value::as_str) == Some("sem_meta")
+        || record.get("_meta").is_some()
+        || record
+            .get("header")
+            .and_then(Value::as_object)
+            .map(|h| h.contains_key("_meta"))
+            .unwrap_or(false)
+}
+
+fn has_v1_store_schema_id(record: &Value) -> bool {
+    let is_v1 = |v: Option<&Value>| -> bool {
+        v.and_then(Value::as_str)
+            .map(|s| s.starts_with("klaw.store.v1.") || s.starts_with("klaw.spec.v1."))
+            .unwrap_or(false)
+    };
+    is_v1(record.get("schema_id"))
+        || is_v1(record.get("metrics").and_then(|m| m.get("schema_id")))
+        || is_v1(record.get("manifest").and_then(|m| m.get("schema_id")))
+}
+
 /// Full v2 pipeline for one raw JSON record line:
 /// strict parse -> Draft-07 schema -> semantic `validate_v2`.
 pub fn validate_v2_record_str(module: &str, raw: &str) -> V2Result<Value> {
@@ -1536,43 +1742,36 @@ pub fn validate_v2_record_str(module: &str, raw: &str) -> V2Result<Value> {
             format!("unknown v2 module {module}"),
         ));
     }
+    let record = parse_strict_json(raw)?;
     // RFC-0004 2.1: sem_cache _meta first line is capped at 64 KiB.
+    // Decide on the parsed envelope so JSON-escaped keys (e.g. `\u005fmeta`)
+    // cannot bypass the cap.
     if module == "sem_cache"
         && raw.len() as u64 > crate::sem_cache::MAX_META_FIRST_LINE_BYTES
-        && raw.contains("\"_meta\"")
+        && is_sem_meta_envelope(&record)
     {
         return Err(V2Error::new(
             ReasonCode::ParseInvalidJsonOrEnvelope,
             "_meta first line exceeds 64 KiB cap",
         ));
     }
-    let record = parse_strict_json(raw)?;
-    // RFC-0004 section 3: a v1 store_export id is an explicit major
-    // version mismatch, never a silent promotion.
-    if module == "store_export" && raw.contains("klaw.store.v1.") {
-        return Err(semantic(
-            ReasonCode::SemanticVersionOrSealMismatch,
-            "klaw.store.v1.* schema_id in v2 stream",
-        ));
-    }
-    evaluate_schema(&schema_v2(module), &record)?;
-    validate_v2_semantic(module, &record)?;
+    validate_v2_record_value(module, &record)?;
     Ok(record)
 }
 
 /// Full v2 pipeline for an already-parsed record value.
 pub fn validate_v2_record_value(module: &str, record: &Value) -> V2Result<()> {
-    if module == "store_export"
-        && serde_json::to_string(record)
-            .map(|s| s.contains("klaw.store.v1."))
-            .unwrap_or(false)
-    {
+    let schema = try_schema_v2(module)?;
+    // RFC-0004 section 3: a v1 store_export schema_id (plain or JSON-escaped)
+    // is an explicit major version mismatch, while display strings such as
+    // `LeanLawInput.name` mentioning a v1 identifier remain valid.
+    if module == "store_export" && has_v1_store_schema_id(record) {
         return Err(semantic(
             ReasonCode::SemanticVersionOrSealMismatch,
             "klaw.store.v1.* schema_id in v2 stream",
         ));
     }
-    evaluate_schema(&schema_v2(module), record)?;
+    evaluate_schema(&schema, record)?;
     validate_v2_semantic(module, record)
 }
 
@@ -1580,6 +1779,12 @@ pub fn validate_v2_record_value(module: &str, record: &Value) -> V2Result<()> {
 /// v2 schema_id, expected_rows conservation, every row through the full
 /// pipeline. Returns the record count.
 pub fn validate_v2_stream_str(module: &str, content: &str) -> V2Result<u64> {
+    if !V2_MODULES.contains(&module) {
+        return Err(semantic(
+            ReasonCode::SemanticVersionOrSealMismatch,
+            format!("unknown v2 module {module}"),
+        ));
+    }
     let mut lines = content.lines().filter(|l| !l.trim().is_empty());
     let header_line = lines.next().ok_or_else(|| {
         V2Error::new(
@@ -1611,11 +1816,15 @@ pub fn validate_v2_stream_str(module: &str, content: &str) -> V2Result<u64> {
         ));
     }
     match header.get("producer").and_then(Value::as_str) {
-        Some(p) if !p.trim().is_empty() => {}
+        Some(p)
+            if !p
+                .chars()
+                .all(|c| c.is_whitespace() || c.is_control() || is_format_char(c))
+                && !p.chars().any(|c| c.is_control() || is_format_char(c)) => {}
         _ => {
             return Err(V2Error::new(
                 ReasonCode::ParseInvalidJsonOrEnvelope,
-                "StreamHeader.producer must be non-blank",
+                "StreamHeader.producer must be non-blank and free of control/format characters",
             ))
         }
     }
@@ -2018,5 +2227,243 @@ mod tests {
             header.validate_v2().unwrap_err().code,
             ReasonCode::SemanticVersionOrSealMismatch
         );
+    }
+
+    #[test]
+    fn round2_blk3_nb5_regressions_inv10() {
+        // BLK-1: JSON-escaped `\u005fmeta` > 64 KiB rejects at parse stage, while <= 64 KiB control accepts.
+        let big_escaped = format!(
+            "{{\"record_kind\":\"sem_meta\",\"header\":{{\"\\u005fmeta\":true,\"sha256\":\"{}\",\"version\":\"0123456789abcdef\",\"ast\":\"{}\",\"rows\":2,\"arts\":[[0,1000,\"csig_a\",\"ssig_a\",false,2]]}}}}",
+            "1".repeat(64),
+            "a".repeat(70_000)
+        );
+        let err = validate_v2_record_str("sem_cache", &big_escaped).unwrap_err();
+        assert_eq!(err.code, ReasonCode::ParseInvalidJsonOrEnvelope);
+
+        let small_escaped = format!(
+            "{{\"record_kind\":\"sem_meta\",\"header\":{{\"\\u005fmeta\":true,\"sha256\":\"{}\",\"version\":\"0123456789abcdef\",\"ast\":\"ast_ok\",\"rows\":2,\"arts\":[[0,1000,\"csig_a\",\"ssig_a\",false,2]]}}}}",
+            "1".repeat(64)
+        );
+        assert!(validate_v2_record_str("sem_cache", &small_escaped).is_ok());
+
+        // BLK-2: Full Cf/Zl/Zp set (Plane-14 Tag U+E0041, Arabic Cf U+0600) + superscript COM²/LPT³.txt stems.
+        let ast_pos = json!({
+            "coord": [{"corpus": "law", "raw_id": "001706", "mst": "253527", "eff_date": "2026-01-01"}, "제1조", 1, null, null],
+            "heading": "목적",
+            "text": "이 법은 예시 규정을 정함을 목적으로 한다.",
+            "envelope": {"lifecycle": "live", "doc_role": "primary_norm", "hierarchy_level": 2, "norm_semantic_enabled": true, "is_context_skeleton": false, "valid_window": {"from": "2026-01-01", "to": null}}
+        });
+        assert!(validate_v2_record_value("ast", &ast_pos).is_ok());
+        for bad_art in ["\u{E0041}", "a\u{E0041}", "\u{0600}"] {
+            let mut bad = ast_pos.clone();
+            bad["coord"][1] = json!(bad_art);
+            assert_eq!(
+                validate_v2_record_value("ast", &bad).unwrap_err().code,
+                ReasonCode::SemanticUnsafeTokenOrFormatChar
+            );
+        }
+        for bad_text in ["\u{E0041}", "\u{0600}"] {
+            let mut bad = ast_pos.clone();
+            bad["text"] = json!(bad_text);
+            assert_eq!(
+                validate_v2_record_value("ast", &bad).unwrap_err().code,
+                ReasonCode::SemanticUnsafeTokenOrFormatChar
+            );
+        }
+        for bad_sec in ["\u{E0041}", "a\u{E0041}b", "COM²", "LPT³.txt"] {
+            let abi = json!({
+                "schema_major": 1,
+                "sections": [{"name": bad_sec, "offset_bytes": 64, "length_bytes": 4096, "sha256": "b".repeat(64)}]
+            });
+            assert_eq!(
+                validate_v2_record_value("store_abi", &abi).unwrap_err().code,
+                ReasonCode::SemanticUnsafeTokenOrFormatChar,
+                "section {bad_sec:?} must reject"
+            );
+        }
+        let sem_tag = json!({
+            "record_kind": "sem_manifest_row",
+            "entry": {"law_id": "law\u{E0041}", "sem_sha256": "a".repeat(64), "rows": 3, "byte_len": 256}
+        });
+        assert_eq!(
+            validate_v2_record_value("sem_cache", &sem_tag).unwrap_err().code,
+            ReasonCode::SemanticUnsafeTokenOrFormatChar
+        );
+        let sem_csig_tag = json!({
+            "record_kind": "sem_meta",
+            "header": {
+                "_meta": true,
+                "sha256": "1".repeat(64),
+                "version": "0123456789abcdef",
+                "ast": "ast_ok",
+                "rows": 2,
+                "arts": [[0, 1000, "csig\u{E0041}", "ssig_ok", false, 2]]
+            }
+        });
+        assert_eq!(
+            validate_v2_record_value("sem_cache", &sem_csig_tag).unwrap_err().code,
+            ReasonCode::SemanticUnsafeTokenOrFormatChar
+        );
+        let metrics_key_tag = json!({
+            "record_kind": "report_metrics",
+            "metrics": {
+                "schema_id": "klaw.store.v2.report_metrics",
+                "store_version": 1,
+                "snap_date": "2026-12-18",
+                "source_manifest_sha256": "b".repeat(64),
+                "laws_count": 2, "active_laws_count": 2, "superseded_laws_count": 1,
+                "arts_count": 3, "edges_count": 1, "ext_sentinels_count": 0,
+                "total_units_count": 5, "unique_units_count": 5, "norms_count": 1,
+                "conflicts_count": 1, "cases_count": 1,
+                "laws_by_kind": {"law": 2}, "edges_by_kind": {"cite": 1},
+                "norms_by_modality": {"obligation": 1}, "conflicts_by_grade": {"A": 1},
+                "conflicts_by_kind": {"dangling": 1}, "cases_by_court": {"court\u{E0041}": 1}
+            }
+        });
+        assert_eq!(
+            validate_v2_record_value("store_export", &metrics_key_tag).unwrap_err().code,
+            ReasonCode::SemanticUnsafeTokenOrFormatChar
+        );
+        let snap_tag = json!({
+            "snapshot_id": "\u{E0041}",
+            "corpus": "law",
+            "captured_at": "2026-01-01T00:00:00Z",
+            "source_revision": "rev-0001",
+            "file_count": 100,
+            "payload_sha256": "0".repeat(64),
+            "conservation": {"input": 100, "ok": 98, "failed": 1, "skipped": 1}
+        });
+        assert_eq!(
+            validate_v2_record_value("snapshot", &snap_tag).unwrap_err().code,
+            ReasonCode::SemanticUnsafeTokenOrFormatChar
+        );
+
+        // BLK-3 & NB-2: Legal v2 lean_law mentioning klaw.store.v1.* in display name ACCEPTS;
+        // JSON-escaped v1 schema_id REJECTS as SEMANTIC_VERSION_OR_SEAL_MISMATCH.
+        let legal_lean_law = json!({
+            "record_kind": "lean_law",
+            "law": {
+                "law_id": "000001",
+                "bare_id": "1",
+                "kind": "law",
+                "name": "see klaw.store.v1.report_metrics notes",
+                "mst": "1",
+                "effective": "20260101",
+                "promulgated": "20250101",
+                "sha256": "c".repeat(64),
+                "articles": [{"jo": 1, "jo_br": 0, "ord": 0}]
+            }
+        });
+        let raw_legal = serde_json::to_string(&legal_lean_law).unwrap();
+        assert!(validate_v2_record_str("store_export", &raw_legal).is_ok());
+        assert!(validate_v2_record_value("store_export", &legal_lean_law).is_ok());
+
+        let escaped_v1 = format!(
+            "{{\"record_kind\":\"report_metrics\",\"metrics\":{{\"schema_id\":\"klaw.store.v1\\u002ereport_metrics\",\"store_version\":1,\"snap_date\":\"2026-12-18\",\"source_manifest_sha256\":\"{}\",\"laws_count\":2,\"active_laws_count\":2,\"superseded_laws_count\":1,\"arts_count\":3,\"edges_count\":1,\"ext_sentinels_count\":0,\"total_units_count\":5,\"unique_units_count\":5,\"norms_count\":1,\"conflicts_count\":1,\"cases_count\":1,\"laws_by_kind\":{{\"law\":2}},\"edges_by_kind\":{{\"cite\":1}},\"norms_by_modality\":{{\"obligation\":1}},\"conflicts_by_grade\":{{\"A\":1}},\"conflicts_by_kind\":{{\"dangling\":1}},\"cases_by_court\":{{\"court\":1}}}}}}",
+            "b".repeat(64)
+        );
+        assert_eq!(
+            validate_v2_record_str("store_export", &escaped_v1).unwrap_err().code,
+            ReasonCode::SemanticVersionOrSealMismatch
+        );
+
+        // NB-1: Malformed embedded JSON -> PARSE_INVALID_JSON_OR_ENVELOPE; float in u64 map -> SCHEMA_TYPE_OR_VARIANT_MISMATCH.
+        let bad_kb = json!({
+            "record_kind": "rules_snapshot",
+            "snapshot": {
+                "schema": 2,
+                "rules_ver": "fe6ed648c598f094",
+                "content_sha256": "fa4349161126820df9e42c9d448d11795d397d8cd78815b946a710840b4d7e6f",
+                "norm_json": null,
+                "kb_json": "{not json"
+            }
+        });
+        assert_eq!(
+            validate_v2_record_value("sem_cache", &bad_kb).unwrap_err().code,
+            ReasonCode::ParseInvalidJsonOrEnvelope
+        );
+        let float_grade = json!({
+            "record_kind": "report_metrics",
+            "metrics": {
+                "schema_id": "klaw.store.v2.report_metrics",
+                "store_version": 1,
+                "snap_date": "2026-12-18",
+                "source_manifest_sha256": "b".repeat(64),
+                "laws_count": 2, "active_laws_count": 2, "superseded_laws_count": 1,
+                "arts_count": 3, "edges_count": 1, "ext_sentinels_count": 0,
+                "total_units_count": 5, "unique_units_count": 5, "norms_count": 1,
+                "conflicts_count": 1, "cases_count": 1,
+                "laws_by_kind": {"law": 2}, "edges_by_kind": {"cite": 1},
+                "norms_by_modality": {"obligation": 1}, "conflicts_by_grade": {"A": 1.0},
+                "conflicts_by_kind": {"dangling": 1}, "cases_by_court": {"court": 1}
+            }
+        });
+        assert!(evaluate_schema(&json!({"type": "integer"}), &json!(1.0)).is_ok());
+        assert_eq!(
+            validate_v2_record_value("store_export", &float_grade).unwrap_err().code,
+            ReasonCode::SchemaTypeOrVariantMismatch
+        );
+
+        // NB-3: oneOf discriminator + matching generic branch rejects; bogus module never panics.
+        let oneof_overlap = json!({
+            "oneOf": [
+                {"type": "object", "properties": {"kind": {"const": "x"}}, "required": ["kind"]},
+                {"type": "object"}
+            ]
+        });
+        assert_eq!(
+            evaluate_schema(&oneof_overlap, &json!({"kind": "x"})).unwrap_err().code,
+            ReasonCode::SchemaTypeOrVariantMismatch
+        );
+        assert!(try_schema_v2("bogus").is_err());
+        let bogus_schema = schema_v2("bogus");
+        assert!(evaluate_schema(&bogus_schema, &json!({})).is_err());
+        assert_eq!(
+            validate_v2_record_value("bogus", &json!({})).unwrap_err().code,
+            ReasonCode::SemanticVersionOrSealMismatch
+        );
+        assert_eq!(
+            validate_v2_stream_str("bogus", "{}").unwrap_err().code,
+            ReasonCode::SemanticVersionOrSealMismatch
+        );
+
+        // NB-4: StreamHeader.producer with ZWSP or Tag char rejects.
+        for bad_prod in ["\u{200b}", "\u{E0041}"] {
+            let s = format!(
+                "{{\"schema_id\":\"klaw.spec.v2.api_worker\",\"producer\":\"{bad_prod}\",\"expected_rows\":1}}\n{{\"spec_version\":\"2.0.0\",\"toolchain_sha256\":\"{}\",\"payload_sha256\":\"{}\"}}\n",
+                "c".repeat(64),
+                "d".repeat(64)
+            );
+            assert_eq!(
+                validate_v2_stream_str("api_worker", &s).unwrap_err().code,
+                ReasonCode::ParseInvalidJsonOrEnvelope
+            );
+        }
+
+        // NB-5: Schema-only rejects 99:99:99 and 2.0.0-01 while accepting valid SemVer/RFC3339 controls.
+        let snap_schema = schema_v2("snapshot");
+        let mut snap_bad_t = snap_tag.clone();
+        snap_bad_t["snapshot_id"] = json!("snap-ok");
+        snap_bad_t["captured_at"] = json!("2026-01-01T99:99:99Z");
+        assert_eq!(
+            evaluate_schema(&snap_schema, &snap_bad_t).unwrap_err().code,
+            ReasonCode::SchemaPatternMismatch
+        );
+        let api_schema = schema_v2("api_worker");
+        assert_eq!(
+            evaluate_schema(&api_schema, &json!({
+                "spec_version": "2.0.0-01",
+                "toolchain_sha256": "c".repeat(64),
+                "payload_sha256": "d".repeat(64)
+            })).unwrap_err().code,
+            ReasonCode::SchemaPatternMismatch
+        );
+        for ok_ver in ["2.0.0-0.3.7", "2.0.0+001", "2.0.0--1"] {
+            assert!(evaluate_schema(&api_schema, &json!({
+                "spec_version": ok_ver,
+                "toolchain_sha256": "c".repeat(64),
+                "payload_sha256": "d".repeat(64)
+            })).is_ok());
+        }
     }
 }
