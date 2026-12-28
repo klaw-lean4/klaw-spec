@@ -1980,6 +1980,24 @@ mod tests {
     }
 
     #[test]
+    fn stream_and_meta_cap_controls_inv10() {
+        // Empty stream is a vacuous pass (INV-03).
+        let empty = "{\"schema_id\":\"klaw.spec.v2.snapshot\",\"producer\":\"t\",\"expected_rows\":0}\n";
+        assert!(validate_v2_stream_str("snapshot", empty).is_err());
+        let bogus = "{\"schema_id\":\"klaw.spec.v2.snapshot\",\"producer\":\"t\",\"expected_rows\":1,\"bogus\":1}\n{}\n";
+        assert!(validate_v2_stream_str("snapshot", bogus).is_err());
+        // _meta first line over 64 KiB rejects at parse stage.
+        let big = format!(
+            "{{\"record_kind\":\"sem_meta\",\"header\":{{\"_meta\":true,\"ast\":\"{}\"}}}}",
+            "a".repeat(70_000)
+        );
+        let err = validate_v2_record_str("sem_cache", &big).unwrap_err();
+        assert_eq!(err.code, ReasonCode::ParseInvalidJsonOrEnvelope);
+        // Unknown module returns Err, never panics.
+        assert!(validate_v2_record_str("bogus", "{}").is_err());
+    }
+
+    #[test]
     fn typed_validate_v2_controls() {
         let pin = crate::InputPin {
             spec_version: "2.0.0".into(),
