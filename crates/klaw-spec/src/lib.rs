@@ -7,6 +7,7 @@ pub mod sentence_ir;
 pub mod snapshot;
 pub mod store_abi;
 pub mod store_export;
+pub mod v2;
 pub mod verification;
 
 pub use api_worker::InputPin;
@@ -27,6 +28,11 @@ pub use store_export::{
     ExportFileDigest, LeanArtInput, LeanEdgeInput, LeanExportManifest, LeanLawInput,
     ReportBundleManifest, StoreExportContractRecord, StoreReportMetrics, EMPTYABLE_EXPORT_FILES,
     EMPTY_FILE_SHA256,
+};
+pub use v2::{
+    check_negative_case, evaluate_schema, parse_strict_json, schema_v2, validate_v2_record_str,
+    validate_v2_semantic, validate_v2_stream_str, NegativeVectorCase, ReasonCode, V2Error,
+    V2_MODULES,
 };
 pub use verification::{
     AmbiguityKind, CitationEdge, ConflictCertificate, DelegationEdge, DelegationTargetKind,
@@ -55,10 +61,7 @@ pub fn schema_v1_for<T: schemars::JsonSchema>() -> schemars::Schema {
 /// Validates that an OpenAPI v1 YAML specification documents all required routes,
 /// contains zero remaining `x-klaw-undocumented-legacy-routes` entries, has unique
 /// `operationId`s, and resolves every local `#/components/...` `$ref`.
-pub fn validate_openapi_contract_str(
-    yaml: &str,
-    required_paths: &[&str],
-) -> Result<usize, String> {
+pub fn validate_openapi_contract_str(yaml: &str, required_paths: &[&str]) -> Result<usize, String> {
     use std::collections::BTreeSet;
 
     if !yaml.lines().any(|l| l.trim() == "openapi: 3.1.0") {
@@ -125,7 +128,10 @@ pub fn validate_openapi_contract_str(
             }
         }
         if let Some(pos) = trimmed.find("$ref:") {
-            let target = trimmed[pos + 5..].trim().trim_matches('"').trim_matches('\'');
+            let target = trimmed[pos + 5..]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
             refs.push((line_no, target.to_string()));
         }
     }
@@ -146,9 +152,7 @@ pub fn validate_openapi_contract_str(
     for (line_no, r) in refs {
         if let Some(param) = r.strip_prefix("#/components/parameters/") {
             if !defined_params.contains(param) {
-                return Err(format!(
-                    "line {line_no}: unresolved parameter $ref `{r}`"
-                ));
+                return Err(format!("line {line_no}: unresolved parameter $ref `{r}`"));
             }
         } else if let Some(schema) = r.strip_prefix("#/components/schemas/") {
             if !defined_schemas.contains(schema) {
@@ -246,9 +250,7 @@ fn yaml_parse_flow(buf: &str, line_no: usize) -> Result<Option<usize>, String> {
             }
             b':' => {
                 let next = b.get(i + 1).copied();
-                if next.is_none()
-                    || matches!(next, Some(b' ' | b'\t' | b',' | b']' | b'}'))
-                {
+                if next.is_none() || matches!(next, Some(b' ' | b'\t' | b',' | b']' | b'}')) {
                     if let Some(top) = stack.last_mut() {
                         if top.1 {
                             return Err(format!(
@@ -341,7 +343,9 @@ pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
             if !trimmed.is_empty() && !trimmed.starts_with('#') {
                 if yaml_leading_spaces(raw) > cont {
                     let plain_cont = yaml_strip_plain_comment(trimmed);
-                    if yaml_has_plain_colon_space(plain_cont) || plain_cont.trim_end().ends_with(':') {
+                    if yaml_has_plain_colon_space(plain_cont)
+                        || plain_cont.trim_end().ends_with(':')
+                    {
                         return Err(format!(
                             "line {line_no}: unquoted `: ` inside a multi-line plain scalar — quote the value"
                         ));
@@ -466,10 +470,7 @@ pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
             let header = node[1..].split('#').next().unwrap_or("").trim();
             let chomp_count = header.bytes().filter(|b| matches!(b, b'+' | b'-')).count();
             let indent_count = header.bytes().filter(|b| matches!(b, b'1'..=b'9')).count();
-            if chomp_count > 1
-                || indent_count > 1
-                || chomp_count + indent_count != header.len()
-            {
+            if chomp_count > 1 || indent_count > 1 || chomp_count + indent_count != header.len() {
                 return Err(format!(
                     "line {line_no}: invalid block scalar header `{node}`"
                 ));
@@ -598,8 +599,11 @@ mod tests {
 
         for (name, generated) in schemas {
             let path = dir.join(name);
-            let pretty = format!("{}
-", serde_json::to_string_pretty(&generated).unwrap());
+            let pretty = format!(
+                "{}
+",
+                serde_json::to_string_pretty(&generated).unwrap()
+            );
             if update {
                 std::fs::write(&path, &pretty).unwrap();
             } else {
@@ -612,7 +616,8 @@ mod tests {
                 let existing_val: serde_json::Value =
                     serde_json::from_str(&existing).expect("valid json in schema file");
                 assert_eq!(
-                    existing_val, generated,
+                    existing_val,
+                    generated,
                     "schema drift detected in {}",
                     path.display()
                 );
@@ -644,8 +649,14 @@ mod tests {
         // Tuple coordinates stay Draft-07 array-form items; prefixItems is
         // a 2020-12 keyword Draft-07 validators would silently ignore.
         let coord = &ast["definitions"]["UnitCoord"];
-        assert!(coord["items"].is_array(), "UnitCoord items must be array-form: {coord}");
-        assert!(coord.get("prefixItems").is_none(), "prefixItems leaked: {coord}");
+        assert!(
+            coord["items"].is_array(),
+            "UnitCoord items must be array-form: {coord}"
+        );
+        assert!(
+            coord.get("prefixItems").is_none(),
+            "prefixItems leaked: {coord}"
+        );
         let hierarchy = &ast["definitions"]["ScopeEnvelope"]["properties"]["hierarchy_level"];
         assert_eq!(hierarchy["maximum"], serde_json::json!(255));
         let bad: Result<ScopeEnvelope, _> = serde_json::from_value(serde_json::json!({
@@ -665,7 +676,10 @@ mod tests {
             "is_context_skeleton": false,
             "valid_window": { "from": "2026-01-01", "to": null }
         }));
-        assert!(good.is_ok(), "hierarchy_level 255 must be accepted: {good:?}");
+        assert!(
+            good.is_ok(),
+            "hierarchy_level 255 must be accepted: {good:?}"
+        );
     }
 
     fn roundtrip_jsonl<T>(filename: &str)
@@ -676,7 +690,9 @@ mod tests {
         let content = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("missing vector {}: {e}", path.display()));
         let mut lines = content.lines().filter(|l| !l.trim().is_empty());
-        let header_line = lines.next().expect("vector file must have a StreamHeader line");
+        let header_line = lines
+            .next()
+            .expect("vector file must have a StreamHeader line");
         let header: StreamHeader =
             serde_json::from_str(header_line).expect("first line must be valid StreamHeader");
         let mut count = 0u64;
@@ -685,7 +701,10 @@ mod tests {
                 .unwrap_or_else(|e| panic!("failed to parse {filename} row {count}: {e}"));
             let reencoded = serde_json::to_string(&parsed).unwrap();
             let reparsed: T = serde_json::from_str(&reencoded).unwrap();
-            assert_eq!(parsed, reparsed, "round-trip mismatch in {filename} row {count}");
+            assert_eq!(
+                parsed, reparsed,
+                "round-trip mismatch in {filename} row {count}"
+            );
             count += 1;
         }
         assert_eq!(
@@ -709,7 +728,8 @@ mod tests {
 
     #[test]
     fn deny_unknown_fields_enforced() {
-        let bad = r#"{"spec_version":"1.0.0","toolchain_sha256":"a","payload_sha256":"b","extra":1}"#;
+        let bad =
+            r#"{"spec_version":"1.0.0","toolchain_sha256":"a","payload_sha256":"b","extra":1}"#;
         assert!(serde_json::from_str::<InputPin>(bad).is_err());
     }
 
@@ -783,20 +803,12 @@ mod tests {
             && yaml.contains("gpu_backend: { type: string }")
             && yaml.contains("req_vram_mb: { type: integer }")
             && !yaml.contains("last_seen_secs:")
-            && schema_required_fields(yaml, "ErrorResponse")
-                == Some(vec!["error", "message"])
+            && schema_required_fields(yaml, "ErrorResponse") == Some(vec!["error", "message"])
             && schema_required_fields(yaml, "SseMaxClientsErrorResponse")
                 == Some(vec!["ok", "error", "max_clients"])
             && schema_required_fields(yaml, "ObservabilitySnapshot")
                 == Some(vec![
-                    "http",
-                    "sse",
-                    "workers",
-                    "plane2",
-                    "graph",
-                    "verify",
-                    "norms",
-                    "storage",
+                    "http", "sse", "workers", "plane2", "graph", "verify", "norms", "storage",
                 ])
             && schema_required_fields(yaml, "MetricsSummaryResponse")
                 == Some(vec![
@@ -848,8 +860,7 @@ mod tests {
                     "attempts",
                     "updated_at",
                 ])
-            && schema_required_fields(yaml, "WorkerJobResultResponse")
-                == Some(vec!["ok", "job"])
+            && schema_required_fields(yaml, "WorkerJobResultResponse") == Some(vec!["ok", "job"])
             && schema_required_fields(yaml, "ReviewRecord")
                 == Some(vec![
                     "id",
@@ -885,7 +896,9 @@ mod tests {
         assert!(validate_openapi_yaml_syntax("a: foo:\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: \"unterminated\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: >\n  plain: ok\n").is_ok());
-        assert!(validate_openapi_yaml_syntax("description: first\n  second # comment: ok\n").is_ok());
+        assert!(
+            validate_openapi_yaml_syntax("description: first\n  second # comment: ok\n").is_ok()
+        );
         assert!(validate_openapi_yaml_syntax("a: { x: foo:, y: 1 }\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: { type: string: }\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: [foo:]\n").is_ok());
@@ -899,8 +912,12 @@ mod tests {
         )
         .is_err());
         // Anchors/tags, mid-plain apostrophes, multi-line flow comments, and invalid block headers.
-        assert!(validate_openapi_yaml_syntax("a: &x { type: string }\nb: !!str \"c: d\"\n").is_ok());
-        assert!(validate_openapi_yaml_syntax("items:\n  - it's fine\n  - it's: bad: plain\n").is_err());
+        assert!(
+            validate_openapi_yaml_syntax("a: &x { type: string }\nb: !!str \"c: d\"\n").is_ok()
+        );
+        assert!(
+            validate_openapi_yaml_syntax("items:\n  - it's fine\n  - it's: bad: plain\n").is_err()
+        );
         assert!(validate_openapi_yaml_syntax("items:\n  - it's fine\nit's: ok\n").is_ok());
         assert!(validate_openapi_yaml_syntax("a: [\n  x, # comment: ok\n  y\n]\n").is_ok());
         assert!(validate_openapi_yaml_syntax("a: >-2\n  ok\n").is_ok());
@@ -967,10 +984,14 @@ mod tests {
         );
         assert!(validate_openapi_contract_str(&with_undoc, &required).is_err());
 
-        let missing_job_route = yaml.replace("  /v1/workers/jobs/{job_id}:", "  /v1/workers/jobs_legacy:");
+        let missing_job_route =
+            yaml.replace("  /v1/workers/jobs/{job_id}:", "  /v1/workers/jobs_legacy:");
         assert!(validate_openapi_contract_str(&missing_job_route, &required).is_err());
 
-        let broken_ref = yaml.replace("#/components/schemas/StoreStats", "#/components/schemas/MissingType");
+        let broken_ref = yaml.replace(
+            "#/components/schemas/StoreStats",
+            "#/components/schemas/MissingType",
+        );
         assert!(validate_openapi_contract_str(&broken_ref, &required).is_err());
 
         // [INV-01/INV-10] /v1/laws/{law_id}/graph 및 /v1/workers* 스키마는 실제 klaw-serve 응답 구조체와 1:1 이어야 한다.
@@ -999,7 +1020,10 @@ mod tests {
         let missing_err_schema = yaml.replace("    ErrorResponse:", "    LegacyErrorResponse:");
         assert!(!worker_queue_schema_matches_serve(&missing_err_schema));
         assert!(validate_openapi_contract_str(&missing_err_schema, &required).is_err());
-        let drifted_gpu_type = yaml.replace("gpu_name: { type: string }", "gpu_name: { type: [string, \"null\"] }");
+        let drifted_gpu_type = yaml.replace(
+            "gpu_name: { type: string }",
+            "gpu_name: { type: [string, \"null\"] }",
+        );
         assert!(!worker_queue_schema_matches_serve(&drifted_gpu_type));
         let open_obs = yaml.replace(
             "$ref: \"#/components/schemas/ObservabilitySnapshot\"",

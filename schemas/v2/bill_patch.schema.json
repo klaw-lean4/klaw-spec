@@ -1,0 +1,327 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "CalendarDate": {
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "type": "string"
+    },
+    "CorpusKind": {
+      "description": "Canonical corpus categories tracked by snapshot manifests.",
+      "enum": [
+        "law",
+        "admin_rule",
+        "local_ordinance",
+        "precedent",
+        "constitutional_decision",
+        "interpretation",
+        "bill",
+        "treaty"
+      ],
+      "type": "string"
+    },
+    "DocUid": {
+      "additionalProperties": false,
+      "description": "Unique document identifier across corpora and effective dates.",
+      "properties": {
+        "corpus": {
+          "$ref": "#/definitions/CorpusKind"
+        },
+        "eff_date": {
+          "$ref": "#/definitions/CalendarDate"
+        },
+        "mst": {
+          "minLength": 1,
+          "pattern": "^(?:[^.\\s/\\\\\\u0000-\\u001f\\u007f]+(?:\\.[^.\\s/\\\\\\u0000-\\u001f\\u007f]+)*\\.?)$",
+          "type": "string"
+        },
+        "raw_id": {
+          "minLength": 1,
+          "pattern": "^(?:[^.\\s/\\\\\\u0000-\\u001f\\u007f]+(?:\\.[^.\\s/\\\\\\u0000-\\u001f\\u007f]+)*\\.?)$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "corpus",
+        "raw_id",
+        "mst",
+        "eff_date"
+      ],
+      "type": "object"
+    },
+    "PartialAmendOp": {
+      "description": "Granular partial-amendment operations on statutory units.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "insert_unit",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/definitions/UnitCoord"
+            },
+            "text": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "target",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "delete_unit",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/definitions/UnitCoord"
+            }
+          },
+          "required": [
+            "op",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "new_span": {
+              "type": "string"
+            },
+            "old_span": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "op": {
+              "const": "replace_span",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/definitions/UnitCoord"
+            }
+          },
+          "required": [
+            "op",
+            "target",
+            "old_span",
+            "new_span"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "$ref": "#/definitions/UnitCoord"
+            },
+            "op": {
+              "const": "renumber_unit",
+              "type": "string"
+            },
+            "to": {
+              "$ref": "#/definitions/UnitCoord"
+            }
+          },
+          "required": [
+            "op",
+            "from",
+            "to"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "cross_law_addendum_patch",
+              "type": "string"
+            },
+            "ops": {
+              "items": {
+                "$ref": "#/definitions/PartialAmendOp"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "target_doc": {
+              "$ref": "#/definitions/DocUid"
+            }
+          },
+          "required": [
+            "op",
+            "target_doc",
+            "ops"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "condition_text": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "effective_from": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CalendarDate"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "const": "transitional_condition",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/definitions/UnitCoord"
+            }
+          },
+          "required": [
+            "op",
+            "target",
+            "condition_text"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UnitCoord": {
+      "description": "Canonical coordinate of a statutory unit `(DocUid, ArtCode, ParaNo, ItemCode, SubCode)`.",
+      "items": [
+        {
+          "$ref": "#/definitions/DocUid"
+        },
+        {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      ],
+      "maxItems": 5,
+      "minItems": 5,
+      "type": "array"
+    }
+  },
+  "description": "klaw-spec v2 contract for module bill_patch (RFC-0004). Draft-07; semantic validate_v2 obligation applies.",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "doc": {
+          "$ref": "#/definitions/DocUid"
+        },
+        "effective_date": {
+          "$ref": "#/definitions/CalendarDate"
+        },
+        "kind": {
+          "const": "enact_law",
+          "type": "string"
+        },
+        "title": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "doc",
+        "title",
+        "effective_date"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "doc": {
+          "$ref": "#/definitions/DocUid"
+        },
+        "effective_date": {
+          "$ref": "#/definitions/CalendarDate"
+        },
+        "kind": {
+          "const": "full_amend_law",
+          "type": "string"
+        },
+        "title": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "doc",
+        "title",
+        "effective_date"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "doc": {
+          "$ref": "#/definitions/DocUid"
+        },
+        "effective_date": {
+          "$ref": "#/definitions/CalendarDate"
+        },
+        "kind": {
+          "const": "partial_amend_op",
+          "type": "string"
+        },
+        "operations": {
+          "items": {
+            "$ref": "#/definitions/PartialAmendOp"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "doc",
+        "effective_date",
+        "operations"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "LegislativePatch"
+}
