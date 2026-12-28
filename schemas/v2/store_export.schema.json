@@ -61,7 +61,7 @@
         },
         "dst_law": {
           "minLength": 1,
-          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "pattern": "^(?:[^.\\s/\\\\\\u0000-\\u001f\\u007f]+(?:\\.[^.\\s/\\\\\\u0000-\\u001f\\u007f]+)*\\.?)$",
           "type": "string"
         },
         "is_external": {
@@ -69,7 +69,7 @@
         },
         "kind": {
           "minLength": 1,
-          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "pattern": "^(?:[^.\\s/\\\\\\u0000-\\u001f\\u007f]+(?:\\.[^.\\s/\\\\\\u0000-\\u001f\\u007f]+)*\\.?)$",
           "type": "string"
         },
         "src_art_jo": {
@@ -79,7 +79,7 @@
         },
         "src_law": {
           "minLength": 1,
-          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "pattern": "^(?:[^.\\s/\\\\\\u0000-\\u001f\\u007f]+(?:\\.[^.\\s/\\\\\\u0000-\\u001f\\u007f]+)*\\.?)$",
           "type": "string"
         }
       },
@@ -116,7 +116,23 @@
           "additionalProperties": false,
           "properties": {
             "KLawStoreExport.lean": {
-              "$ref": "#/definitions/ExportFileDigest"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ExportFileDigest"
+                },
+                {
+                  "properties": {
+                    "bytes": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "bytes"
+                  ],
+                  "type": "object"
+                }
+              ]
             },
             "conflicts.jsonl": {
               "$ref": "#/definitions/ExportFileDigest"
@@ -125,7 +141,23 @@
               "$ref": "#/definitions/ExportFileDigest"
             },
             "laws.jsonl": {
-              "$ref": "#/definitions/ExportFileDigest"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ExportFileDigest"
+                },
+                {
+                  "properties": {
+                    "bytes": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "bytes"
+                  ],
+                  "type": "object"
+                }
+              ]
             },
             "norms.jsonl": {
               "$ref": "#/definitions/ExportFileDigest"
@@ -209,7 +241,7 @@
         },
         "bare_id": {
           "minLength": 1,
-          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "pattern": "^(?:[^.\\s/\\\\\\u0000-\\u001f\\u007f]+(?:\\.[^.\\s/\\\\\\u0000-\\u001f\\u007f]+)*\\.?)$",
           "type": "string"
         },
         "effective": {
@@ -218,17 +250,17 @@
         },
         "kind": {
           "minLength": 1,
-          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "pattern": "^(?:[^.\\s/\\\\\\u0000-\\u001f\\u007f]+(?:\\.[^.\\s/\\\\\\u0000-\\u001f\\u007f]+)*\\.?)$",
           "type": "string"
         },
         "law_id": {
           "minLength": 1,
-          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "pattern": "^(?:[^.\\s/\\\\\\u0000-\\u001f\\u007f]+(?:\\.[^.\\s/\\\\\\u0000-\\u001f\\u007f]+)*\\.?)$",
           "type": "string"
         },
         "mst": {
           "minLength": 1,
-          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "pattern": "^(?:[^.\\s/\\\\\\u0000-\\u001f\\u007f]+(?:\\.[^.\\s/\\\\\\u0000-\\u001f\\u007f]+)*\\.?)$",
           "type": "string"
         },
         "name": {
@@ -267,10 +299,42 @@
               "$ref": "#/definitions/ExportFileDigest"
             },
             "metrics.json": {
-              "$ref": "#/definitions/ExportFileDigest"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ExportFileDigest"
+                },
+                {
+                  "properties": {
+                    "bytes": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "bytes"
+                  ],
+                  "type": "object"
+                }
+              ]
             },
             "report.md": {
-              "$ref": "#/definitions/ExportFileDigest"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ExportFileDigest"
+                },
+                {
+                  "properties": {
+                    "bytes": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "bytes"
+                  ],
+                  "type": "object"
+                }
+              ]
             }
           },
           "required": [
@@ -330,8 +394,7 @@
         },
         "cases_by_court": {
           "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
             "type": "integer"
           },
           "type": "object"
@@ -343,8 +406,7 @@
         },
         "conflicts_by_grade": {
           "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
             "type": "integer"
           },
           "propertyNames": {
@@ -354,8 +416,7 @@
         },
         "conflicts_by_kind": {
           "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
             "type": "integer"
           },
           "type": "object"
@@ -367,8 +428,7 @@
         },
         "edges_by_kind": {
           "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
             "type": "integer"
           },
           "type": "object"
@@ -393,8 +453,7 @@
         },
         "laws_by_kind": {
           "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
             "type": "integer"
           },
           "type": "object"
@@ -406,8 +465,7 @@
         },
         "norms_by_modality": {
           "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
             "type": "integer"
           },
           "type": "object"

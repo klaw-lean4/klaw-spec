@@ -245,7 +245,11 @@ fn type_matches(want: &str, v: &Value) -> bool {
         "object" => v.is_object(),
         "array" => v.is_array(),
         "string" => v.is_string(),
-        "integer" => v.as_i64().is_some() || v.as_u64().is_some(),
+        "integer" => {
+            v.as_i64().is_some()
+                || v.as_u64().is_some()
+                || v.as_f64().map(|n| n.fract() == 0.0).unwrap_or(false)
+        }
         "number" => v.is_number(),
         _ => false,
     }
@@ -564,13 +568,23 @@ fn eval(schema: &Value, inst: &Value, root: &Value, pointer: &str, out: &mut Vec
         }
         if let Some(names) = s.get("propertyNames") {
             for key in obj.keys() {
+                let mut sub = Vec::new();
                 eval(
                     names,
                     &Value::String(key.clone()),
                     root,
                     &format!("{pointer}/{key}"),
-                    out,
+                    &mut sub,
                 );
+                // RFC-0004 2.2: propertyNames violations are
+                // SCHEMA_REQUIRED_OR_UNKNOWN_FIELD (priority 2).
+                for v in sub {
+                    out.push(violation(
+                        ReasonCode::SchemaRequiredOrUnknownField,
+                        &v.pointer,
+                        format!("property name {key:?} rejected: {}", v.detail),
+                    ));
+                }
             }
         }
         match s.get("additionalProperties") {
@@ -627,7 +641,8 @@ pub fn evaluate_schema(schema: &Value, inst: &Value) -> V2Result<()> {
 
 const HEX64: &str = "^[0-9a-f]{64}$";
 const HEX16: &str = "^[0-9a-f]{16}$";
-const TOKEN: &str = "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$";
+const TOKEN: &str =
+    "^(?:[^.\\s/\\\\\\u0000-\\u001f\\u007f]+(?:\\.[^.\\s/\\\\\\u0000-\\u001f\\u007f]+)*\\.?)$";
 const NONBLANK: &str = "\\S";
 
 fn is_string_schema(s: &Map<String, Value>) -> bool {
@@ -692,6 +707,17 @@ fn tighten_property(module: &str, definition: &str, prop: &str, schema: &mut Val
                 "propertyNames".into(),
                 json!({"pattern": "^(A|B|C|M|Abstained)$"}),
             );
+            s.insert(
+                "additionalProperties".into(),
+                json!({"type": "integer", "minimum": 1}),
+            );
+        }
+        "laws_by_kind" | "edges_by_kind" | "norms_by_modality" | "conflicts_by_kind"
+        | "cases_by_court" => {
+            s.insert(
+                "additionalProperties".into(),
+                json!({"type": "integer", "minimum": 1}),
+            );
         }
         "sections" | "operations" | "ops" | "readings" | "norm_ids" | "articles" => {
             if s.get("type") == Some(&json!("array")) {
@@ -708,7 +734,7 @@ fn tighten_property(module: &str, definition: &str, prop: &str, schema: &mut Val
             s.insert("const".into(), json!(id));
         }
         "law_id" if module == "sem_cache" => {
-            set_pattern(s, "^[^_\\s/\\\\:*?\"<>|\\u0000-\\u001f][^\\s/\\\\:*?\"<>|\\u0000-\\u001f]*$");
+            set_pattern(s, "^[^_.\\s/\\\\:*?\"<>|\\u0000-\\u001f](?:[^\\s/\\\\:*?\"<>|\\u0000-\\u001f]*[^.\\s/\\\\:*?\"<>|\\u0000-\\u001f])?$");
             s.insert("maxLength".into(), json!(238));
         }
         "shard_file" => {
@@ -730,10 +756,14 @@ fn tighten_property(module: &str, definition: &str, prop: &str, schema: &mut Val
             set_pattern(s, TOKEN);
             set_min_length(s, 1);
         }
+        "name" if definition == "SectionDigest" => {
+            set_pattern(s, "^[^.\\s/\\\\:*?\"<>|\\u0000-\\u001f](?:[^\\s/\\\\:*?\"<>|\\u0000-\\u001f]*[^.\\s/\\\\:*?\"<>|\\u0000-\\u001f])?$");
+            set_min_length(s, 1);
+        }
         "snapshot_id" | "source_revision" | "rule_id" | "summary" | "modality"
         | "witness_kind" | "reading_id" | "reason_code" | "envelope_reason" | "title"
         | "text" | "old_span" | "condition_text" | "consequence" | "diagnostic"
-        | "raw_ref" | "raw_phrase" | "name" if definition == "SectionDigest" || module != "store_export" => {
+        | "raw_ref" | "raw_phrase" => {
             if prop == "name" && module == "store_export" {
                 // LeanLawInput.name is display text; leave unconstrained.
             } else {
@@ -759,7 +789,20 @@ fn tighten_property(module: &str, definition: &str, prop: &str, schema: &mut Val
                 .unwrap_or_else(|| json!({"$ref": "#/definitions/ExportFileDigest"}));
             let mut props = Map::new();
             for key in keys {
-                props.insert(key.to_string(), digest.clone());
+                if crate::EMPTYABLE_EXPORT_FILES.contains(key) {
+                    props.insert(key.to_string(), digest.clone());
+                } else {
+                    // Non-emptyable companion: bytes minimum 1, expressed
+                    // as allOf over the shared digest definition.
+                    props.insert(
+                        key.to_string(),
+                        json!({"allOf": [digest.clone(), {
+                            "type": "object",
+                            "properties": {"bytes": {"type": "integer", "minimum": 1}},
+                            "required": ["bytes"]
+                        }]}),
+                    );
+                }
             }
             s.insert("properties".into(), Value::Object(props));
             s.insert(
@@ -929,7 +972,12 @@ fn check_doc_uid(doc: &crate::DocUid) -> V2Result<()> {
 
 fn check_coord(coord: &crate::UnitCoord) -> V2Result<()> {
     check_doc_uid(&coord.0)?;
-    if coord.1.trim().is_empty() {
+    if coord
+        .1
+        .chars()
+        .all(|c| c.is_whitespace() || c.is_control() || is_format_char(c))
+        || coord.1.chars().any(|c| c.is_control() || is_format_char(c))
+    {
         return Err(semantic(
             ReasonCode::SemanticUnsafeTokenOrFormatChar,
             "ArtCode must be non-blank",
@@ -938,8 +986,18 @@ fn check_coord(coord: &crate::UnitCoord) -> V2Result<()> {
     Ok(())
 }
 
+fn is_format_char(c: char) -> bool {
+    // Unicode Cf/Zl/Zp subset relevant to token spoofing.
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+}
+
 fn check_nonblank(field: &str, value: &str) -> V2Result<()> {
-    if value.trim().is_empty() {
+    if value
+        .chars()
+        .all(|c| c.is_whitespace() || c.is_control() || is_format_char(c))
+    {
         return Err(semantic(
             ReasonCode::SemanticUnsafeTokenOrFormatChar,
             format!("{field} must be non-blank"),
@@ -956,6 +1014,93 @@ fn check_record_id(id: &crate::RecordId) -> V2Result<()> {
         ));
     }
     Ok(())
+}
+
+fn validate_semver_suffixes(version: &str) -> V2Result<()> {
+    let bad = || {
+        semantic(
+            ReasonCode::SemanticVersionOrSealMismatch,
+            format!("spec_version is not valid SemVer: {version:?}"),
+        )
+    };
+    let (core_pre, build) = match version.split_once('+') {
+        Some((a, b)) => (a, Some(b)),
+        None => (version, None),
+    };
+    if let Some((_, pre)) = core_pre.split_once('-') {
+        for ident in pre.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || (ident.bytes().all(|b| b.is_ascii_digit())
+                    && ident.len() > 1
+                    && ident.starts_with('0'))
+            {
+                return Err(bad());
+            }
+        }
+    }
+    if let Some(build) = build {
+        for ident in build.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(bad());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_rfc3339_time(s: &str) -> V2Result<()> {
+    let bad = || {
+        semantic(
+            ReasonCode::SemanticCalendarOrWindowInvalid,
+            format!("captured_at is not a valid RFC 3339 timestamp: {s:?}"),
+        )
+    };
+    let time = s.get(11..19).ok_or_else(bad)?;
+    let mut parts = time.split(':');
+    let (h, mi, sec) = (
+        parts
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .ok_or_else(bad)?,
+        parts
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .ok_or_else(bad)?,
+        parts
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .ok_or_else(bad)?,
+    );
+    if h > 23 || mi > 59 || sec > 60 {
+        return Err(bad());
+    }
+    let rest = &s[19..];
+    let offset = rest
+        .strip_prefix(|c: char| c == '.')
+        .map(|frac| {
+            let digits: usize = frac.chars().take_while(|c| c.is_ascii_digit()).count();
+            &frac[digits..]
+        })
+        .unwrap_or(rest);
+    if offset == "Z" {
+        return Ok(());
+    }
+    let bytes = offset.as_bytes();
+    if bytes.len() == 6 && (bytes[0] == b'+' || bytes[0] == b'-') && bytes[3] == b':' {
+        let oh: u32 = offset[1..3].parse().map_err(|_| bad())?;
+        let om: u32 = offset[4..6].parse().map_err(|_| bad())?;
+        if oh <= 23 && om <= 59 {
+            return Ok(());
+        }
+    }
+    Err(bad())
 }
 
 fn typed<T: serde::de::DeserializeOwned>(module: &str, record: &Value) -> V2Result<T> {
@@ -990,6 +1135,7 @@ pub fn validate_v2_semantic(module: &str, record: &Value) -> V2Result<()> {
             crate::CalendarDate::parse(date_part).map_err(|e| {
                 semantic(ReasonCode::SemanticCalendarOrWindowInvalid, e.to_string())
             })?;
+            validate_rfc3339_time(&m.captured_at)?;
             m.conservation.validate().map_err(|e| {
                 semantic(
                     ReasonCode::SemanticConservationOrCountMismatch,
@@ -1000,6 +1146,7 @@ pub fn validate_v2_semantic(module: &str, record: &Value) -> V2Result<()> {
         "ast" => {
             let u: crate::AstUnit = typed(module, record)?;
             check_coord(&u.coord)?;
+            check_nonblank("text", &u.text)?;
             u.envelope.validate().map_err(|e| {
                 let code = if e.contains("valid_window") {
                     ReasonCode::SemanticCalendarOrWindowInvalid
@@ -1184,10 +1331,29 @@ pub fn validate_v2_semantic(module: &str, record: &Value) -> V2Result<()> {
             let mut seen = BTreeSet::new();
             for section in &h.sections {
                 check_nonblank("section name", &section.name)?;
-                if section
+                let stem = section
                     .name
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace() || "/\\:*?\"<>|".contains(c))
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                if section.name == "."
+                    || section.name.contains("..")
+                    || section.name.ends_with('.')
+                    || matches!(
+                        stem.as_str(),
+                        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                    )
+                    || (stem.len() == 4
+                        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                        && stem.as_bytes()[3].is_ascii_digit()
+                        && stem.as_bytes()[3] != b'0')
+                    || section.name.chars().any(|c| {
+                        c.is_control()
+                            || c.is_whitespace()
+                            || is_format_char(c)
+                            || "/\\:*?\"<>|".contains(c)
+                    })
                 {
                     return Err(semantic(
                         ReasonCode::SemanticUnsafeTokenOrFormatChar,
@@ -1238,6 +1404,7 @@ pub fn validate_v2_semantic(module: &str, record: &Value) -> V2Result<()> {
                 .unwrap_or("")
                 .split('.')
                 .collect();
+            validate_semver_suffixes(&pin.spec_version)?;
             if parts.len() != 3
                 || parts.iter().any(|p| {
                     p.is_empty()
@@ -1296,6 +1463,10 @@ pub fn validate_v2_semantic(module: &str, record: &Value) -> V2Result<()> {
                                 e.detail,
                             ));
                         }
+                        return Err(semantic(
+                            ReasonCode::SemanticVersionOrSealMismatch,
+                            format!("embedded rules body is not valid JSON: {}", e.detail),
+                        ));
                     }
                 }
             }
@@ -1359,10 +1530,50 @@ fn rewrite_store_export_schema_id(record: &mut Value) -> V2Result<()> {
 /// Full v2 pipeline for one raw JSON record line:
 /// strict parse -> Draft-07 schema -> semantic `validate_v2`.
 pub fn validate_v2_record_str(module: &str, raw: &str) -> V2Result<Value> {
+    if !V2_MODULES.contains(&module) {
+        return Err(semantic(
+            ReasonCode::SemanticVersionOrSealMismatch,
+            format!("unknown v2 module {module}"),
+        ));
+    }
+    // RFC-0004 2.1: sem_cache _meta first line is capped at 64 KiB.
+    if module == "sem_cache"
+        && raw.len() as u64 > crate::sem_cache::MAX_META_FIRST_LINE_BYTES
+        && raw.contains("\"_meta\"")
+    {
+        return Err(V2Error::new(
+            ReasonCode::ParseInvalidJsonOrEnvelope,
+            "_meta first line exceeds 64 KiB cap",
+        ));
+    }
     let record = parse_strict_json(raw)?;
+    // RFC-0004 section 3: a v1 store_export id is an explicit major
+    // version mismatch, never a silent promotion.
+    if module == "store_export" && raw.contains("klaw.store.v1.") {
+        return Err(semantic(
+            ReasonCode::SemanticVersionOrSealMismatch,
+            "klaw.store.v1.* schema_id in v2 stream",
+        ));
+    }
     evaluate_schema(&schema_v2(module), &record)?;
     validate_v2_semantic(module, &record)?;
     Ok(record)
+}
+
+/// Full v2 pipeline for an already-parsed record value.
+pub fn validate_v2_record_value(module: &str, record: &Value) -> V2Result<()> {
+    if module == "store_export"
+        && serde_json::to_string(record)
+            .map(|s| s.contains("klaw.store.v1."))
+            .unwrap_or(false)
+    {
+        return Err(semantic(
+            ReasonCode::SemanticVersionOrSealMismatch,
+            "klaw.store.v1.* schema_id in v2 stream",
+        ));
+    }
+    evaluate_schema(&schema_v2(module), record)?;
+    validate_v2_semantic(module, record)
 }
 
 /// Validate a `vectors/v2/<module>.jsonl` stream: StreamHeader with the
@@ -1384,13 +1595,38 @@ pub fn validate_v2_stream_str(module: &str, content: &str) -> V2Result<u64> {
             format!("stream schema_id must be {want_id}"),
         ));
     }
+    if let Some(obj) = header.as_object() {
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "schema_id" | "producer" | "expected_rows") {
+                return Err(V2Error::new(
+                    ReasonCode::ParseInvalidJsonOrEnvelope,
+                    format!("unknown StreamHeader field {key}"),
+                ));
+            }
+        }
+    } else {
+        return Err(V2Error::new(
+            ReasonCode::ParseInvalidJsonOrEnvelope,
+            "StreamHeader must be an object",
+        ));
+    }
+    match header.get("producer").and_then(Value::as_str) {
+        Some(p) if !p.trim().is_empty() => {}
+        _ => {
+            return Err(V2Error::new(
+                ReasonCode::ParseInvalidJsonOrEnvelope,
+                "StreamHeader.producer must be non-blank",
+            ))
+        }
+    }
     let expected = header
         .get("expected_rows")
         .and_then(Value::as_u64)
+        .filter(|n| *n >= 1)
         .ok_or_else(|| {
             V2Error::new(
                 ReasonCode::ParseInvalidJsonOrEnvelope,
-                "StreamHeader.expected_rows missing",
+                "StreamHeader.expected_rows must be >= 1 (INV-03)",
             )
         })?;
     let mut count = 0u64;
@@ -1432,8 +1668,7 @@ pub fn check_negative_case(module: &str, case: &NegativeVectorCase) -> V2Result<
     }
     let result = match (&case.raw_json, &case.record) {
         (Some(raw), None) => validate_v2_record_str(module, raw).map(|_| ()),
-        (None, Some(record)) => evaluate_schema(&schema_v2(module), record)
-            .and_then(|()| validate_v2_semantic(module, record)),
+        (None, Some(record)) => validate_v2_record_value(module, record),
         _ => {
             return Err(semantic(
                 ReasonCode::SemanticVersionOrSealMismatch,

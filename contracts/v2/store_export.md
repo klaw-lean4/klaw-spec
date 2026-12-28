@@ -14,8 +14,8 @@
 
 - **Rust types**: `klaw_spec::store_export::{StoreExportContractRecord, StoreReportMetrics, ReportBundleManifest, LeanExportManifest, LeanLawInput, LeanEdgeInput}`
 - **RFC**: [0003-store-export-schema-ids.md](../../docs/rfc/0003-store-export-schema-ids.md)
-- **JSON Schema**: [store_export.schema.json](../../schemas/v1/store_export.schema.json)
-- **Test Vector**: [store_export.jsonl](../../vectors/v1/store_export.jsonl)
+- **JSON Schema**: [store_export.schema.json](../../schemas/v2/store_export.schema.json)
+- **Test Vector**: [store_export.jsonl](../../vectors/v2/store_export.jsonl)
 
 Registers the `klaw-store` export `schema_id` constants
 `klaw.store.v2.{report_metrics,report_bundle,lean_export}` as additive v1.x

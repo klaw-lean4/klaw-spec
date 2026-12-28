@@ -14,8 +14,8 @@
 
 - **Rust types**: `klaw_spec::sem_cache::{SemCacheContractRecord, SemMetaHeader, SemArticleTuple, SemManifestEntry, ShardManifestEntry, MerkleManifestFooter, RulesSnapshot}`
 - **RFC**: [0002-sem-cache-two-axis-meta-and-merkle-manifests.md](../../docs/rfc/0002-sem-cache-two-axis-meta-and-merkle-manifests.md)
-- **JSON Schema**: [sem_cache.schema.json](../../schemas/v1/sem_cache.schema.json)
-- **Test Vector**: [sem_cache.jsonl](../../vectors/v1/sem_cache.jsonl)
+- **JSON Schema**: [sem_cache.schema.json](../../schemas/v2/sem_cache.schema.json)
+- **Test Vector**: [sem_cache.jsonl](../../vectors/v2/sem_cache.jsonl)
 
 Defines the incremental semantic cache header (`sem/<law_id>.jsonl`
 line-1 `_meta`, at most `MAX_META_FIRST_LINE_BYTES` = 64 KiB) with two-axis
