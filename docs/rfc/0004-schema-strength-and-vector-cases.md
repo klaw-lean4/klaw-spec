@@ -1,6 +1,6 @@
 # RFC-0004: JSON Schema 강도 보강 및 v2 골든 벡터 호환 케이스 확장
 
-- **상태**: Draft (Human Exclusive Gate 승인 대기)
+- **상태**: Approved (2026-12-28 오너 메이저 상향 결정) — 구현 PR에서 v2 산출물·평가기·validate_v2 반영, v2.0.0 태그는 main 승격 후 발행
 - **연결 이슈**: `klaw-lean4/klaw-spec#32`
 - **미션 트랙**: `M0` (불변 명세·신뢰성)
 - **적용 분류**: **메이저 계약 버전 상향 (`v2.0.0`, `contracts/v2/` · `schemas/v2/` · `vectors/v2/`)**. 프로젝트 오너 결정(2026-12-28, `klaw-spec#38#issuecomment-8126831096`) 및 [GOVERNANCE.md](../../GOVERNANCE.md) 파괴적 변경 정책(`Breaking Changes -> new major contract version v2`)에 따라 `v1.x` 패치로 취급하지 않는다. 동결된 `v1.0.0` 계약(`contracts/v1/`, `schemas/v1/`, `vectors/v1/`, `openapi/v1/`)과 `klaw_spec::schema_v1_for::<T>()` 출력은 바이트 단위로 불변 보존하며, 본 RFC 초안 PR에서는 어떠한 스키마·벡터·코드도 수정하지 않는다.

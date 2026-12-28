@@ -94,6 +94,7 @@ dependencies = [
 name = "klaw-spec"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "schemars",
  "serde",
  "serde_json",

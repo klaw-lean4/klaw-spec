@@ -1,0 +1,58 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "SectionDigest": {
+      "additionalProperties": false,
+      "properties": {
+        "length_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "offset_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "offset_bytes",
+        "length_bytes",
+        "sha256"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "klaw-spec v2 contract for module store_abi (RFC-0004). Draft-07; semantic validate_v2 obligation applies.",
+  "properties": {
+    "schema_major": {
+      "format": "uint32",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "sections": {
+      "items": {
+        "$ref": "#/definitions/SectionDigest"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_major",
+    "sections"
+  ],
+  "title": "StoreManifestHeader",
+  "type": "object"
+}

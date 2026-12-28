@@ -1,0 +1,317 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AmbiguityKind": {
+      "enum": [
+        "unambiguous",
+        "multiple_targets",
+        "unresolved_external",
+        "relative_context"
+      ],
+      "type": "string"
+    },
+    "CalendarDate": {
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "type": "string"
+    },
+    "CitationEdge": {
+      "additionalProperties": false,
+      "properties": {
+        "ambiguity": {
+          "$ref": "#/definitions/AmbiguityKind"
+        },
+        "from": {
+          "$ref": "#/definitions/UnitCoord"
+        },
+        "id": {
+          "$ref": "#/definitions/RecordId"
+        },
+        "raw_ref": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "to": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UnitCoord"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "from",
+        "raw_ref",
+        "ambiguity"
+      ],
+      "type": "object"
+    },
+    "ConflictCertificate": {
+      "additionalProperties": false,
+      "properties": {
+        "finding_id": {
+          "$ref": "#/definitions/RecordId"
+        },
+        "id": {
+          "$ref": "#/definitions/RecordId"
+        },
+        "norm_ids": {
+          "items": {
+            "$ref": "#/definitions/RecordId"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "witness_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "witness_kind": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "finding_id",
+        "norm_ids",
+        "witness_kind",
+        "witness_digest"
+      ],
+      "type": "object"
+    },
+    "CorpusKind": {
+      "description": "Canonical corpus categories tracked by snapshot manifests.",
+      "enum": [
+        "law",
+        "admin_rule",
+        "local_ordinance",
+        "precedent",
+        "constitutional_decision",
+        "interpretation",
+        "bill",
+        "treaty"
+      ],
+      "type": "string"
+    },
+    "DelegationEdge": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "$ref": "#/definitions/UnitCoord"
+        },
+        "id": {
+          "$ref": "#/definitions/RecordId"
+        },
+        "raw_phrase": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "to": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UnitCoord"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "to_kind": {
+          "$ref": "#/definitions/DelegationTargetKind"
+        }
+      },
+      "required": [
+        "id",
+        "from",
+        "to_kind",
+        "raw_phrase"
+      ],
+      "type": "object"
+    },
+    "DelegationTargetKind": {
+      "enum": [
+        "presidential_decree",
+        "prime_ministerial_ordinance",
+        "ministerial_ordinance",
+        "local_ordinance",
+        "admin_rule",
+        "unspecified"
+      ],
+      "type": "string"
+    },
+    "DocUid": {
+      "additionalProperties": false,
+      "description": "Unique document identifier across corpora and effective dates.",
+      "properties": {
+        "corpus": {
+          "$ref": "#/definitions/CorpusKind"
+        },
+        "eff_date": {
+          "$ref": "#/definitions/CalendarDate"
+        },
+        "mst": {
+          "minLength": 1,
+          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        },
+        "raw_id": {
+          "minLength": 1,
+          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "corpus",
+        "raw_id",
+        "mst",
+        "eff_date"
+      ],
+      "type": "object"
+    },
+    "FindingGrade": {
+      "enum": [
+        "A",
+        "B",
+        "C",
+        "M",
+        "Abstained"
+      ],
+      "type": "string"
+    },
+    "FindingRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "grade": {
+          "$ref": "#/definitions/FindingGrade"
+        },
+        "id": {
+          "$ref": "#/definitions/RecordId"
+        },
+        "primary_coord": {
+          "$ref": "#/definitions/UnitCoord"
+        },
+        "related_coords": {
+          "items": {
+            "$ref": "#/definitions/UnitCoord"
+          },
+          "type": "array"
+        },
+        "rule_id": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "summary": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "rule_id",
+        "grade",
+        "primary_coord",
+        "related_coords",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "NormRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "coord": {
+          "$ref": "#/definitions/UnitCoord"
+        },
+        "id": {
+          "$ref": "#/definitions/RecordId"
+        },
+        "modality": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "summary": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "coord",
+        "modality",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "RecordId": {
+      "description": "Content-addressed SHA-256 record identifier (64 lowercase hex chars).",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "UnitCoord": {
+      "description": "Canonical coordinate of a statutory unit `(DocUid, ArtCode, ParaNo, ItemCode, SubCode)`.",
+      "items": [
+        {
+          "$ref": "#/definitions/DocUid"
+        },
+        {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      ],
+      "maxItems": 5,
+      "minItems": 5,
+      "type": "array"
+    }
+  },
+  "description": "klaw-spec v2 contract for module verification (RFC-0004). Draft-07; semantic validate_v2 obligation applies.",
+  "oneOf": [
+    {
+      "$ref": "#/definitions/FindingRecord"
+    },
+    {
+      "$ref": "#/definitions/NormRecord"
+    },
+    {
+      "$ref": "#/definitions/CitationEdge"
+    },
+    {
+      "$ref": "#/definitions/DelegationEdge"
+    },
+    {
+      "$ref": "#/definitions/ConflictCertificate"
+    }
+  ],
+  "title": "VerificationRecordV2"
+}

@@ -1,0 +1,571 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ExportFileDigest": {
+      "additionalProperties": false,
+      "description": "Per-file digest recorded in export bundle manifests.",
+      "properties": {
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "LeanArtInput": {
+      "additionalProperties": false,
+      "description": "One `laws.jsonl` record of a Lean export.",
+      "properties": {
+        "jo": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "jo_br": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ord": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "jo",
+        "jo_br",
+        "ord"
+      ],
+      "type": "object"
+    },
+    "LeanEdgeInput": {
+      "additionalProperties": false,
+      "description": "One `edges.jsonl` record of a Lean export.",
+      "properties": {
+        "dst_art_jo": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dst_law": {
+          "minLength": 1,
+          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        },
+        "is_external": {
+          "type": "boolean"
+        },
+        "kind": {
+          "minLength": 1,
+          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        },
+        "src_art_jo": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "src_law": {
+          "minLength": 1,
+          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "src_law",
+        "src_art_jo",
+        "dst_law",
+        "dst_art_jo",
+        "kind",
+        "is_external"
+      ],
+      "type": "object"
+    },
+    "LeanExportManifest": {
+      "additionalProperties": false,
+      "description": "`lean_export_manifest.json` (`klaw.store.v1.lean_export`).",
+      "properties": {
+        "arts_count": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "conflicts_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "edges_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files": {
+          "additionalProperties": false,
+          "properties": {
+            "KLawStoreExport.lean": {
+              "$ref": "#/definitions/ExportFileDigest"
+            },
+            "conflicts.jsonl": {
+              "$ref": "#/definitions/ExportFileDigest"
+            },
+            "edges.jsonl": {
+              "$ref": "#/definitions/ExportFileDigest"
+            },
+            "laws.jsonl": {
+              "$ref": "#/definitions/ExportFileDigest"
+            },
+            "norms.jsonl": {
+              "$ref": "#/definitions/ExportFileDigest"
+            }
+          },
+          "required": [
+            "laws.jsonl",
+            "edges.jsonl",
+            "norms.jsonl",
+            "conflicts.jsonl",
+            "KLawStoreExport.lean"
+          ],
+          "type": "object"
+        },
+        "ingest_fingerprint": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inline_lean_conflicts_count": {
+          "format": "uint64",
+          "maximum": 512,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "laws_count": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "norms_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_id": {
+          "const": "klaw.store.v2.lean_export",
+          "type": "string"
+        },
+        "snap_date": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "type": "string"
+        },
+        "source_manifest_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "store_version": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_id",
+        "store_version",
+        "snap_date",
+        "source_manifest_sha256",
+        "laws_count",
+        "arts_count",
+        "edges_count",
+        "norms_count",
+        "conflicts_count",
+        "inline_lean_conflicts_count",
+        "files"
+      ],
+      "type": "object"
+    },
+    "LeanLawInput": {
+      "additionalProperties": false,
+      "description": "One `laws.jsonl` record of a Lean export.",
+      "properties": {
+        "articles": {
+          "items": {
+            "$ref": "#/definitions/LeanArtInput"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "bare_id": {
+          "minLength": 1,
+          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        },
+        "effective": {
+          "pattern": "^[0-9]{8}$",
+          "type": "string"
+        },
+        "kind": {
+          "minLength": 1,
+          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        },
+        "law_id": {
+          "minLength": 1,
+          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        },
+        "mst": {
+          "minLength": 1,
+          "pattern": "^[^\\s/\\\\\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "promulgated": {
+          "pattern": "^([0-9]{8})?$",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "law_id",
+        "bare_id",
+        "kind",
+        "name",
+        "mst",
+        "effective",
+        "promulgated",
+        "sha256",
+        "articles"
+      ],
+      "type": "object"
+    },
+    "ReportBundleManifest": {
+      "additionalProperties": false,
+      "description": "`bundle_manifest.json` (`klaw.store.v1.report_bundle`).",
+      "properties": {
+        "files": {
+          "additionalProperties": false,
+          "properties": {
+            "findings.jsonl": {
+              "$ref": "#/definitions/ExportFileDigest"
+            },
+            "metrics.json": {
+              "$ref": "#/definitions/ExportFileDigest"
+            },
+            "report.md": {
+              "$ref": "#/definitions/ExportFileDigest"
+            }
+          },
+          "required": [
+            "metrics.json",
+            "findings.jsonl",
+            "report.md"
+          ],
+          "type": "object"
+        },
+        "ingest_fingerprint": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema_id": {
+          "const": "klaw.store.v2.report_bundle",
+          "type": "string"
+        },
+        "snap_date": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "type": "string"
+        },
+        "source_manifest_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "store_version": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_id",
+        "store_version",
+        "snap_date",
+        "source_manifest_sha256",
+        "files"
+      ],
+      "type": "object"
+    },
+    "StoreReportMetrics": {
+      "additionalProperties": false,
+      "description": "`metrics.json` (`klaw.store.v1.report_metrics`). All counts are `u64`\n(never platform-dependent `usize`).",
+      "properties": {
+        "active_laws_count": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "arts_count": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "cases_by_court": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "cases_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "conflicts_by_grade": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "propertyNames": {
+            "pattern": "^(A|B|C|M|Abstained)$"
+          },
+          "type": "object"
+        },
+        "conflicts_by_kind": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "conflicts_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "edges_by_kind": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "edges_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ext_sentinels_count": {
+          "description": "Distinct unresolved external citation targets (display names) in the\nstore graph. Not bounded by `edges_count`: a sentinel is recorded\nwhen an external reference is seen, and it can remain in the graph\neven if the only edge naming it is later dropped or de-duplicated,\nso `ext_sentinels_count > edges_count` is a legal shape.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ingest_fingerprint": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "laws_by_kind": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "laws_count": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "norms_by_modality": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "norms_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_id": {
+          "const": "klaw.store.v2.report_metrics",
+          "type": "string"
+        },
+        "snap_date": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "type": "string"
+        },
+        "source_manifest_sha256": {
+          "description": "SHA-256 of the source store generation manifest (`manifest.v{N}.json`).\nBinds the bundle to one store instance; `(store_version, snap_date)`\nalone does not distinguish re-ingested generations.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "store_version": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "superseded_laws_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_units_count": {
+          "description": "Sentence-IR text units submitted to the store's de-duplicating unit\npack, counted with duplicates (`total_units_submitted` in the\nproducer). Zero is a legal shape even with positive laws/arts: a\ngeneration built without a unit pack submits no units, recorded as\n`total_units_count == unique_units_count == 0`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unique_units_count": {
+          "description": "Distinct units actually stored after de-duplication. Bounded by\n`total_units_count`, and zero exactly when `total_units_count` is\nzero: any submitted unit stores at least one distinct unit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_id",
+        "store_version",
+        "snap_date",
+        "source_manifest_sha256",
+        "laws_count",
+        "active_laws_count",
+        "superseded_laws_count",
+        "arts_count",
+        "edges_count",
+        "ext_sentinels_count",
+        "total_units_count",
+        "unique_units_count",
+        "norms_count",
+        "conflicts_count",
+        "cases_count",
+        "laws_by_kind",
+        "edges_by_kind",
+        "norms_by_modality",
+        "conflicts_by_grade",
+        "conflicts_by_kind",
+        "cases_by_court"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "klaw-spec v2 contract for module store_export (RFC-0004). Draft-07; semantic validate_v2 obligation applies.",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "metrics": {
+          "$ref": "#/definitions/StoreReportMetrics"
+        },
+        "record_kind": {
+          "const": "report_metrics",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record_kind",
+        "metrics"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "manifest": {
+          "$ref": "#/definitions/ReportBundleManifest"
+        },
+        "record_kind": {
+          "const": "report_bundle",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record_kind",
+        "manifest"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "manifest": {
+          "$ref": "#/definitions/LeanExportManifest"
+        },
+        "record_kind": {
+          "const": "lean_export",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record_kind",
+        "manifest"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "law": {
+          "$ref": "#/definitions/LeanLawInput"
+        },
+        "record_kind": {
+          "const": "lean_law",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record_kind",
+        "law"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "edge": {
+          "$ref": "#/definitions/LeanEdgeInput"
+        },
+        "record_kind": {
+          "const": "lean_edge",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record_kind",
+        "edge"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "StoreExportContractRecord"
+}
