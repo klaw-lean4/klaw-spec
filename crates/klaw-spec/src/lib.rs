@@ -713,24 +713,88 @@ mod tests {
         );
     }
 
-    #[test]
-    fn vectors_v1_roundtrip() {
-        roundtrip_jsonl::<SnapshotManifest>("snapshot.jsonl");
-        roundtrip_jsonl::<AstUnit>("ast.jsonl");
-        roundtrip_jsonl::<LegislativePatch>("bill_patch.jsonl");
-        roundtrip_jsonl::<ClauseParseResult>("sentence_ir.jsonl");
-        roundtrip_jsonl::<FindingRecord>("verification.jsonl");
-        roundtrip_jsonl::<StoreManifestHeader>("store_abi.jsonl");
-        roundtrip_jsonl::<InputPin>("api_worker.jsonl");
-        roundtrip_jsonl::<SemCacheContractRecord>("sem_cache.jsonl");
-        roundtrip_jsonl::<StoreExportContractRecord>("store_export.jsonl");
+    fn discover_v1_vector_files(
+        v1_dir: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut by_file = std::collections::BTreeMap::new();
+        let mut by_schema = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(v1_dir).unwrap() {
+            let entry = entry.unwrap();
+            let ft = entry.file_type().unwrap();
+            let filename = entry.file_name().into_string().unwrap();
+            assert!(
+                ft.is_file() && filename.ends_with(".jsonl"),
+                "unexpected non-jsonl entry in {}: {filename}",
+                v1_dir.display()
+            );
+            let content = std::fs::read_to_string(entry.path()).unwrap();
+            let header_line = content
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .expect("vector file must have a StreamHeader line");
+            let header: StreamHeader =
+                serde_json::from_str(header_line).expect("first line must be valid StreamHeader");
+            assert!(
+                header.expected_rows >= 1,
+                "{filename} expected_rows must be >= 1 (INV-03)"
+            );
+            if let Some(prev) = by_schema.insert(header.schema_id.clone(), filename.clone()) {
+                panic!(
+                    "duplicate v1 vector schema_id {:?} across {prev} and {filename}",
+                    header.schema_id
+                );
+            }
+            by_file.insert(filename, header.schema_id);
+        }
+        assert!(!by_file.is_empty(), "empty v1 vector dir (INV-03)");
+        by_file
     }
 
-    fn load_v1_vector_rows<T>(filename: &str, expected_schema_id: &str) -> Vec<T>
+    #[test]
+    fn vectors_v1_roundtrip() {
+        let discovered = discover_v1_vector_files(&repo_root().join("vectors").join("v1"));
+        for (filename, schema_id) in &discovered {
+            match (filename.as_str(), schema_id.as_str()) {
+                ("snapshot.jsonl", "klaw.spec.v1.snapshot") => {
+                    roundtrip_jsonl::<SnapshotManifest>(filename);
+                }
+                ("ast.jsonl", "klaw.spec.v1.ast") => roundtrip_jsonl::<AstUnit>(filename),
+                ("bill_patch.jsonl", "klaw.spec.v1.bill_patch") => {
+                    roundtrip_jsonl::<LegislativePatch>(filename);
+                }
+                ("sentence_ir.jsonl", "klaw.spec.v1.sentence_ir") => {
+                    roundtrip_jsonl::<ClauseParseResult>(filename);
+                }
+                ("verification.jsonl", "klaw.spec.v1.verification") => {
+                    roundtrip_jsonl::<FindingRecord>(filename);
+                }
+                ("store_abi.jsonl", "klaw.spec.v1.store_abi") => {
+                    roundtrip_jsonl::<StoreManifestHeader>(filename);
+                }
+                ("api_worker.jsonl", "klaw.spec.v1.api_worker") => {
+                    roundtrip_jsonl::<InputPin>(filename);
+                }
+                ("sem_cache.jsonl", "klaw.spec.v1.sem_cache") => {
+                    roundtrip_jsonl::<SemCacheContractRecord>(filename);
+                }
+                ("store_export.jsonl", "klaw.spec.v1.store_export") => {
+                    roundtrip_jsonl::<StoreExportContractRecord>(filename);
+                }
+                (f, id) => panic!("unrouted v1 vector file {f} ({id})"),
+            }
+        }
+        assert_eq!(discovered.len(), 9);
+    }
+
+    fn load_v1_vector_rows_at<T>(
+        v1_dir: &std::path::Path,
+        filename: &str,
+        expected_schema_id: &str,
+    ) -> Vec<T>
     where
         T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
     {
-        let path = repo_root().join("vectors").join("v1").join(filename);
+        let path = v1_dir.join(filename);
         let content = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("missing vector {}: {e}", path.display()));
         let mut lines = content.lines().filter(|l| !l.trim().is_empty());
@@ -750,8 +814,15 @@ mod tests {
         let rows: Vec<T> = lines
             .enumerate()
             .map(|(idx, line)| {
-                serde_json::from_str(line)
-                    .unwrap_or_else(|e| panic!("failed to parse {filename} row {idx}: {e}"))
+                let parsed: T = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("failed to parse {filename} row {idx}: {e}"));
+                let reencoded = serde_json::to_string(&parsed).unwrap();
+                let reparsed: T = serde_json::from_str(&reencoded).unwrap();
+                assert_eq!(
+                    parsed, reparsed,
+                    "round-trip mismatch in {filename} row {idx}"
+                );
+                parsed
             })
             .collect();
         assert_eq!(
@@ -782,14 +853,46 @@ mod tests {
         );
     }
 
-    /// Enforces semantic `validate()` invariants on checked-in `vectors/v1/*.jsonl`
-    /// golden rows alongside single-fault negative controls that still pass serde
-    /// round-trip (`klaw-spec#32` item 3, INV-02, INV-03, INV-04, INV-05, INV-10).
-    #[test]
-    fn vectors_v1_semantic_validate_inv10() {
+    fn validate_v1_vectors_dir(v1_dir: &std::path::Path) {
+        let discovered = discover_v1_vector_files(v1_dir);
+        let mut semantic_modules = std::collections::BTreeSet::new();
+        for (filename, schema_id) in &discovered {
+            match (filename.as_str(), schema_id.as_str()) {
+                ("bill_patch.jsonl", "klaw.spec.v1.bill_patch") => {
+                    let _ = load_v1_vector_rows_at::<LegislativePatch>(v1_dir, filename, schema_id);
+                }
+                ("sentence_ir.jsonl", "klaw.spec.v1.sentence_ir") => {
+                    let _ =
+                        load_v1_vector_rows_at::<ClauseParseResult>(v1_dir, filename, schema_id);
+                }
+                ("verification.jsonl", "klaw.spec.v1.verification") => {
+                    let _ = load_v1_vector_rows_at::<FindingRecord>(v1_dir, filename, schema_id);
+                }
+                ("store_abi.jsonl", "klaw.spec.v1.store_abi") => {
+                    let _ =
+                        load_v1_vector_rows_at::<StoreManifestHeader>(v1_dir, filename, schema_id);
+                }
+                ("api_worker.jsonl", "klaw.spec.v1.api_worker") => {
+                    let _ = load_v1_vector_rows_at::<InputPin>(v1_dir, filename, schema_id);
+                }
+                ("snapshot.jsonl", "klaw.spec.v1.snapshot")
+                | ("ast.jsonl", "klaw.spec.v1.ast")
+                | ("sem_cache.jsonl", "klaw.spec.v1.sem_cache")
+                | ("store_export.jsonl", "klaw.spec.v1.store_export") => {
+                    semantic_modules.insert(schema_id.clone());
+                }
+                (f, id) => panic!("unrouted v1 vector file {f} (schema_id={id})"),
+            }
+        }
+        assert_eq!(discovered.len(), 9, "expected all 9 v1 vector files");
+        assert_eq!(semantic_modules.len(), 4, "expected all 4 semantic modules");
+
         // 1. snapshot.jsonl: Conservation::validate() + file_count binding.
-        let snapshots =
-            load_v1_vector_rows::<SnapshotManifest>("snapshot.jsonl", "klaw.spec.v1.snapshot");
+        let snapshots = load_v1_vector_rows_at::<SnapshotManifest>(
+            v1_dir,
+            "snapshot.jsonl",
+            "klaw.spec.v1.snapshot",
+        );
         for (idx, snap) in snapshots.iter().enumerate() {
             snap.conservation
                 .validate()
@@ -815,7 +918,7 @@ mod tests {
         );
 
         // 2. ast.jsonl: ScopeEnvelope::validate().
-        let ast_units = load_v1_vector_rows::<AstUnit>("ast.jsonl", "klaw.spec.v1.ast");
+        let ast_units = load_v1_vector_rows_at::<AstUnit>(v1_dir, "ast.jsonl", "klaw.spec.v1.ast");
         for (idx, unit) in ast_units.iter().enumerate() {
             unit.envelope
                 .validate()
@@ -839,7 +942,8 @@ mod tests {
         // 3. sem_cache.jsonl: every row validates (including #32 item 3 legacy 6-tuple
         //    `ast_sig_legacy` and unsealed failure 8-tuple `ast_sig_fail`), and manifest
         //    rows recompute to the exact checked-in Merkle footers.
-        let sem_records = load_v1_vector_rows::<SemCacheContractRecord>(
+        let sem_records = load_v1_vector_rows_at::<SemCacheContractRecord>(
+            v1_dir,
             "sem_cache.jsonl",
             "klaw.spec.v1.sem_cache",
         );
@@ -1127,8 +1231,20 @@ mod tests {
             "rules_snapshot kb_json mismatch against 16-hex rules_ver",
         );
 
+        let mut valid_legacy_rules = rules_snap.clone();
+        valid_legacy_rules.rules_ver = "legacy-token".into();
+        valid_legacy_rules.kb_json = Some("{\"rules\":1}".into());
+        valid_legacy_rules.content_sha256 = valid_legacy_rules.computed_content_sha256();
+        SemCacheContractRecord::RulesSnapshot {
+            snapshot: valid_legacy_rules,
+        }
+        .validate()
+        .expect("single-key legacy rules_snapshot must pass validate()");
+
         let mut bad_rules_dup_key = rules_snap;
+        bad_rules_dup_key.rules_ver = "legacy-token".into();
         bad_rules_dup_key.kb_json = Some("{\"rules\":1,\"rules\":2}".into());
+        bad_rules_dup_key.content_sha256 = bad_rules_dup_key.computed_content_sha256();
         assert_roundtrips_but_fails_validate(
             &SemCacheContractRecord::RulesSnapshot {
                 snapshot: bad_rules_dup_key,
@@ -1138,7 +1254,8 @@ mod tests {
         );
 
         // 4. store_export.jsonl: every record_kind validates and companion envelopes agree.
-        let export_records = load_v1_vector_rows::<StoreExportContractRecord>(
+        let export_records = load_v1_vector_rows_at::<StoreExportContractRecord>(
+            v1_dir,
             "store_export.jsonl",
             "klaw.spec.v1.store_export",
         );
@@ -1240,6 +1357,56 @@ mod tests {
             "mismatched companion edges_count must be rejected"
         );
 
+        let mut companion_law_2 = lean_law_row.clone();
+        companion_law_2.law_id = lean_edge_row.dst_law.clone();
+        companion_law_2.bare_id = "2".into();
+        companion_law_2.mst = "2".into();
+        companion_law_2.articles = vec![
+            store_export::LeanArtInput {
+                jo: 1,
+                jo_br: 0,
+                ord: 0,
+            },
+            store_export::LeanArtInput {
+                jo: lean_edge_row.dst_art_jo,
+                jo_br: 0,
+                ord: 1,
+            },
+        ];
+        lean_manifest_row
+            .validate_companion_law_records(&[lean_law_row.clone(), companion_law_2.clone()])
+            .expect("golden lean_export must accept matching 2-law / 3-article companion records");
+        assert!(
+            lean_manifest_row
+                .validate_companion_law_records(std::slice::from_ref(&lean_law_row))
+                .is_err(),
+            "undercounted companion laws.jsonl slice must fail validate_companion_law_records"
+        );
+        let mut dup_id_law_2 = companion_law_2.clone();
+        dup_id_law_2.law_id = lean_law_row.law_id.clone();
+        assert!(
+            lean_manifest_row
+                .validate_companion_law_records(&[lean_law_row.clone(), dup_id_law_2])
+                .is_err(),
+            "duplicate law_id with matching laws_count/arts_count must be rejected"
+        );
+        let mut wrong_art_sum_law_2 = companion_law_2.clone();
+        wrong_art_sum_law_2.articles.truncate(1);
+        assert!(
+            lean_manifest_row
+                .validate_companion_law_records(&[lean_law_row.clone(), wrong_art_sum_law_2])
+                .is_err(),
+            "mismatched companion article sum must fail validate_companion_law_records"
+        );
+        let mut bad_inner_law_2 = companion_law_2;
+        bad_inner_law_2.effective = "20260230".into();
+        assert!(
+            lean_manifest_row
+                .validate_companion_law_records(&[lean_law_row.clone(), bad_inner_law_2])
+                .is_err(),
+            "invalid inner LeanLawInput must fail validate_companion_law_records"
+        );
+
         let mut bad_law = lean_law_row;
         bad_law.effective = "20260230".into();
         assert_roundtrips_but_fails_validate(
@@ -1264,6 +1431,51 @@ mod tests {
             StoreExportContractRecord::validate,
             "store_export external lean_edge untrimmed sentinel",
         );
+    }
+
+    /// Enforces semantic `validate()` invariants across every discovered
+    /// `vectors/v1/*.jsonl` file alongside single-fault negative controls that
+    /// still pass serde round-trip (`klaw-spec#32` item 3, INV-02, INV-03,
+    /// INV-04, INV-05, INV-10).
+    #[test]
+    fn vectors_v1_semantic_validate_inv10() {
+        let v1_dir = repo_root().join("vectors").join("v1");
+        validate_v1_vectors_dir(&v1_dir);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "klaw_spec_v1_discover_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        for entry in std::fs::read_dir(&v1_dir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), tmp_dir.join(entry.file_name())).unwrap();
+        }
+        validate_v1_vectors_dir(&tmp_dir);
+
+        let unwired = tmp_dir.join("zzz_unwired.jsonl");
+        std::fs::write(
+            &unwired,
+            "{\"schema_id\": \"klaw.spec.v1.unwired\", \"producer\": \"klaw-spec-test\", \"expected_rows\": 1}\n{}\n",
+        )
+        .unwrap();
+        assert!(
+            std::panic::catch_unwind(|| validate_v1_vectors_dir(&tmp_dir)).is_err(),
+            "unwired v1 vector file must fail auto-discovery"
+        );
+        std::fs::remove_file(&unwired).unwrap();
+
+        let dup_schema = tmp_dir.join("zzz_dup_snapshot.jsonl");
+        std::fs::copy(v1_dir.join("snapshot.jsonl"), &dup_schema).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| validate_v1_vectors_dir(&tmp_dir)).is_err(),
+            "duplicate-schema extra v1 vector file must fail auto-discovery"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
