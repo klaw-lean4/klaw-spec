@@ -342,6 +342,36 @@ fn is_private_ipv4_addr(addr: u32) -> bool {
     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }
 
+/// Guard for short (1..=2 part) inet_aton candidates that are
+/// indistinguishable from ordinary decimals and version fragments. A
+/// short-form token is only treated as an encoded private IPv4 literal when it
+/// carries an explicit encoding marker: an `0x` hex part or a part of at least
+/// three digits (the collapsed two-part form whose second part is wide). A
+/// leading-zero padded part stays rejected as decimal formatting. Three- and
+/// four-part tokens keep the existing behaviour (a three-part decimal token
+/// remains a known false-positive limitation).
+fn short_form_encoded_ipv4_allowed(tok: &str) -> bool {
+    let parts: Vec<&str> = tok.split('.').collect();
+    if parts.len() >= 3 {
+        return true;
+    }
+    let mut has_hex = false;
+    let mut has_wide_part = false;
+    for part in parts {
+        if part.starts_with("0x") || part.starts_with("0X") {
+            has_hex = true;
+            continue;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return false;
+        }
+        if part.len() >= 3 {
+            has_wide_part = true;
+        }
+    }
+    has_hex || has_wide_part
+}
+
 /// Find an integer/hex/octal-encoded RFC1918 IPv4 literal on a line (1..=4
 /// dot-separated parts where each part may be decimal, `0x` hex, or leading-zero
 /// octal), which the plain dotted-quad regex in RULES does not cover. Loopback
@@ -375,6 +405,9 @@ fn encoded_private_ipv4_match(line: &str, already: Option<&str>) -> Option<Strin
         let Some(addr) = parse_inet_aton_ipv4(tok) else {
             continue;
         };
+        if !short_form_encoded_ipv4_allowed(tok) {
+            continue;
+        }
         if is_private_ipv4_addr(addr) {
             return Some(tok.to_string());
         }
@@ -13805,6 +13838,49 @@ mod tests {
             }
 
             let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn inv10_encoded_private_ipv4_short_form_notation() {
+        with_isolated_local_patterns(|| {
+            // Short decimal / version notation (for example "10.5", "10.0",
+            // "10.000") must not be reported as an encoded private IPv4.
+            let mut short_form_fp: Vec<String> = Vec::new();
+            for small in [0u32, 1, 2, 3, 5, 7] {
+                short_form_fp.push(format!("10.{small}"));
+            }
+            short_form_fp.push(format!("10.{:03}", 0));
+            short_form_fp.push(format!("10.{:03}", 7));
+            for lit in &short_form_fp {
+                let text = format!("see {lit} in the note");
+                let hits = scan_text(&text);
+                assert!(
+                    hits.is_empty(),
+                    "short decimal notation must pass: {lit} -> {hits:?}"
+                );
+            }
+            // Genuine encoded RFC1918 literals stay blocked (INV-10 contrast).
+            let dec_a = (10u32 << 24) | 5;
+            let dec_b = (192u32 << 24) | (168u32 << 16) | (1u32 << 8) | 1;
+            let encoded_blocked = [
+                dec_a.to_string(),
+                format!("0x{dec_a:08x}"),
+                format!("{:03o}.0.0.5", 10),
+                format!("10.0.0x{:02x}", 5),
+                format!("10.{}", (5u32 << 8) | 1),
+                dec_b.to_string(),
+                format!("0x{dec_b:08x}"),
+                ["10", "0", "0", "1"].join("."),
+            ];
+            for lit in &encoded_blocked {
+                let text = format!("server at http://{lit} is internal");
+                let hits = scan_text(&text);
+                assert!(
+                    hits.iter().any(|h| h.contains("[private-ipv4]")),
+                    "encoded private IPv4 must block: {lit} -> {hits:?}"
+                );
+            }
         });
     }
 
