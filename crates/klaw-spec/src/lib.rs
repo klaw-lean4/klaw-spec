@@ -1323,20 +1323,153 @@ mod tests {
             "store_export report_bundle missing required file",
         );
 
-        let mut drifted_bundle = bundle_row;
-        drifted_bundle.snap_date = "2026-12-19".into();
-        drifted_bundle
+        // Single-fault invalid bundle + valid envelope-matching metrics pins leading self.validate()? (S9).
+        let mut bundle_single_defect = bundle_row.clone();
+        bundle_single_defect.files.remove("report.md");
+        let bundle_defect_err = bundle_single_defect
             .validate()
-            .expect("drifted snap_date remains valid standalone");
+            .expect_err("single-fault report_bundle must fail standalone validate()");
         assert!(
-            drifted_bundle
-                .validate_against_metrics(&metrics_row)
-                .is_err(),
-            "drifted bundle snap_date must fail validate_against_metrics"
+            bundle_defect_err.contains("missing required report.md"),
+            "unexpected single-fault report_bundle error: {bundle_defect_err}"
         );
+        metrics_row
+            .validate()
+            .expect("metrics_row in S9 control must pass standalone validate()");
+        assert_eq!(
+            (
+                bundle_single_defect.store_version,
+                &bundle_single_defect.snap_date,
+                &bundle_single_defect.source_manifest_sha256,
+                &bundle_single_defect.ingest_fingerprint,
+            ),
+            (
+                metrics_row.store_version,
+                &metrics_row.snap_date,
+                &metrics_row.source_manifest_sha256,
+                &metrics_row.ingest_fingerprint,
+            ),
+            "S9 control must preserve envelope equality"
+        );
+        let s9_err = bundle_single_defect
+            .validate_against_metrics(&metrics_row)
+            .expect_err(
+                "invalid report_bundle with matching envelope must fail validate_against_metrics",
+            );
+        assert_eq!(s9_err, bundle_defect_err);
 
+        // Single-fault invalid metrics + valid envelope-matching bundle pins leading metrics.validate()? (S10).
+        let mut metrics_single_defect = metrics_row.clone();
+        metrics_single_defect.active_laws_count = metrics_single_defect.laws_count + 1;
+        let metrics_defect_err = metrics_single_defect
+            .validate()
+            .expect_err("single-fault report_metrics must fail standalone validate()");
+        assert!(
+            metrics_defect_err.contains("active_laws_count exceeds laws_count"),
+            "unexpected single-fault report_metrics error: {metrics_defect_err}"
+        );
+        bundle_row
+            .validate()
+            .expect("bundle_row in S10 control must pass standalone validate()");
+        assert_eq!(
+            (
+                bundle_row.store_version,
+                &bundle_row.snap_date,
+                &bundle_row.source_manifest_sha256,
+                &bundle_row.ingest_fingerprint,
+            ),
+            (
+                metrics_single_defect.store_version,
+                &metrics_single_defect.snap_date,
+                &metrics_single_defect.source_manifest_sha256,
+                &metrics_single_defect.ingest_fingerprint,
+            ),
+            "S10 control must preserve envelope equality"
+        );
+        let s10_err = bundle_row
+            .validate_against_metrics(&metrics_single_defect)
+            .expect_err(
+                "invalid report_metrics with matching envelope must fail validate_against_metrics",
+            );
+        assert_eq!(s10_err, metrics_defect_err);
+
+        // Positive & bidirectional single-fault envelope controls across all 4 fields of validate_against_metrics.
+        let mut fp_bundle = bundle_row.clone();
+        let mut fp_metrics = metrics_row.clone();
+        fp_bundle.ingest_fingerprint = Some("d".repeat(64));
+        fp_metrics.ingest_fingerprint = Some("d".repeat(64));
+        fp_bundle
+            .validate_against_metrics(&fp_metrics)
+            .expect("matching Some(64-hex) ingest_fingerprint must pass validate_against_metrics");
+        for (label, b_ver, m_ver, b_date, b_sha, b_fp, m_fp) in [
+            ("ver_gt", 2, 1, "2026-12-18", "b", None, None),
+            ("ver_lt", 1, 2, "2026-12-18", "b", None, None),
+            ("date_gt", 1, 1, "2026-12-19", "b", None, None),
+            ("date_lt", 1, 1, "2026-12-17", "b", None, None),
+            ("sha_lt", 1, 1, "2026-12-18", "a", None, None),
+            ("sha_gt", 1, 1, "2026-12-18", "c", None, None),
+            ("fp_some_none", 1, 1, "2026-12-18", "b", Some("d"), None),
+            ("fp_none_some", 1, 1, "2026-12-18", "b", None, Some("d")),
+        ] {
+            let mut b = bundle_row.clone();
+            let mut m = metrics_row.clone();
+            b.store_version = b_ver;
+            m.store_version = m_ver;
+            b.snap_date = b_date.into();
+            b.source_manifest_sha256 = b_sha.repeat(64);
+            b.ingest_fingerprint = b_fp.map(|c| c.repeat(64));
+            m.ingest_fingerprint = m_fp.map(|c| c.repeat(64));
+            b.validate()
+                .unwrap_or_else(|e| panic!("{label} bundle must pass standalone validate(): {e}"));
+            m.validate()
+                .unwrap_or_else(|e| panic!("{label} metrics must pass standalone validate(): {e}"));
+            let env_err = b
+                .validate_against_metrics(&m)
+                .expect_err("drifted envelope must fail validate_against_metrics");
+            assert!(
+                env_err
+                    .contains("bundle manifest envelope must equal enclosed metrics.json envelope"),
+                "{label}: unexpected envelope error: {env_err}"
+            );
+        }
+
+        // Single-fault invalid lean_export manifest + matching recounted counts pins leading self.validate()? (S8).
         let mut bad_lean_manifest = lean_manifest_row.clone();
         bad_lean_manifest.inline_lean_conflicts_count = bad_lean_manifest.conflicts_count + 1;
+        let lean_defect_err = bad_lean_manifest
+            .validate()
+            .expect_err("single-fault lean_export manifest must fail standalone validate()");
+        assert!(
+            lean_defect_err.contains("inline_lean_conflicts_count"),
+            "unexpected single-fault lean_export error: {lean_defect_err}"
+        );
+        assert_eq!(
+            (
+                bad_lean_manifest.laws_count,
+                bad_lean_manifest.arts_count,
+                bad_lean_manifest.edges_count,
+                bad_lean_manifest.norms_count,
+                bad_lean_manifest.conflicts_count,
+            ),
+            (
+                metrics_row.laws_count,
+                metrics_row.arts_count,
+                metrics_row.edges_count,
+                metrics_row.norms_count,
+                metrics_row.conflicts_count,
+            ),
+            "S8 control must preserve all 5 companion counts"
+        );
+        let s8_err = bad_lean_manifest
+            .validate_companion_counts(
+                metrics_row.laws_count,
+                metrics_row.arts_count,
+                metrics_row.edges_count,
+                metrics_row.norms_count,
+                metrics_row.conflicts_count,
+            )
+            .expect_err("invalid lean_export manifest with matching counts must fail validate_companion_counts");
+        assert_eq!(s8_err, lean_defect_err);
         assert_roundtrips_but_fails_validate(
             &StoreExportContractRecord::LeanExport {
                 manifest: bad_lean_manifest,
@@ -1344,18 +1477,27 @@ mod tests {
             StoreExportContractRecord::validate,
             "store_export inline_lean_conflicts_count mismatch",
         );
-        assert!(
-            lean_manifest_row
-                .validate_companion_counts(
-                    metrics_row.laws_count,
-                    metrics_row.arts_count,
-                    metrics_row.edges_count + 1,
-                    metrics_row.norms_count,
-                    metrics_row.conflicts_count,
-                )
-                .is_err(),
-            "mismatched companion edges_count must be rejected"
-        );
+
+        let base_counts = [
+            metrics_row.laws_count,
+            metrics_row.arts_count,
+            metrics_row.edges_count,
+            metrics_row.norms_count,
+            metrics_row.conflicts_count,
+        ];
+        for axis in 0..5 {
+            for delta in [-1i64, 1i64] {
+                let mut c = base_counts;
+                c[axis] = (c[axis] as i64 + delta) as u64;
+                let count_err = lean_manifest_row
+                    .validate_companion_counts(c[0], c[1], c[2], c[3], c[4])
+                    .expect_err("mismatched companion count must be rejected");
+                assert!(
+                    count_err.contains("lean export counts must equal recounted companion records"),
+                    "axis={axis} delta={delta}: unexpected companion count error: {count_err}"
+                );
+            }
+        }
 
         let mut companion_law_2 = lean_law_row.clone();
         companion_law_2.law_id = lean_edge_row.dst_law.clone();
