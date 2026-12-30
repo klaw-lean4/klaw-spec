@@ -1353,7 +1353,9 @@ mod tests {
         );
         let s9_err = bundle_single_defect
             .validate_against_metrics(&metrics_row)
-            .expect_err("invalid report_bundle with matching envelope must fail validate_against_metrics");
+            .expect_err(
+                "invalid report_bundle with matching envelope must fail validate_against_metrics",
+            );
         assert_eq!(s9_err, bundle_defect_err);
 
         // Single-fault invalid metrics + valid envelope-matching bundle pins leading metrics.validate()? (S10).
@@ -1386,7 +1388,9 @@ mod tests {
         );
         let s10_err = bundle_row
             .validate_against_metrics(&metrics_single_defect)
-            .expect_err("invalid report_metrics with matching envelope must fail validate_against_metrics");
+            .expect_err(
+                "invalid report_metrics with matching envelope must fail validate_against_metrics",
+            );
         assert_eq!(s10_err, metrics_defect_err);
 
         // Positive & bidirectional single-fault envelope controls across all 4 fields of validate_against_metrics.
@@ -1423,7 +1427,8 @@ mod tests {
                 .validate_against_metrics(&m)
                 .expect_err("drifted envelope must fail validate_against_metrics");
             assert!(
-                env_err.contains("bundle manifest envelope must equal enclosed metrics.json envelope"),
+                env_err
+                    .contains("bundle manifest envelope must equal enclosed metrics.json envelope"),
                 "{label}: unexpected envelope error: {env_err}"
             );
         }
