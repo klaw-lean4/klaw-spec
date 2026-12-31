@@ -345,9 +345,11 @@ fn is_private_ipv4_addr(addr: u32) -> bool {
 /// Guard for short (1..=2 part) inet_aton candidates that are
 /// indistinguishable from ordinary decimals and version fragments. A
 /// short-form token is only treated as an encoded private IPv4 literal when it
-/// carries an explicit encoding marker: an `0x` hex part or a part of at least
-/// three digits (the collapsed two-part form whose second part is wide). A
-/// leading-zero padded part stays rejected as decimal formatting. Three- and
+/// carries an explicit encoding marker: an `0x` hex part anywhere in the
+/// token, a leading-zero octal one-part value, or a decimal part wide enough
+/// to be a collapsed encoding (one-part above 24 bits, two-part with a second
+/// part above one octet). A leading-zero padded two-part part stays rejected
+/// as decimal formatting unless the token also carries a hex part. Three- and
 /// four-part tokens keep the existing behaviour; a plain three-part decimal
 /// token written as a semver range comparator is suppressed separately by
 /// `three_part_semver_range_suppressed` (a bare three-part decimal token
@@ -357,21 +359,26 @@ fn short_form_encoded_ipv4_allowed(tok: &str) -> bool {
     if parts.len() >= 3 {
         return true;
     }
-    let mut has_hex = false;
-    let mut has_wide_part = false;
-    for part in parts {
-        if part.starts_with("0x") || part.starts_with("0X") {
-            has_hex = true;
-            continue;
-        }
-        if part.len() > 1 && part.starts_with('0') {
-            return false;
-        }
-        if part.len() >= 3 {
-            has_wide_part = true;
-        }
+    if parts
+        .iter()
+        .any(|part| part.starts_with("0x") || part.starts_with("0X"))
+    {
+        return true;
     }
-    has_hex || has_wide_part
+    if parts.len() == 1 {
+        let part = parts[0];
+        if part.len() > 1 && part.starts_with('0') {
+            return true;
+        }
+        return matches!(parse_inet_aton_part(part), Some(v) if v > 0xff_ffff);
+    }
+    if parts
+        .iter()
+        .any(|part| part.len() > 1 && part.starts_with('0'))
+    {
+        return false;
+    }
+    matches!(parse_inet_aton_part(parts[1]), Some(v) if v > 0xff)
 }
 
 /// Whether `lit` is a plain decimal version component: ASCII digits only, no
@@ -13900,6 +13907,12 @@ mod tests {
             }
             short_form_fp.push(format!("10.{:03}", 0));
             short_form_fp.push(format!("10.{:03}", 7));
+            // Unpadded three-digit two-part decimals whose second part fits one
+            // octet (10.100, 10.125, 10.255) are ordinary decimals, not the
+            // collapsed wide two-part encoding.
+            for mid in [100u32, 125, 255] {
+                short_form_fp.push(format!("10.{mid}"));
+            }
             for lit in &short_form_fp {
                 let text = format!("see {lit} in the note");
                 let hits = scan_text(&text);
@@ -13917,6 +13930,10 @@ mod tests {
                 format!("{:03o}.0.0.5", 10),
                 format!("10.0.0x{:02x}", 5),
                 format!("10.{}", (5u32 << 8) | 1),
+                format!("10.{}", 256),
+                format!("0{:o}", dec_a),
+                format!("0{:o}", dec_b),
+                format!("{:03o}.0x{:02x}", 10, 5),
                 dec_b.to_string(),
                 format!("0x{dec_b:08x}"),
                 ["10", "0", "0", "1"].join("."),
