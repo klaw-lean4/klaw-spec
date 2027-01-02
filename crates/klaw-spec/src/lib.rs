@@ -7,6 +7,7 @@ pub mod sentence_ir;
 pub mod snapshot;
 pub mod store_abi;
 pub mod store_export;
+pub mod v2;
 pub mod verification;
 
 pub use api_worker::InputPin;
@@ -27,6 +28,11 @@ pub use store_export::{
     ExportFileDigest, LeanArtInput, LeanEdgeInput, LeanExportManifest, LeanLawInput,
     ReportBundleManifest, StoreExportContractRecord, StoreReportMetrics, EMPTYABLE_EXPORT_FILES,
     EMPTY_FILE_SHA256,
+};
+pub use v2::{
+    check_negative_case, evaluate_schema, parse_strict_json, schema_v2, validate_v2_record_str,
+    validate_v2_semantic, validate_v2_stream_str, NegativeVectorCase, ReasonCode, V2Error,
+    V2_MODULES,
 };
 pub use verification::{
     AmbiguityKind, CitationEdge, ConflictCertificate, DelegationEdge, DelegationTargetKind,
@@ -55,10 +61,7 @@ pub fn schema_v1_for<T: schemars::JsonSchema>() -> schemars::Schema {
 /// Validates that an OpenAPI v1 YAML specification documents all required routes,
 /// contains zero remaining `x-klaw-undocumented-legacy-routes` entries, has unique
 /// `operationId`s, and resolves every local `#/components/...` `$ref`.
-pub fn validate_openapi_contract_str(
-    yaml: &str,
-    required_paths: &[&str],
-) -> Result<usize, String> {
+pub fn validate_openapi_contract_str(yaml: &str, required_paths: &[&str]) -> Result<usize, String> {
     use std::collections::BTreeSet;
 
     if !yaml.lines().any(|l| l.trim() == "openapi: 3.1.0") {
@@ -125,7 +128,10 @@ pub fn validate_openapi_contract_str(
             }
         }
         if let Some(pos) = trimmed.find("$ref:") {
-            let target = trimmed[pos + 5..].trim().trim_matches('"').trim_matches('\'');
+            let target = trimmed[pos + 5..]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
             refs.push((line_no, target.to_string()));
         }
     }
@@ -146,9 +152,7 @@ pub fn validate_openapi_contract_str(
     for (line_no, r) in refs {
         if let Some(param) = r.strip_prefix("#/components/parameters/") {
             if !defined_params.contains(param) {
-                return Err(format!(
-                    "line {line_no}: unresolved parameter $ref `{r}`"
-                ));
+                return Err(format!("line {line_no}: unresolved parameter $ref `{r}`"));
             }
         } else if let Some(schema) = r.strip_prefix("#/components/schemas/") {
             if !defined_schemas.contains(schema) {
@@ -246,9 +250,7 @@ fn yaml_parse_flow(buf: &str, line_no: usize) -> Result<Option<usize>, String> {
             }
             b':' => {
                 let next = b.get(i + 1).copied();
-                if next.is_none()
-                    || matches!(next, Some(b' ' | b'\t' | b',' | b']' | b'}'))
-                {
+                if next.is_none() || matches!(next, Some(b' ' | b'\t' | b',' | b']' | b'}')) {
                     if let Some(top) = stack.last_mut() {
                         if top.1 {
                             return Err(format!(
@@ -341,7 +343,9 @@ pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
             if !trimmed.is_empty() && !trimmed.starts_with('#') {
                 if yaml_leading_spaces(raw) > cont {
                     let plain_cont = yaml_strip_plain_comment(trimmed);
-                    if yaml_has_plain_colon_space(plain_cont) || plain_cont.trim_end().ends_with(':') {
+                    if yaml_has_plain_colon_space(plain_cont)
+                        || plain_cont.trim_end().ends_with(':')
+                    {
                         return Err(format!(
                             "line {line_no}: unquoted `: ` inside a multi-line plain scalar — quote the value"
                         ));
@@ -466,10 +470,7 @@ pub fn validate_openapi_yaml_syntax(yaml: &str) -> Result<(), String> {
             let header = node[1..].split('#').next().unwrap_or("").trim();
             let chomp_count = header.bytes().filter(|b| matches!(b, b'+' | b'-')).count();
             let indent_count = header.bytes().filter(|b| matches!(b, b'1'..=b'9')).count();
-            if chomp_count > 1
-                || indent_count > 1
-                || chomp_count + indent_count != header.len()
-            {
+            if chomp_count > 1 || indent_count > 1 || chomp_count + indent_count != header.len() {
                 return Err(format!(
                     "line {line_no}: invalid block scalar header `{node}`"
                 ));
@@ -598,8 +599,11 @@ mod tests {
 
         for (name, generated) in schemas {
             let path = dir.join(name);
-            let pretty = format!("{}
-", serde_json::to_string_pretty(&generated).unwrap());
+            let pretty = format!(
+                "{}
+",
+                serde_json::to_string_pretty(&generated).unwrap()
+            );
             if update {
                 std::fs::write(&path, &pretty).unwrap();
             } else {
@@ -612,7 +616,8 @@ mod tests {
                 let existing_val: serde_json::Value =
                     serde_json::from_str(&existing).expect("valid json in schema file");
                 assert_eq!(
-                    existing_val, generated,
+                    existing_val,
+                    generated,
                     "schema drift detected in {}",
                     path.display()
                 );
@@ -644,8 +649,14 @@ mod tests {
         // Tuple coordinates stay Draft-07 array-form items; prefixItems is
         // a 2020-12 keyword Draft-07 validators would silently ignore.
         let coord = &ast["definitions"]["UnitCoord"];
-        assert!(coord["items"].is_array(), "UnitCoord items must be array-form: {coord}");
-        assert!(coord.get("prefixItems").is_none(), "prefixItems leaked: {coord}");
+        assert!(
+            coord["items"].is_array(),
+            "UnitCoord items must be array-form: {coord}"
+        );
+        assert!(
+            coord.get("prefixItems").is_none(),
+            "prefixItems leaked: {coord}"
+        );
         let hierarchy = &ast["definitions"]["ScopeEnvelope"]["properties"]["hierarchy_level"];
         assert_eq!(hierarchy["maximum"], serde_json::json!(255));
         let bad: Result<ScopeEnvelope, _> = serde_json::from_value(serde_json::json!({
@@ -665,7 +676,10 @@ mod tests {
             "is_context_skeleton": false,
             "valid_window": { "from": "2026-01-01", "to": null }
         }));
-        assert!(good.is_ok(), "hierarchy_level 255 must be accepted: {good:?}");
+        assert!(
+            good.is_ok(),
+            "hierarchy_level 255 must be accepted: {good:?}"
+        );
     }
 
     fn roundtrip_jsonl<T>(filename: &str)
@@ -676,7 +690,9 @@ mod tests {
         let content = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("missing vector {}: {e}", path.display()));
         let mut lines = content.lines().filter(|l| !l.trim().is_empty());
-        let header_line = lines.next().expect("vector file must have a StreamHeader line");
+        let header_line = lines
+            .next()
+            .expect("vector file must have a StreamHeader line");
         let header: StreamHeader =
             serde_json::from_str(header_line).expect("first line must be valid StreamHeader");
         let mut count = 0u64;
@@ -685,7 +701,10 @@ mod tests {
                 .unwrap_or_else(|e| panic!("failed to parse {filename} row {count}: {e}"));
             let reencoded = serde_json::to_string(&parsed).unwrap();
             let reparsed: T = serde_json::from_str(&reencoded).unwrap();
-            assert_eq!(parsed, reparsed, "round-trip mismatch in {filename} row {count}");
+            assert_eq!(
+                parsed, reparsed,
+                "round-trip mismatch in {filename} row {count}"
+            );
             count += 1;
         }
         assert_eq!(
@@ -694,22 +713,917 @@ mod tests {
         );
     }
 
+    fn discover_v1_vector_files(
+        v1_dir: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut by_file = std::collections::BTreeMap::new();
+        let mut by_schema = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(v1_dir).unwrap() {
+            let entry = entry.unwrap();
+            let ft = entry.file_type().unwrap();
+            let filename = entry.file_name().into_string().unwrap();
+            assert!(
+                ft.is_file() && filename.ends_with(".jsonl"),
+                "unexpected non-jsonl entry in {}: {filename}",
+                v1_dir.display()
+            );
+            let content = std::fs::read_to_string(entry.path()).unwrap();
+            let header_line = content
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .expect("vector file must have a StreamHeader line");
+            let header: StreamHeader =
+                serde_json::from_str(header_line).expect("first line must be valid StreamHeader");
+            assert!(
+                header.expected_rows >= 1,
+                "{filename} expected_rows must be >= 1 (INV-03)"
+            );
+            if let Some(prev) = by_schema.insert(header.schema_id.clone(), filename.clone()) {
+                panic!(
+                    "duplicate v1 vector schema_id {:?} across {prev} and {filename}",
+                    header.schema_id
+                );
+            }
+            by_file.insert(filename, header.schema_id);
+        }
+        assert!(!by_file.is_empty(), "empty v1 vector dir (INV-03)");
+        by_file
+    }
+
     #[test]
     fn vectors_v1_roundtrip() {
-        roundtrip_jsonl::<SnapshotManifest>("snapshot.jsonl");
-        roundtrip_jsonl::<AstUnit>("ast.jsonl");
-        roundtrip_jsonl::<LegislativePatch>("bill_patch.jsonl");
-        roundtrip_jsonl::<ClauseParseResult>("sentence_ir.jsonl");
-        roundtrip_jsonl::<FindingRecord>("verification.jsonl");
-        roundtrip_jsonl::<StoreManifestHeader>("store_abi.jsonl");
-        roundtrip_jsonl::<InputPin>("api_worker.jsonl");
-        roundtrip_jsonl::<SemCacheContractRecord>("sem_cache.jsonl");
-        roundtrip_jsonl::<StoreExportContractRecord>("store_export.jsonl");
+        let discovered = discover_v1_vector_files(&repo_root().join("vectors").join("v1"));
+        for (filename, schema_id) in &discovered {
+            match (filename.as_str(), schema_id.as_str()) {
+                ("snapshot.jsonl", "klaw.spec.v1.snapshot") => {
+                    roundtrip_jsonl::<SnapshotManifest>(filename);
+                }
+                ("ast.jsonl", "klaw.spec.v1.ast") => roundtrip_jsonl::<AstUnit>(filename),
+                ("bill_patch.jsonl", "klaw.spec.v1.bill_patch") => {
+                    roundtrip_jsonl::<LegislativePatch>(filename);
+                }
+                ("sentence_ir.jsonl", "klaw.spec.v1.sentence_ir") => {
+                    roundtrip_jsonl::<ClauseParseResult>(filename);
+                }
+                ("verification.jsonl", "klaw.spec.v1.verification") => {
+                    roundtrip_jsonl::<FindingRecord>(filename);
+                }
+                ("store_abi.jsonl", "klaw.spec.v1.store_abi") => {
+                    roundtrip_jsonl::<StoreManifestHeader>(filename);
+                }
+                ("api_worker.jsonl", "klaw.spec.v1.api_worker") => {
+                    roundtrip_jsonl::<InputPin>(filename);
+                }
+                ("sem_cache.jsonl", "klaw.spec.v1.sem_cache") => {
+                    roundtrip_jsonl::<SemCacheContractRecord>(filename);
+                }
+                ("store_export.jsonl", "klaw.spec.v1.store_export") => {
+                    roundtrip_jsonl::<StoreExportContractRecord>(filename);
+                }
+                (f, id) => panic!("unrouted v1 vector file {f} ({id})"),
+            }
+        }
+        assert_eq!(discovered.len(), 9);
+    }
+
+    fn load_v1_vector_rows_at<T>(
+        v1_dir: &std::path::Path,
+        filename: &str,
+        expected_schema_id: &str,
+    ) -> Vec<T>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let path = v1_dir.join(filename);
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("missing vector {}: {e}", path.display()));
+        let mut lines = content.lines().filter(|l| !l.trim().is_empty());
+        let header_line = lines
+            .next()
+            .expect("vector file must have a StreamHeader line");
+        let header: StreamHeader =
+            serde_json::from_str(header_line).expect("first line must be valid StreamHeader");
+        assert_eq!(
+            header.schema_id, expected_schema_id,
+            "unexpected schema_id in {filename}"
+        );
+        assert!(
+            header.expected_rows >= 1,
+            "{filename} expected_rows must be >= 1 (INV-03)"
+        );
+        let rows: Vec<T> = lines
+            .enumerate()
+            .map(|(idx, line)| {
+                let parsed: T = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("failed to parse {filename} row {idx}: {e}"));
+                let reencoded = serde_json::to_string(&parsed).unwrap();
+                let reparsed: T = serde_json::from_str(&reencoded).unwrap();
+                assert_eq!(
+                    parsed, reparsed,
+                    "round-trip mismatch in {filename} row {idx}"
+                );
+                parsed
+            })
+            .collect();
+        assert_eq!(
+            rows.len() as u64,
+            header.expected_rows,
+            "expected_rows mismatch in {filename}"
+        );
+        rows
+    }
+
+    fn assert_roundtrips_but_fails_validate<T, E, F>(mutated: &T, check: F, case: &str)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        E: std::fmt::Debug,
+        F: FnOnce(&T) -> Result<(), E>,
+    {
+        let encoded = serde_json::to_string(mutated)
+            .unwrap_or_else(|e| panic!("{case}: serialize failed: {e}"));
+        let reparsed: T = serde_json::from_str(&encoded)
+            .unwrap_or_else(|e| panic!("{case}: deserialize failed: {e}"));
+        assert_eq!(
+            &reparsed, mutated,
+            "{case}: mutated row must still pass serde round-trip"
+        );
+        assert!(
+            check(&reparsed).is_err(),
+            "{case}: validate() must reject semantically invalid row: {reparsed:?}"
+        );
+    }
+
+    fn validate_v1_vectors_dir(v1_dir: &std::path::Path) {
+        let discovered = discover_v1_vector_files(v1_dir);
+        let mut semantic_modules = std::collections::BTreeSet::new();
+        for (filename, schema_id) in &discovered {
+            match (filename.as_str(), schema_id.as_str()) {
+                ("bill_patch.jsonl", "klaw.spec.v1.bill_patch") => {
+                    let _ = load_v1_vector_rows_at::<LegislativePatch>(v1_dir, filename, schema_id);
+                }
+                ("sentence_ir.jsonl", "klaw.spec.v1.sentence_ir") => {
+                    let _ =
+                        load_v1_vector_rows_at::<ClauseParseResult>(v1_dir, filename, schema_id);
+                }
+                ("verification.jsonl", "klaw.spec.v1.verification") => {
+                    let _ = load_v1_vector_rows_at::<FindingRecord>(v1_dir, filename, schema_id);
+                }
+                ("store_abi.jsonl", "klaw.spec.v1.store_abi") => {
+                    let _ =
+                        load_v1_vector_rows_at::<StoreManifestHeader>(v1_dir, filename, schema_id);
+                }
+                ("api_worker.jsonl", "klaw.spec.v1.api_worker") => {
+                    let _ = load_v1_vector_rows_at::<InputPin>(v1_dir, filename, schema_id);
+                }
+                ("snapshot.jsonl", "klaw.spec.v1.snapshot")
+                | ("ast.jsonl", "klaw.spec.v1.ast")
+                | ("sem_cache.jsonl", "klaw.spec.v1.sem_cache")
+                | ("store_export.jsonl", "klaw.spec.v1.store_export") => {
+                    semantic_modules.insert(schema_id.clone());
+                }
+                (f, id) => panic!("unrouted v1 vector file {f} (schema_id={id})"),
+            }
+        }
+        assert_eq!(discovered.len(), 9, "expected all 9 v1 vector files");
+        assert_eq!(semantic_modules.len(), 4, "expected all 4 semantic modules");
+
+        // 1. snapshot.jsonl: Conservation::validate() + file_count binding.
+        let snapshots = load_v1_vector_rows_at::<SnapshotManifest>(
+            v1_dir,
+            "snapshot.jsonl",
+            "klaw.spec.v1.snapshot",
+        );
+        for (idx, snap) in snapshots.iter().enumerate() {
+            snap.conservation
+                .validate()
+                .unwrap_or_else(|e| panic!("snapshot.jsonl row {idx} failed validate(): {e}"));
+            assert_eq!(
+                snap.file_count, snap.conservation.input,
+                "snapshot.jsonl row {idx} file_count != conservation.input"
+            );
+        }
+        let mut snap_over = snapshots[0].clone();
+        snap_over.conservation.ok += 1;
+        assert_roundtrips_but_fails_validate(
+            &snap_over,
+            |r| r.conservation.validate(),
+            "snapshot conservation sum > input",
+        );
+        let mut snap_under = snapshots[0].clone();
+        snap_under.conservation.skipped = 0;
+        assert_roundtrips_but_fails_validate(
+            &snap_under,
+            |r| r.conservation.validate(),
+            "snapshot conservation sum < input",
+        );
+
+        // 2. ast.jsonl: ScopeEnvelope::validate().
+        let ast_units = load_v1_vector_rows_at::<AstUnit>(v1_dir, "ast.jsonl", "klaw.spec.v1.ast");
+        for (idx, unit) in ast_units.iter().enumerate() {
+            unit.envelope
+                .validate()
+                .unwrap_or_else(|e| panic!("ast.jsonl row {idx} failed validate(): {e}"));
+        }
+        let mut ast_bad_level = ast_units[0].clone();
+        ast_bad_level.envelope.hierarchy_level = 10;
+        assert_roundtrips_but_fails_validate(
+            &ast_bad_level,
+            |r| r.envelope.validate(),
+            "ast hierarchy_level > 9",
+        );
+        let mut ast_bad_window = ast_units[0].clone();
+        ast_bad_window.envelope.valid_window.to = Some(CalendarDate::new(2025, 12, 31).unwrap());
+        assert_roundtrips_but_fails_validate(
+            &ast_bad_window,
+            |r| r.envelope.validate(),
+            "ast valid_window.to < valid_window.from",
+        );
+
+        // 3. sem_cache.jsonl: every row validates (including #32 item 3 legacy 6-tuple
+        //    `ast_sig_legacy` and unsealed failure 8-tuple `ast_sig_fail`), and manifest
+        //    rows recompute to the exact checked-in Merkle footers.
+        let sem_records = load_v1_vector_rows_at::<SemCacheContractRecord>(
+            v1_dir,
+            "sem_cache.jsonl",
+            "klaw.spec.v1.sem_cache",
+        );
+        let mut modern_meta: Option<SemMetaHeader> = None;
+        let mut legacy_meta: Option<SemMetaHeader> = None;
+        let mut fail_meta: Option<SemMetaHeader> = None;
+        let mut sem_rows: Vec<SemManifestEntry> = Vec::new();
+        let mut sem_footer: Option<MerkleManifestFooter> = None;
+        let mut shard_rows: Vec<ShardManifestEntry> = Vec::new();
+        let mut shard_footer: Option<MerkleManifestFooter> = None;
+        let mut rules_snap: Option<RulesSnapshot> = None;
+
+        for (idx, rec) in sem_records.iter().enumerate() {
+            rec.validate()
+                .unwrap_or_else(|e| panic!("sem_cache.jsonl row {idx} failed validate(): {e}"));
+            match rec {
+                SemCacheContractRecord::SemMeta { header } => match header.ast.as_str() {
+                    "ast_sig_01" => modern_meta = Some(header.clone()),
+                    "ast_sig_legacy" => legacy_meta = Some(header.clone()),
+                    "ast_sig_fail" => fail_meta = Some(header.clone()),
+                    other => panic!("unexpected sem_meta ast fixture in sem_cache.jsonl: {other}"),
+                },
+                SemCacheContractRecord::SemManifestRow { entry } => sem_rows.push(entry.clone()),
+                SemCacheContractRecord::SemManifestFooter { footer } => {
+                    sem_footer = Some(footer.clone());
+                }
+                SemCacheContractRecord::ShardManifestRow { entry } => {
+                    shard_rows.push(entry.clone());
+                }
+                SemCacheContractRecord::ShardManifestFooter { footer } => {
+                    shard_footer = Some(footer.clone());
+                }
+                SemCacheContractRecord::RulesSnapshot { snapshot } => {
+                    rules_snap = Some(snapshot.clone());
+                }
+            }
+        }
+
+        let modern_meta = modern_meta.expect("sem_cache.jsonl must cover sealed 2-axis sem_meta");
+        let legacy_meta =
+            legacy_meta.expect("sem_cache.jsonl must cover legacy 6-tuple ast_sig_legacy");
+        let fail_meta =
+            fail_meta.expect("sem_cache.jsonl must cover unsealed fail 8-tuple ast_sig_fail");
+        let sem_footer = sem_footer.expect("sem_cache.jsonl must cover sem_manifest_footer");
+        let shard_footer = shard_footer.expect("sem_cache.jsonl must cover shard_manifest_footer");
+        let rules_snap = rules_snap.expect("sem_cache.jsonl must cover rules_snapshot");
+
+        assert!(
+            legacy_meta
+                .arts
+                .iter()
+                .all(|a| matches!(a, SemArticleTuple::LegacySix(..))),
+            "ast_sig_legacy fixture must exercise LegacySix tuples"
+        );
+        assert!(
+            fail_meta.arts.iter().all(|a| matches!(
+                a,
+                SemArticleTuple::TwoAxisEight(_, _, _, _, _, _, flags, seal)
+                    if (*flags & sem_cache::ART_DEP_HAS_FAIL) != 0
+                        && seal == sem_cache::ART_USED_RULES_UNSEALED
+            )),
+            "ast_sig_fail fixture must exercise unsealed failed/mixed TwoAxisEight tuples"
+        );
+        assert_eq!(
+            sem_cache::compute_sem_merkle_footer(&sem_rows).unwrap(),
+            sem_footer,
+            "sem_manifest_footer must match recomputed Merkle root of sem_manifest_row entries"
+        );
+        assert_eq!(
+            sem_cache::compute_shards_merkle_footer(&shard_rows).unwrap(),
+            shard_footer,
+            "shard_manifest_footer must match recomputed Merkle root of shard_manifest_row entries"
+        );
+
+        // Negative controls derived from golden sem_cache rows (INV-10).
+        let mut bad_not_meta = modern_meta.clone();
+        bad_not_meta.is_meta = false;
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta {
+                header: bad_not_meta,
+            },
+            SemCacheContractRecord::validate,
+            "sem_meta _meta=false",
+        );
+
+        let mut bad_row_sum = modern_meta.clone();
+        bad_row_sum.rows += 1;
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta {
+                header: bad_row_sum,
+            },
+            SemCacheContractRecord::validate,
+            "sem_meta row conservation mismatch",
+        );
+
+        let mut bad_future_flag = modern_meta.clone();
+        bad_future_flag.has_future = None;
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta {
+                header: bad_future_flag,
+            },
+            SemCacheContractRecord::validate,
+            "sem_meta missing has_future when art has future=true",
+        );
+
+        let mut bad_axis = modern_meta.clone();
+        bad_axis.rules_ver = Some("0000000000000000".into());
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta { header: bad_axis },
+            SemCacheContractRecord::validate,
+            "sem_meta rules_ver mismatch two-axis version",
+        );
+
+        let mut bad_legacy_axes = legacy_meta.clone();
+        bad_legacy_axes.code_ver = Some("0123456789abcdef".into());
+        bad_legacy_axes.rules_ver = Some("fedcba9876543210".into());
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta {
+                header: bad_legacy_axes,
+            },
+            SemCacheContractRecord::validate,
+            "ast_sig_legacy single-axis version carrying code_ver/rules_ver",
+        );
+
+        let mut bad_legacy_eight = legacy_meta.clone();
+        bad_legacy_eight.arts = vec![SemArticleTuple::TwoAxisEight(
+            0,
+            1000,
+            "csig_leg".into(),
+            "ssig_leg".into(),
+            false,
+            2,
+            sem_cache::ART_DEP_CLASS_A,
+            sem_cache::ART_USED_RULES_NONE.into(),
+        )];
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta {
+                header: bad_legacy_eight,
+            },
+            SemCacheContractRecord::validate,
+            "ast_sig_legacy single-axis version carrying 8-tuple",
+        );
+
+        let mut bad_legacy_zero_rows = legacy_meta.clone();
+        bad_legacy_zero_rows.rows = 0;
+        bad_legacy_zero_rows.arts = vec![SemArticleTuple::LegacySix(
+            0,
+            1000,
+            "csig_leg".into(),
+            "ssig_leg".into(),
+            false,
+            0,
+        )];
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta {
+                header: bad_legacy_zero_rows,
+            },
+            SemCacheContractRecord::validate,
+            "ast_sig_legacy zero n_rows vacuous header",
+        );
+
+        let mut bad_fail_sealed = fail_meta.clone();
+        if let SemArticleTuple::TwoAxisEight(_, _, _, _, _, _, _, seal) =
+            &mut bad_fail_sealed.arts[1]
+        {
+            *seal = "sha256:0123456789abcdef".into();
+        }
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta {
+                header: bad_fail_sealed,
+            },
+            SemCacheContractRecord::validate,
+            "ast_sig_fail mixed-fail flags=3 forged sha256 seal",
+        );
+
+        let mut bad_fail_none = fail_meta.clone();
+        if let SemArticleTuple::TwoAxisEight(_, _, _, _, _, _, _, seal) = &mut bad_fail_none.arts[0]
+        {
+            *seal = sem_cache::ART_USED_RULES_NONE.into();
+        }
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta {
+                header: bad_fail_none,
+            },
+            SemCacheContractRecord::validate,
+            "ast_sig_fail flags=2 forged none seal",
+        );
+
+        let mut bad_unsealed_class_a = fail_meta.clone();
+        if let SemArticleTuple::TwoAxisEight(_, _, _, _, _, _, flags, _) =
+            &mut bad_unsealed_class_a.arts[0]
+        {
+            *flags = sem_cache::ART_DEP_CLASS_A;
+        }
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta {
+                header: bad_unsealed_class_a,
+            },
+            SemCacheContractRecord::validate,
+            "ast_sig_fail unsealed token with Class-A flags=0",
+        );
+
+        let mut bad_fail_pos_order = fail_meta.clone();
+        bad_fail_pos_order.arts.swap(0, 1);
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemMeta {
+                header: bad_fail_pos_order,
+            },
+            SemCacheContractRecord::validate,
+            "ast_sig_fail non-increasing article pos",
+        );
+
+        let mut bad_sem_row = sem_rows[0].clone();
+        bad_sem_row.law_id = "../000001".into();
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemManifestRow { entry: bad_sem_row },
+            SemCacheContractRecord::validate,
+            "sem_manifest_row path-traversal law_id",
+        );
+
+        let mut bad_sem_footer = sem_footer.clone();
+        bad_sem_footer.count = sem_footer.total_rows + 1;
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::SemManifestFooter {
+                footer: bad_sem_footer,
+            },
+            SemCacheContractRecord::validate,
+            "sem_manifest_footer count > total_rows",
+        );
+
+        let mut drifted_sem_row = sem_rows[0].clone();
+        drifted_sem_row.byte_len += 1;
+        assert_ne!(
+            sem_cache::compute_sem_merkle_footer(&[drifted_sem_row]).unwrap(),
+            sem_footer,
+            "tampered sem_manifest_row must diverge from checked-in Merkle footer"
+        );
+
+        let mut bad_shard_row = shard_rows[0].clone();
+        bad_shard_row.shard_file = "other-000.jsonl".into();
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::ShardManifestRow {
+                entry: bad_shard_row,
+            },
+            SemCacheContractRecord::validate,
+            "shard_manifest_row disallowed shard prefix",
+        );
+
+        let mut bad_shard_footer = shard_footer.clone();
+        bad_shard_footer.total_bytes = 0;
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::ShardManifestFooter {
+                footer: bad_shard_footer,
+            },
+            SemCacheContractRecord::validate,
+            "shard_manifest_footer zero total_bytes",
+        );
+
+        let mut drifted_shard_row = shard_rows[0].clone();
+        drifted_shard_row.rows += 1;
+        assert_ne!(
+            sem_cache::compute_shards_merkle_footer(&[drifted_shard_row]).unwrap(),
+            shard_footer,
+            "tampered shard_manifest_row must diverge from checked-in Merkle footer"
+        );
+
+        let mut bad_content_sha = rules_snap.clone();
+        bad_content_sha.content_sha256 = "0".repeat(64);
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::RulesSnapshot {
+                snapshot: bad_content_sha,
+            },
+            SemCacheContractRecord::validate,
+            "rules_snapshot tampered content_sha256",
+        );
+
+        let mut bad_rules_ver_hash = rules_snap.clone();
+        bad_rules_ver_hash.kb_json = Some("{\"rules\":[1]}".into());
+        bad_rules_ver_hash.content_sha256 = bad_rules_ver_hash.computed_content_sha256();
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::RulesSnapshot {
+                snapshot: bad_rules_ver_hash,
+            },
+            SemCacheContractRecord::validate,
+            "rules_snapshot kb_json mismatch against 16-hex rules_ver",
+        );
+
+        let mut valid_legacy_rules = rules_snap.clone();
+        valid_legacy_rules.rules_ver = "legacy-token".into();
+        valid_legacy_rules.kb_json = Some("{\"rules\":1}".into());
+        valid_legacy_rules.content_sha256 = valid_legacy_rules.computed_content_sha256();
+        SemCacheContractRecord::RulesSnapshot {
+            snapshot: valid_legacy_rules,
+        }
+        .validate()
+        .expect("single-key legacy rules_snapshot must pass validate()");
+
+        let mut bad_rules_dup_key = rules_snap;
+        bad_rules_dup_key.rules_ver = "legacy-token".into();
+        bad_rules_dup_key.kb_json = Some("{\"rules\":1,\"rules\":2}".into());
+        bad_rules_dup_key.content_sha256 = bad_rules_dup_key.computed_content_sha256();
+        assert_roundtrips_but_fails_validate(
+            &SemCacheContractRecord::RulesSnapshot {
+                snapshot: bad_rules_dup_key,
+            },
+            SemCacheContractRecord::validate,
+            "rules_snapshot duplicate JSON object key",
+        );
+
+        // 4. store_export.jsonl: every record_kind validates and companion envelopes agree.
+        let export_records = load_v1_vector_rows_at::<StoreExportContractRecord>(
+            v1_dir,
+            "store_export.jsonl",
+            "klaw.spec.v1.store_export",
+        );
+        let mut metrics_row: Option<StoreReportMetrics> = None;
+        let mut bundle_row: Option<ReportBundleManifest> = None;
+        let mut lean_manifest_row: Option<LeanExportManifest> = None;
+        let mut lean_law_row: Option<LeanLawInput> = None;
+        let mut lean_edge_row: Option<LeanEdgeInput> = None;
+
+        for (idx, rec) in export_records.iter().enumerate() {
+            rec.validate()
+                .unwrap_or_else(|e| panic!("store_export.jsonl row {idx} failed validate(): {e}"));
+            match rec {
+                StoreExportContractRecord::ReportMetrics { metrics } => {
+                    metrics_row = Some(metrics.clone());
+                }
+                StoreExportContractRecord::ReportBundle { manifest } => {
+                    bundle_row = Some(manifest.clone());
+                }
+                StoreExportContractRecord::LeanExport { manifest } => {
+                    lean_manifest_row = Some(manifest.clone());
+                }
+                StoreExportContractRecord::LeanLaw { law } => lean_law_row = Some(law.clone()),
+                StoreExportContractRecord::LeanEdge { edge } => lean_edge_row = Some(edge.clone()),
+            }
+        }
+
+        let metrics_row = metrics_row.expect("store_export.jsonl must cover report_metrics");
+        let bundle_row = bundle_row.expect("store_export.jsonl must cover report_bundle");
+        let lean_manifest_row =
+            lean_manifest_row.expect("store_export.jsonl must cover lean_export");
+        let lean_law_row = lean_law_row.expect("store_export.jsonl must cover lean_law");
+        let lean_edge_row = lean_edge_row.expect("store_export.jsonl must cover lean_edge");
+
+        bundle_row
+            .validate_against_metrics(&metrics_row)
+            .expect("golden report_bundle and report_metrics envelopes must match");
+        lean_manifest_row
+            .validate_companion_counts(
+                metrics_row.laws_count,
+                metrics_row.arts_count,
+                metrics_row.edges_count,
+                metrics_row.norms_count,
+                metrics_row.conflicts_count,
+            )
+            .expect("golden lean_export counts must match report_metrics");
+
+        let mut bad_metrics = metrics_row.clone();
+        bad_metrics.active_laws_count = bad_metrics.laws_count + 1;
+        assert_roundtrips_but_fails_validate(
+            &StoreExportContractRecord::ReportMetrics {
+                metrics: bad_metrics,
+            },
+            StoreExportContractRecord::validate,
+            "store_export active_laws_count > laws_count",
+        );
+
+        let mut bad_bundle = bundle_row.clone();
+        bad_bundle.files.remove("report.md");
+        assert_roundtrips_but_fails_validate(
+            &StoreExportContractRecord::ReportBundle {
+                manifest: bad_bundle,
+            },
+            StoreExportContractRecord::validate,
+            "store_export report_bundle missing required file",
+        );
+
+        // Single-fault invalid bundle + valid envelope-matching metrics pins leading self.validate()? (S9).
+        let mut bundle_single_defect = bundle_row.clone();
+        bundle_single_defect.files.remove("report.md");
+        let bundle_defect_err = bundle_single_defect
+            .validate()
+            .expect_err("single-fault report_bundle must fail standalone validate()");
+        assert!(
+            bundle_defect_err.contains("missing required report.md"),
+            "unexpected single-fault report_bundle error: {bundle_defect_err}"
+        );
+        metrics_row
+            .validate()
+            .expect("metrics_row in S9 control must pass standalone validate()");
+        assert_eq!(
+            (
+                bundle_single_defect.store_version,
+                &bundle_single_defect.snap_date,
+                &bundle_single_defect.source_manifest_sha256,
+                &bundle_single_defect.ingest_fingerprint,
+            ),
+            (
+                metrics_row.store_version,
+                &metrics_row.snap_date,
+                &metrics_row.source_manifest_sha256,
+                &metrics_row.ingest_fingerprint,
+            ),
+            "S9 control must preserve envelope equality"
+        );
+        let s9_err = bundle_single_defect
+            .validate_against_metrics(&metrics_row)
+            .expect_err(
+                "invalid report_bundle with matching envelope must fail validate_against_metrics",
+            );
+        assert_eq!(s9_err, bundle_defect_err);
+
+        // Single-fault invalid metrics + valid envelope-matching bundle pins leading metrics.validate()? (S10).
+        let mut metrics_single_defect = metrics_row.clone();
+        metrics_single_defect.active_laws_count = metrics_single_defect.laws_count + 1;
+        let metrics_defect_err = metrics_single_defect
+            .validate()
+            .expect_err("single-fault report_metrics must fail standalone validate()");
+        assert!(
+            metrics_defect_err.contains("active_laws_count exceeds laws_count"),
+            "unexpected single-fault report_metrics error: {metrics_defect_err}"
+        );
+        bundle_row
+            .validate()
+            .expect("bundle_row in S10 control must pass standalone validate()");
+        assert_eq!(
+            (
+                bundle_row.store_version,
+                &bundle_row.snap_date,
+                &bundle_row.source_manifest_sha256,
+                &bundle_row.ingest_fingerprint,
+            ),
+            (
+                metrics_single_defect.store_version,
+                &metrics_single_defect.snap_date,
+                &metrics_single_defect.source_manifest_sha256,
+                &metrics_single_defect.ingest_fingerprint,
+            ),
+            "S10 control must preserve envelope equality"
+        );
+        let s10_err = bundle_row
+            .validate_against_metrics(&metrics_single_defect)
+            .expect_err(
+                "invalid report_metrics with matching envelope must fail validate_against_metrics",
+            );
+        assert_eq!(s10_err, metrics_defect_err);
+
+        // Positive & bidirectional single-fault envelope controls across all 4 fields of validate_against_metrics.
+        let mut fp_bundle = bundle_row.clone();
+        let mut fp_metrics = metrics_row.clone();
+        fp_bundle.ingest_fingerprint = Some("d".repeat(64));
+        fp_metrics.ingest_fingerprint = Some("d".repeat(64));
+        fp_bundle
+            .validate_against_metrics(&fp_metrics)
+            .expect("matching Some(64-hex) ingest_fingerprint must pass validate_against_metrics");
+        for (label, b_ver, m_ver, b_date, b_sha, b_fp, m_fp) in [
+            ("ver_gt", 2, 1, "2026-12-18", "b", None, None),
+            ("ver_lt", 1, 2, "2026-12-18", "b", None, None),
+            ("date_gt", 1, 1, "2026-12-19", "b", None, None),
+            ("date_lt", 1, 1, "2026-12-17", "b", None, None),
+            ("sha_lt", 1, 1, "2026-12-18", "a", None, None),
+            ("sha_gt", 1, 1, "2026-12-18", "c", None, None),
+            ("fp_some_none", 1, 1, "2026-12-18", "b", Some("d"), None),
+            ("fp_none_some", 1, 1, "2026-12-18", "b", None, Some("d")),
+        ] {
+            let mut b = bundle_row.clone();
+            let mut m = metrics_row.clone();
+            b.store_version = b_ver;
+            m.store_version = m_ver;
+            b.snap_date = b_date.into();
+            b.source_manifest_sha256 = b_sha.repeat(64);
+            b.ingest_fingerprint = b_fp.map(|c| c.repeat(64));
+            m.ingest_fingerprint = m_fp.map(|c| c.repeat(64));
+            b.validate()
+                .unwrap_or_else(|e| panic!("{label} bundle must pass standalone validate(): {e}"));
+            m.validate()
+                .unwrap_or_else(|e| panic!("{label} metrics must pass standalone validate(): {e}"));
+            let env_err = b
+                .validate_against_metrics(&m)
+                .expect_err("drifted envelope must fail validate_against_metrics");
+            assert!(
+                env_err
+                    .contains("bundle manifest envelope must equal enclosed metrics.json envelope"),
+                "{label}: unexpected envelope error: {env_err}"
+            );
+        }
+
+        // Single-fault invalid lean_export manifest + matching recounted counts pins leading self.validate()? (S8).
+        let mut bad_lean_manifest = lean_manifest_row.clone();
+        bad_lean_manifest.inline_lean_conflicts_count = bad_lean_manifest.conflicts_count + 1;
+        let lean_defect_err = bad_lean_manifest
+            .validate()
+            .expect_err("single-fault lean_export manifest must fail standalone validate()");
+        assert!(
+            lean_defect_err.contains("inline_lean_conflicts_count"),
+            "unexpected single-fault lean_export error: {lean_defect_err}"
+        );
+        assert_eq!(
+            (
+                bad_lean_manifest.laws_count,
+                bad_lean_manifest.arts_count,
+                bad_lean_manifest.edges_count,
+                bad_lean_manifest.norms_count,
+                bad_lean_manifest.conflicts_count,
+            ),
+            (
+                metrics_row.laws_count,
+                metrics_row.arts_count,
+                metrics_row.edges_count,
+                metrics_row.norms_count,
+                metrics_row.conflicts_count,
+            ),
+            "S8 control must preserve all 5 companion counts"
+        );
+        let s8_err = bad_lean_manifest
+            .validate_companion_counts(
+                metrics_row.laws_count,
+                metrics_row.arts_count,
+                metrics_row.edges_count,
+                metrics_row.norms_count,
+                metrics_row.conflicts_count,
+            )
+            .expect_err("invalid lean_export manifest with matching counts must fail validate_companion_counts");
+        assert_eq!(s8_err, lean_defect_err);
+        assert_roundtrips_but_fails_validate(
+            &StoreExportContractRecord::LeanExport {
+                manifest: bad_lean_manifest,
+            },
+            StoreExportContractRecord::validate,
+            "store_export inline_lean_conflicts_count mismatch",
+        );
+
+        let base_counts = [
+            metrics_row.laws_count,
+            metrics_row.arts_count,
+            metrics_row.edges_count,
+            metrics_row.norms_count,
+            metrics_row.conflicts_count,
+        ];
+        for axis in 0..5 {
+            for delta in [-1i64, 1i64] {
+                let mut c = base_counts;
+                c[axis] = (c[axis] as i64 + delta) as u64;
+                let count_err = lean_manifest_row
+                    .validate_companion_counts(c[0], c[1], c[2], c[3], c[4])
+                    .expect_err("mismatched companion count must be rejected");
+                assert!(
+                    count_err.contains("lean export counts must equal recounted companion records"),
+                    "axis={axis} delta={delta}: unexpected companion count error: {count_err}"
+                );
+            }
+        }
+
+        let mut companion_law_2 = lean_law_row.clone();
+        companion_law_2.law_id = lean_edge_row.dst_law.clone();
+        companion_law_2.bare_id = "2".into();
+        companion_law_2.mst = "2".into();
+        companion_law_2.articles = vec![
+            store_export::LeanArtInput {
+                jo: 1,
+                jo_br: 0,
+                ord: 0,
+            },
+            store_export::LeanArtInput {
+                jo: lean_edge_row.dst_art_jo,
+                jo_br: 0,
+                ord: 1,
+            },
+        ];
+        lean_manifest_row
+            .validate_companion_law_records(&[lean_law_row.clone(), companion_law_2.clone()])
+            .expect("golden lean_export must accept matching 2-law / 3-article companion records");
+        assert!(
+            lean_manifest_row
+                .validate_companion_law_records(std::slice::from_ref(&lean_law_row))
+                .is_err(),
+            "undercounted companion laws.jsonl slice must fail validate_companion_law_records"
+        );
+        let mut dup_id_law_2 = companion_law_2.clone();
+        dup_id_law_2.law_id = lean_law_row.law_id.clone();
+        assert!(
+            lean_manifest_row
+                .validate_companion_law_records(&[lean_law_row.clone(), dup_id_law_2])
+                .is_err(),
+            "duplicate law_id with matching laws_count/arts_count must be rejected"
+        );
+        let mut wrong_art_sum_law_2 = companion_law_2.clone();
+        wrong_art_sum_law_2.articles.truncate(1);
+        assert!(
+            lean_manifest_row
+                .validate_companion_law_records(&[lean_law_row.clone(), wrong_art_sum_law_2])
+                .is_err(),
+            "mismatched companion article sum must fail validate_companion_law_records"
+        );
+        let mut bad_inner_law_2 = companion_law_2;
+        bad_inner_law_2.effective = "20260230".into();
+        assert!(
+            lean_manifest_row
+                .validate_companion_law_records(&[lean_law_row.clone(), bad_inner_law_2])
+                .is_err(),
+            "invalid inner LeanLawInput must fail validate_companion_law_records"
+        );
+
+        let mut bad_law = lean_law_row;
+        bad_law.effective = "20260230".into();
+        assert_roundtrips_but_fails_validate(
+            &StoreExportContractRecord::LeanLaw { law: bad_law },
+            StoreExportContractRecord::validate,
+            "store_export lean_law impossible calendar date",
+        );
+
+        let mut bad_edge = lean_edge_row.clone();
+        bad_edge.dst_law = "bad/token".into();
+        assert_roundtrips_but_fails_validate(
+            &StoreExportContractRecord::LeanEdge { edge: bad_edge },
+            StoreExportContractRecord::validate,
+            "store_export internal lean_edge path-char dst_law",
+        );
+
+        let mut bad_ext_edge = lean_edge_row;
+        bad_ext_edge.is_external = true;
+        bad_ext_edge.dst_law = " untrimmed ".into();
+        assert_roundtrips_but_fails_validate(
+            &StoreExportContractRecord::LeanEdge { edge: bad_ext_edge },
+            StoreExportContractRecord::validate,
+            "store_export external lean_edge untrimmed sentinel",
+        );
+    }
+
+    /// Enforces semantic `validate()` invariants across every discovered
+    /// `vectors/v1/*.jsonl` file alongside single-fault negative controls that
+    /// still pass serde round-trip (`klaw-spec#32` item 3, INV-02, INV-03,
+    /// INV-04, INV-05, INV-10).
+    #[test]
+    fn vectors_v1_semantic_validate_inv10() {
+        let v1_dir = repo_root().join("vectors").join("v1");
+        validate_v1_vectors_dir(&v1_dir);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "klaw_spec_v1_discover_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        for entry in std::fs::read_dir(&v1_dir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), tmp_dir.join(entry.file_name())).unwrap();
+        }
+        validate_v1_vectors_dir(&tmp_dir);
+
+        let unwired = tmp_dir.join("zzz_unwired.jsonl");
+        std::fs::write(
+            &unwired,
+            "{\"schema_id\": \"klaw.spec.v1.unwired\", \"producer\": \"klaw-spec-test\", \"expected_rows\": 1}\n{}\n",
+        )
+        .unwrap();
+        assert!(
+            std::panic::catch_unwind(|| validate_v1_vectors_dir(&tmp_dir)).is_err(),
+            "unwired v1 vector file must fail auto-discovery"
+        );
+        std::fs::remove_file(&unwired).unwrap();
+
+        let dup_schema = tmp_dir.join("zzz_dup_snapshot.jsonl");
+        std::fs::copy(v1_dir.join("snapshot.jsonl"), &dup_schema).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| validate_v1_vectors_dir(&tmp_dir)).is_err(),
+            "duplicate-schema extra v1 vector file must fail auto-discovery"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
     fn deny_unknown_fields_enforced() {
-        let bad = r#"{"spec_version":"1.0.0","toolchain_sha256":"a","payload_sha256":"b","extra":1}"#;
+        let bad =
+            r#"{"spec_version":"1.0.0","toolchain_sha256":"a","payload_sha256":"b","extra":1}"#;
         assert!(serde_json::from_str::<InputPin>(bad).is_err());
     }
 
@@ -783,20 +1697,12 @@ mod tests {
             && yaml.contains("gpu_backend: { type: string }")
             && yaml.contains("req_vram_mb: { type: integer }")
             && !yaml.contains("last_seen_secs:")
-            && schema_required_fields(yaml, "ErrorResponse")
-                == Some(vec!["error", "message"])
+            && schema_required_fields(yaml, "ErrorResponse") == Some(vec!["error", "message"])
             && schema_required_fields(yaml, "SseMaxClientsErrorResponse")
                 == Some(vec!["ok", "error", "max_clients"])
             && schema_required_fields(yaml, "ObservabilitySnapshot")
                 == Some(vec![
-                    "http",
-                    "sse",
-                    "workers",
-                    "plane2",
-                    "graph",
-                    "verify",
-                    "norms",
-                    "storage",
+                    "http", "sse", "workers", "plane2", "graph", "verify", "norms", "storage",
                 ])
             && schema_required_fields(yaml, "MetricsSummaryResponse")
                 == Some(vec![
@@ -848,8 +1754,7 @@ mod tests {
                     "attempts",
                     "updated_at",
                 ])
-            && schema_required_fields(yaml, "WorkerJobResultResponse")
-                == Some(vec!["ok", "job"])
+            && schema_required_fields(yaml, "WorkerJobResultResponse") == Some(vec!["ok", "job"])
             && schema_required_fields(yaml, "ReviewRecord")
                 == Some(vec![
                     "id",
@@ -885,7 +1790,9 @@ mod tests {
         assert!(validate_openapi_yaml_syntax("a: foo:\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: \"unterminated\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: >\n  plain: ok\n").is_ok());
-        assert!(validate_openapi_yaml_syntax("description: first\n  second # comment: ok\n").is_ok());
+        assert!(
+            validate_openapi_yaml_syntax("description: first\n  second # comment: ok\n").is_ok()
+        );
         assert!(validate_openapi_yaml_syntax("a: { x: foo:, y: 1 }\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: { type: string: }\n").is_err());
         assert!(validate_openapi_yaml_syntax("a: [foo:]\n").is_ok());
@@ -899,8 +1806,12 @@ mod tests {
         )
         .is_err());
         // Anchors/tags, mid-plain apostrophes, multi-line flow comments, and invalid block headers.
-        assert!(validate_openapi_yaml_syntax("a: &x { type: string }\nb: !!str \"c: d\"\n").is_ok());
-        assert!(validate_openapi_yaml_syntax("items:\n  - it's fine\n  - it's: bad: plain\n").is_err());
+        assert!(
+            validate_openapi_yaml_syntax("a: &x { type: string }\nb: !!str \"c: d\"\n").is_ok()
+        );
+        assert!(
+            validate_openapi_yaml_syntax("items:\n  - it's fine\n  - it's: bad: plain\n").is_err()
+        );
         assert!(validate_openapi_yaml_syntax("items:\n  - it's fine\nit's: ok\n").is_ok());
         assert!(validate_openapi_yaml_syntax("a: [\n  x, # comment: ok\n  y\n]\n").is_ok());
         assert!(validate_openapi_yaml_syntax("a: >-2\n  ok\n").is_ok());
@@ -967,10 +1878,14 @@ mod tests {
         );
         assert!(validate_openapi_contract_str(&with_undoc, &required).is_err());
 
-        let missing_job_route = yaml.replace("  /v1/workers/jobs/{job_id}:", "  /v1/workers/jobs_legacy:");
+        let missing_job_route =
+            yaml.replace("  /v1/workers/jobs/{job_id}:", "  /v1/workers/jobs_legacy:");
         assert!(validate_openapi_contract_str(&missing_job_route, &required).is_err());
 
-        let broken_ref = yaml.replace("#/components/schemas/StoreStats", "#/components/schemas/MissingType");
+        let broken_ref = yaml.replace(
+            "#/components/schemas/StoreStats",
+            "#/components/schemas/MissingType",
+        );
         assert!(validate_openapi_contract_str(&broken_ref, &required).is_err());
 
         // [INV-01/INV-10] /v1/laws/{law_id}/graph 및 /v1/workers* 스키마는 실제 klaw-serve 응답 구조체와 1:1 이어야 한다.
@@ -999,7 +1914,10 @@ mod tests {
         let missing_err_schema = yaml.replace("    ErrorResponse:", "    LegacyErrorResponse:");
         assert!(!worker_queue_schema_matches_serve(&missing_err_schema));
         assert!(validate_openapi_contract_str(&missing_err_schema, &required).is_err());
-        let drifted_gpu_type = yaml.replace("gpu_name: { type: string }", "gpu_name: { type: [string, \"null\"] }");
+        let drifted_gpu_type = yaml.replace(
+            "gpu_name: { type: string }",
+            "gpu_name: { type: [string, \"null\"] }",
+        );
         assert!(!worker_queue_schema_matches_serve(&drifted_gpu_type));
         let open_obs = yaml.replace(
             "$ref: \"#/components/schemas/ObservabilitySnapshot\"",

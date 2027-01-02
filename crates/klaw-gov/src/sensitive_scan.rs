@@ -342,6 +342,88 @@ fn is_private_ipv4_addr(addr: u32) -> bool {
     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }
 
+/// Guard for short (1..=2 part) inet_aton candidates that are
+/// indistinguishable from ordinary decimals and version fragments. A
+/// short-form token is only treated as an encoded private IPv4 literal when it
+/// carries an explicit encoding marker: an `0x` hex part anywhere in the
+/// token, a leading-zero octal one-part value, or a decimal part wide enough
+/// to be a collapsed encoding (one-part above 24 bits, two-part with a second
+/// part above one octet). A leading-zero padded two-part part stays rejected
+/// as decimal formatting unless the token also carries a hex part. Three- and
+/// four-part tokens keep the existing behaviour; a plain three-part decimal
+/// token written as a semver range comparator is suppressed separately by
+/// `three_part_semver_range_suppressed` (a bare three-part decimal token
+/// remains a known false-positive limitation).
+fn short_form_encoded_ipv4_allowed(tok: &str) -> bool {
+    let parts: Vec<&str> = tok.split('.').collect();
+    if parts.len() >= 3 {
+        return true;
+    }
+    if parts
+        .iter()
+        .any(|part| part.starts_with("0x") || part.starts_with("0X"))
+    {
+        return true;
+    }
+    if parts.len() == 1 {
+        let part = parts[0];
+        if part.len() > 1 && part.starts_with('0') {
+            return true;
+        }
+        return matches!(parse_inet_aton_part(part), Some(v) if v > 0xff_ffff);
+    }
+    if parts
+        .iter()
+        .any(|part| part.len() > 1 && part.starts_with('0'))
+    {
+        return false;
+    }
+    matches!(parse_inet_aton_part(parts[1]), Some(v) if v > 0xff)
+}
+
+/// Whether `lit` is a plain decimal version component: ASCII digits only, no
+/// leading zero (except the single digit `0`), and at most 255. Such a part
+/// is semver-shaped; `0x` hex, leading-zero octal, and wide (16-bit) parts are
+/// encoding markers and never qualify.
+fn plain_decimal_octet(lit: &str) -> bool {
+    !lit.is_empty()
+        && !(lit.len() > 1 && lit.starts_with('0'))
+        && lit.bytes().all(|b| b.is_ascii_digit())
+        && lit.parse::<u16>().is_ok_and(|v| v <= 255)
+}
+
+/// Whether the nearest non-blank text before `token_start` ends with a semver
+/// range operator (`^`, `~`, `>=`, `<=`, `>`, `<`). Whitespace between the
+/// operator and the token is allowed. A bare `=` is not a range operator
+/// here so assignment-like `name=token` text keeps reporting the token.
+fn semver_range_operator_before(line: &str, token_start: usize) -> bool {
+    let before = line[..token_start].trim_end_matches([' ', '\t']);
+    let bytes = before.as_bytes();
+    match bytes.last() {
+        Some(b'^' | b'~' | b'>' | b'<') => true,
+        Some(b'=') => bytes.len() >= 2 && matches!(bytes[bytes.len() - 2], b'>' | b'<'),
+        _ => false,
+    }
+}
+
+/// Suppress a three-part plain-decimal private IPv4 candidate that is written
+/// as a semver range comparator, e.g. an `engines` range in a lockfile
+/// (`^`/`~`/`>=`/`<=`/`>`/`<` before the token, whitespace allowed). Every
+/// candidate token on the line is checked on its own, so all comparators of a
+/// `||`-separated multi-range expression are covered.
+///
+/// Only semver-shaped tokens (exactly three plain decimal parts, each <= 255,
+/// no `0x` hex / leading-zero octal / wide part) qualify: a bare three-part
+/// token without a range operator, a bare comparator inside a `||` range
+/// list, and any encoding-marked form stay reported.
+fn three_part_semver_range_suppressed(line: &str, token_start: usize, tok: &str) -> bool {
+    let parts: Vec<&str> = tok.split('.').collect();
+    if parts.len() != 3 || !parts.iter().all(|p| plain_decimal_octet(p)) {
+        return false;
+    }
+    semver_range_operator_before(line, token_start)
+}
+
 /// Find an integer/hex/octal-encoded RFC1918 IPv4 literal on a line (1..=4
 /// dot-separated parts where each part may be decimal, `0x` hex, or leading-zero
 /// octal), which the plain dotted-quad regex in RULES does not cover. Loopback
@@ -375,7 +457,13 @@ fn encoded_private_ipv4_match(line: &str, already: Option<&str>) -> Option<Strin
         let Some(addr) = parse_inet_aton_ipv4(tok) else {
             continue;
         };
+        if !short_form_encoded_ipv4_allowed(tok) {
+            continue;
+        }
         if is_private_ipv4_addr(addr) {
+            if three_part_semver_range_suppressed(line, m.start(), tok) {
+                continue;
+            }
             return Some(tok.to_string());
         }
     }
@@ -13805,6 +13893,126 @@ mod tests {
             }
 
             let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn inv10_encoded_private_ipv4_short_form_notation() {
+        with_isolated_local_patterns(|| {
+            // Short decimal / version notation (for example "10.5", "10.0",
+            // "10.000") must not be reported as an encoded private IPv4.
+            let mut short_form_fp: Vec<String> = Vec::new();
+            for small in [0u32, 1, 2, 3, 5, 7] {
+                short_form_fp.push(format!("10.{small}"));
+            }
+            short_form_fp.push(format!("10.{:03}", 0));
+            short_form_fp.push(format!("10.{:03}", 7));
+            // Unpadded three-digit two-part decimals whose second part fits one
+            // octet (10.100, 10.125, 10.255) are ordinary decimals, not the
+            // collapsed wide two-part encoding.
+            for mid in [100u32, 125, 255] {
+                short_form_fp.push(format!("10.{mid}"));
+            }
+            for lit in &short_form_fp {
+                let text = format!("see {lit} in the note");
+                let hits = scan_text(&text);
+                assert!(
+                    hits.is_empty(),
+                    "short decimal notation must pass: {lit} -> {hits:?}"
+                );
+            }
+            // Genuine encoded RFC1918 literals stay blocked (INV-10 contrast).
+            let dec_a = (10u32 << 24) | 5;
+            let dec_b = (192u32 << 24) | (168u32 << 16) | (1u32 << 8) | 1;
+            let encoded_blocked = [
+                dec_a.to_string(),
+                format!("0x{dec_a:08x}"),
+                format!("{:03o}.0.0.5", 10),
+                format!("10.0.0x{:02x}", 5),
+                format!("10.{}", (5u32 << 8) | 1),
+                format!("10.{}", 256),
+                format!("0{:o}", dec_a),
+                format!("0{:o}", dec_b),
+                format!("{:03o}.0x{:02x}", 10, 5),
+                dec_b.to_string(),
+                format!("0x{dec_b:08x}"),
+                ["10", "0", "0", "1"].join("."),
+            ];
+            for lit in &encoded_blocked {
+                let text = format!("server at http://{lit} is internal");
+                let hits = scan_text(&text);
+                assert!(
+                    hits.iter().any(|h| h.contains("[private-ipv4]")),
+                    "encoded private IPv4 must block: {lit} -> {hits:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn inv10_encoded_private_ipv4_three_part_semver_range() {
+        with_isolated_local_patterns(|| {
+            let v = |a: &str, b: &str, c: &str| [a, b, c].join(".");
+            // Semver range comparators (the real klaw-web package-lock engines
+            // lines, whitespace variants, and || multi-range expressions) must
+            // pass.
+            let suppressed: Vec<String> = vec![
+                format!("        \"node\": \">={}\"", v("10", "13", "0")),
+                format!(
+                    "        \"node\": \"^8.16.0 || ^{} || >=11.0.0\"",
+                    v("10", "6", "0")
+                ),
+                format!("        \"node\": \">= {}\"", v("10", "13", "0")),
+                format!("        \"node\": \"^ {}\"", v("10", "6", "0")),
+                format!(
+                    "        \"node\": \"^8.16.0 || >= {} || >=11.0.0\"",
+                    v("10", "6", "0")
+                ),
+                format!("        \"node\": \"~{}\"", v("10", "6", "0")),
+                format!("        \"node\": \">{}\"", v("10", "6", "0")),
+                format!("        \"node\": \"<{}\"", v("10", "6", "0")),
+                format!("        \"node\": \"<={}\"", v("10", "6", "0")),
+                format!(
+                    "        \"node\": \"^8.16.0||^{}||>=11.0.0\"",
+                    v("10", "6", "0")
+                ),
+                format!("see >={} for details", v("10", "13", "0")),
+            ];
+            for line in &suppressed {
+                let hits = scan_text(line);
+                assert!(
+                    hits.is_empty(),
+                    "semver range comparator must pass: {line} -> {hits:?}"
+                );
+            }
+            // Bare three-part tokens, encoding-marked forms, and a bare
+            // comparator inside a || range list stay blocked (INV-10 contrast).
+            let blocked: Vec<String> = vec![
+                format!("see {} for details", v("10", "13", "0")),
+                format!("server at http://{} is internal", v("10", "0", "1")),
+                format!("server at http://{} is internal", v("10", "1", "2")),
+                format!("server at http://{} is internal", v("10", "0", "257")),
+                format!("server at http://{} is internal", v("10", "1", "300")),
+                format!("server at http://10.0.0x{:02x} is internal", 5),
+                format!("server at http://{:03o}.0.1 is internal", 10),
+                format!("server at http://{}.2 is internal", ["10", "01"].join(".")),
+                format!("server at http://10.1.0x{:02x} is internal", 5),
+                format!("server at http://{} is internal", v("172", "16", "1")),
+                format!("server at http://{} is internal", v("192", "168", "1")),
+                format!("\"node\": \"^8.16.0 || {} || >=11.0.0\"", v("10", "6", "0")),
+                format!("\"node\": \">={}\"", v("10", "0", "257")),
+                format!("\"node\": \">=10.1.0x{:02x}\"", 5),
+                format!("\"node\": \">={}.2\"", ["10", "01"].join(".")),
+                format!("\"node\": \">={:03o}.0.1\"", 10),
+                format!("addr={}", v("10", "0", "1")),
+            ];
+            for lit in &blocked {
+                let hits = scan_text(lit);
+                assert!(
+                    hits.iter().any(|h| h.contains("[private-ipv4]")),
+                    "encoded or bare three-part private IPv4 must block: {lit} -> {hits:?}"
+                );
+            }
         });
     }
 
